@@ -1,0 +1,100 @@
+# rcore — project memory
+
+> Read this first when resuming work. It records goals, architecture, decisions, and the roadmap.
+
+## Goal
+A complete, 100% pure-Rust proxy core (like `sing-box` / `xray` / `v2ray`) with zero external
+binaries, scripts, or C proxy libraries, plus built-in latency/loss diagnostics.
+
+Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.local.json`).
+
+## Architecture
+```
+src/
+  main.rs                    CLI: run | gen-config | info | tcping | ping | real-delay | ws | loss | all + global -c/-L/--log-format/--log-file
+  log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & errno diagnostics)
+  common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)
+  config/
+    mod.rs                   CoreConfig (sing-box-style JSON config + builder from share links)
+    singbox.rs               Full sing-box (1.11/1.12+) JSON parser & translator (files AND inline JSON strings)
+    share_link.rs            Unified `vless://` + `vmess://` share-link parser
+    vmess_link.rs            `vmess://` v2rayN JSON parser
+  transport/
+    mod.rs                   Shared transport stack: none | tls | reality + tcp | ws | httpupgrade | grpc
+    tls.rs                   Standard TLS 1.2/1.3 (rustls, SNI, ALPN, allow_insecure)
+    reality.rs               100% pure-Rust XTLS REALITY TLS 1.3 client (X25519, AES-256-GCM SessionId, HMAC-SHA512 cert auth, Ed25519 CertificateVerify)
+    ws.rs                    WebSocket transport
+    httpupgrade.rs           HTTPUpgrade transport
+    grpc.rs                  gRPC (Xray Gun `Tun`) transport over HTTP/2 (`h2`)
+  outbound/
+    mod.rs                   Outbound trait (connect_tcp, connect_udp) + factory
+    direct.rs                Direct TCP + UDP outbound (with SO_BINDTODEVICE anti-loop support)
+    block.rs                 Block (blackhole) outbound
+    vless/mod.rs             Native VLESS TCP (`0x01`) + UDP (`0x02`) outbound
+    vless/vision.rs          Pure-Rust XTLS-RPRX-Vision padding/unpadding + direct copy
+    vmess/mod.rs             Native VMess AEAD TCP (`0x01`) + UDP (`0x02`) outbound (uses shared transports!)
+    vmess/kdf.rs             VMess nested-HMAC KDF
+  router/
+    mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
+    ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache
+  inbound/
+    mod.rs                   Core runtime + graceful Ctrl-C / SIGTERM shutdown
+    socks5.rs                Pure-Rust SOCKS5 server (RFC 1928 TCP CONNECT + UDP ASSOCIATE + RFC 1929 auth)
+    http.rs                  Pure-Rust HTTP/HTTPS proxy (CONNECT tunnel + plain HTTP forwarding + Basic auth)
+    mixed.rs                 Single-port auto-detecting SOCKS5 + HTTP proxy
+    tun/
+      mod.rs                 Linux TUN inbound orchestrator
+      device.rs              Pure-Rust /dev/net/tun (ioctl TUNSETIFF + tokio AsyncFd)
+      netlink.rs             Pure-Rust Linux rtnetlink (AF_NETLINK): IP/MTU/UP, split default routes, bypass routes, RAII restore
+      dns.rs                 Anti-poisoning DNS-over-TCP proxy, local-DNS rules, reverse IP->domain map for TUN geosite routing, RAII `/etc/resolv.conf` guard
+      stack.rs               Pure-Rust userspace TCP/IP stack (smoltcp any_ip TCP + smoltcp::wire UDP NAT + reverse-DNS routing + ICMP)
+  net.rs                     TLS wrapper (rustls) & URL targets for probes
+  probes/
+    stats.rs                 loss %, min/avg/max/median, jitter
+    tcping.rs                TCP handshake latency
+    icmp.rs                  Pure-Rust ICMP Echo (SOCK_DGRAM IPPROTO_ICMP + SOCK_RAW fallback; no `ping` binary)
+    real_delay.rs            HTTP(S) GET through VMess tunnel
+    websocket.rs             ws/wss echo through VMess tunnel
+```
+
+## Key Design Decisions
+- **Pure Rust, zero helpers**: No `xray-core`, no `sing-box`, no `lwip` C bindings, no shelling out to `ping` or `ip`.
+- **Unified stream/packet traits**: Every outbound implements `Outbound` (`connect_tcp -> BoxStream`, `connect_udp -> BoxPacketConn`), so adding VLESS/Trojan/Shadowsocks immediately works with SOCKS5, HTTP, Mixed, and TUN.
+- **Crash-safe TUN auto-route**: Uses Linux split default routes (`0.0.0.0/1` + `128.0.0.0/1` -> `rcore0`) plus `/32` proxy-server bypass via the original gateway and `SO_BINDTODEVICE`. Restores cleanly on Ctrl-C, and even if `SIGKILL`ed the kernel removes `rcore0` routes automatically without deleting the host's `/0` default route.
+
+## Roadmap
+- [x] Native VMess AEAD TCP + UDP outbound
+- [x] Direct + Block outbounds & rule-based Router
+- [x] SOCKS5 (TCP + UDP ASSOCIATE) + HTTP/HTTPS + Mixed inbounds
+- [x] Pure-Rust Linux TUN + `smoltcp` userspace TCP/IP stack + `rtnetlink` auto-route
+- [x] Pure-Rust ICMP Echo probe (no `ping` binary)
+- [x] Sing-box-style JSON config (`rcore run -c config.json`, `rcore gen-config`)
+- [x] Native VLESS TCP + UDP + XTLS-RPRX-Vision
+- [x] Shared pure-Rust transports: TCP, WebSocket, HTTPUpgrade, gRPC (Gun), TLS, and XTLS REALITY TLS 1.3
+- [x] Pure-Rust dual-stack IPv4 + IPv6 Linux TUN + `smoltcp` + `rtnetlink` + anti-poisoning DNS-over-TCP hijack
+- [x] Full `sing-box` 1.11/1.12+ JSON config support (files AND inline JSON strings `-c '{ ... }'`)
+- [x] Pure-Rust GeoIP / GeoSite `.srs` binary rule-set engine (`geoip-ir`, `geosite-ir`, remote detour download + cache + TUN reverse-DNS matching)
+- [ ] More protocols: Trojan, Shadowsocks, WireGuard, Hysteria2
+- [ ] VMess ChunkMasking + GlobalPadding
+- [ ] Speed test + bulk/subscription testing + JSON output
+
+## Usage
+```bash
+cargo build --release
+
+# Run SOCKS5 (:1080) + HTTP (:8080) directly from a vmess:// link, a txt file, or JSON config
+./target/release/rcore run -c "vmess://..."
+./target/release/rcore run -c links.txt
+./target/release/rcore run -c config.json
+
+# Run SOCKS5 + HTTP + complete Linux system tunnel (TUN, needs sudo or CAP_NET_ADMIN)
+sudo ./target/release/rcore run -c "vmess://..." --socks 127.0.0.1:1080 --http 127.0.0.1:8080 --tun
+
+# Generate & run from JSON config
+./target/release/rcore -l links.txt gen-config --tun > config.json
+sudo ./target/release/rcore run -c config.json
+
+# Diagnostics
+./target/release/rcore -l links.txt all
+./target/release/rcore -l links.txt loss -n 50
+```

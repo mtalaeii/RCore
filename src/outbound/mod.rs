@@ -1,0 +1,121 @@
+//! Outbound trait and factory for building outbounds from `CoreConfig`.
+
+pub mod block;
+pub mod direct;
+pub mod vless;
+pub mod vmess;
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use uuid::Uuid;
+
+use crate::common::{BoxPacketConn, BoxStream, TargetAddr};
+use crate::config::OutboundConfig;
+
+#[async_trait]
+pub trait Outbound: Send + Sync {
+    #[allow(dead_code)]
+    fn tag(&self) -> &str;
+    async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxStream>;
+    async fn connect_udp(&self, target: &TargetAddr) -> Result<BoxPacketConn>;
+}
+
+async fn resolve_server(server: &str, port: u16, bypass_ips: &mut Vec<IpAddr>) -> Result<std::net::SocketAddr> {
+    let addrs: Vec<_> = tokio::net::lookup_host((server, port))
+        .await
+        .with_context(|| format!("resolving proxy server {server}:{port}"))?
+        .collect();
+    let addr = *addrs
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no DNS result for {server}"))?;
+    for a in &addrs {
+        if !bypass_ips.contains(&a.ip()) {
+            bypass_ips.push(a.ip());
+        }
+    }
+    Ok(addr)
+}
+
+/// Build a single `Outbound` from an `OutboundConfig`.
+pub async fn build_one(
+    cfg: &OutboundConfig,
+    bind_iface: Option<String>,
+    bypass_ips: &mut Vec<IpAddr>,
+) -> Result<Arc<dyn Outbound>> {
+    match cfg {
+        OutboundConfig::Direct { tag } => {
+            Ok(Arc::new(direct::DirectOutbound::new(tag.clone(), bind_iface)))
+        }
+        OutboundConfig::Block { tag } => Ok(Arc::new(block::BlockOutbound::new(tag.clone()))),
+        OutboundConfig::Vmess {
+            tag,
+            server,
+            port,
+            uuid,
+            alter_id,
+            security,
+            tls,
+            transport,
+        } => {
+            if *alter_id != 0 {
+                bail!("vmess outbound '{tag}': alter_id={alter_id} not supported (only AEAD alter_id=0)");
+            }
+            let uuid = Uuid::parse_str(uuid)
+                .with_context(|| format!("vmess outbound '{tag}': invalid uuid"))?;
+            let sec = vmess::Security::parse(security)?;
+            let addr = resolve_server(server, *port, bypass_ips).await?;
+            Ok(Arc::new(vmess::VmessOutbound::new(
+                tag.clone(),
+                addr,
+                server.clone(),
+                uuid,
+                sec,
+                tls.clone(),
+                transport.clone(),
+                bind_iface,
+            )))
+        }
+        OutboundConfig::Vless {
+            tag,
+            server,
+            port,
+            uuid,
+            flow,
+            tls,
+            transport,
+        } => {
+            let uuid = Uuid::parse_str(uuid)
+                .with_context(|| format!("vless outbound '{tag}': invalid uuid"))?;
+            let addr = resolve_server(server, *port, bypass_ips).await?;
+            Ok(Arc::new(vless::VlessOutbound::new(
+                tag.clone(),
+                addr,
+                server.clone(),
+                uuid,
+                flow.clone(),
+                tls.clone(),
+                transport.clone(),
+                bind_iface,
+            )))
+        }
+    }
+}
+
+/// Build all configured outbounds and return the resolved proxy server IPs
+/// (so the router and TUN auto-route can bypass them and avoid routing loops).
+pub async fn build_all(
+    configs: &[OutboundConfig],
+    bind_iface: Option<String>,
+) -> Result<(HashMap<String, Arc<dyn Outbound>>, Vec<IpAddr>)> {
+    let mut map: HashMap<String, Arc<dyn Outbound>> = HashMap::new();
+    let mut bypass_ips = Vec::new();
+    for cfg in configs {
+        let ob = build_one(cfg, bind_iface.clone(), &mut bypass_ips).await?;
+        map.insert(cfg.tag().to_string(), ob);
+    }
+    Ok((map, bypass_ips))
+}

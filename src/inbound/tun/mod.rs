@@ -1,0 +1,245 @@
+//! Complete pure-Rust dual-stack (IPv4 + IPv6) Linux system tunnel (TUN) inbound
+//! with built-in anti-poisoning DNS-over-TCP hijack.
+
+pub mod device;
+pub mod dns;
+pub mod netlink;
+pub mod stack;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::sync::{mpsc, watch, Mutex};
+
+use crate::config::DnsConfig;
+use crate::log::format_error_chain;
+use crate::router::Router;
+use crate::{log_error, log_info, log_warn};
+use device::TunDevice;
+use dns::ResolvConfGuard;
+use netlink::{configure_tun_interface, detect_default_route, detect_default_route6, DefaultRoute, RouteGuard};
+use stack::{peer_ip4, peer_ip6, StackConfig};
+
+pub struct TunOptions {
+    pub interface_name: String,
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub address6: Ipv6Addr,
+    pub prefix6: u8,
+    pub mtu: u16,
+    pub auto_route: bool,
+    pub hijack_dns: bool,
+    pub dns_servers: Vec<SocketAddr>,
+    pub dns_cfg: DnsConfig,
+}
+
+pub async fn serve(
+    opts: TunOptions,
+    router: Arc<Router>,
+    default_route4: Option<DefaultRoute>,
+    default_route6: Option<DefaultRoute>,
+    bypass_ips: Vec<IpAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let tun = Arc::new(TunDevice::open(&opts.interface_name)?);
+    let ipv6_ok = configure_tun_interface(
+        tun.ifindex,
+        opts.address,
+        opts.prefix,
+        opts.address6,
+        opts.prefix6,
+        opts.mtu,
+    )?;
+
+    let active_ip6 = ipv6_ok.then_some(opts.address6);
+    let route_guard = if opts.auto_route {
+        let g = RouteGuard::install(
+            tun.ifindex,
+            opts.address,
+            active_ip6,
+            default_route4.as_ref(),
+            default_route6.as_ref(),
+            &bypass_ips,
+        )?;
+        log_info!(
+            "tun",
+            "interface {} UP ({}/{}{}, mtu {}), auto-route active (bypass: {:?})",
+            tun.name,
+            opts.address,
+            opts.prefix,
+            if ipv6_ok {
+                format!(", {}/{}", opts.address6, opts.prefix6)
+            } else {
+                String::new()
+            },
+            opts.mtu,
+            bypass_ips
+        );
+        Some(Arc::new(Mutex::new(g)))
+    } else {
+        log_info!(
+            "tun",
+            "interface {} UP ({}/{}, mtu {}), manual routing mode",
+            tun.name, opts.address, opts.prefix, opts.mtu
+        );
+        None
+    };
+
+    // WAN watchdog: if a physical interface (e.g. USB Ethernet `enu1u1`) resets
+    // and comes back with a new ifindex, automatically reinstall /32 bypass routes!
+    let watchdog = if let Some(ref rg) = route_guard {
+        let rg = rg.clone();
+        let bips = bypass_ips.clone();
+        let mut last_oif4 = default_route4.as_ref().map(|d| (d.oif, d.gateway));
+        let mut last_oif6 = default_route6.as_ref().map(|d| (d.oif, d.gateway));
+        let mut sd_wd = shutdown.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sd_wd.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+                let cur4 = detect_default_route().ok().and_then(|s| s.default);
+                let cur6 = detect_default_route6().ok().and_then(|s| s.default);
+                let sig4 = cur4.as_ref().map(|d| (d.oif, d.gateway));
+                let sig6 = cur6.as_ref().map(|d| (d.oif, d.gateway));
+
+                if sig4 != last_oif4 || sig6 != last_oif6 {
+                    if let Some(ref d) = cur4 {
+                        log_warn!(
+                            "tun/netlink",
+                            "WAN IPv4 route changed -> iface={} (ifindex={}, gw={:?}); refreshing bypass routes",
+                            d.iface_name,
+                            d.oif,
+                            d.gateway
+                        );
+                    } else if last_oif4.is_some() {
+                        log_warn!(
+                            "tun/netlink",
+                            "WAN IPv4 default route disappeared (physical interface down/resetting); waiting for reconnect..."
+                        );
+                    }
+                    if cur4.is_some() || cur6.is_some() {
+                        let mut g = rg.lock().await;
+                        match g.refresh_bypass_routes(cur4.as_ref(), cur6.as_ref(), &bips) {
+                            Ok(n) if n > 0 => {
+                                log_info!("tun/netlink", "reinstalled {n} proxy bypass route(s) after WAN recovery");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log_error!("tun/netlink", "failed to refresh bypass routes: {}", format_error_chain(&e));
+                            }
+                        }
+                    }
+                    last_oif4 = sig4;
+                    last_oif6 = sig6;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let mut dns_guard = if opts.auto_route && opts.hijack_dns {
+        let gw4 = peer_ip4(opts.address);
+        let gw6 = active_ip6.map(peer_ip6);
+        match ResolvConfGuard::install(gw4, gw6) {
+            Ok(g) => {
+                log_info!(
+                    "tun/dns",
+                    "DNS hijack active (/etc/resolv.conf -> {gw4}{} -> {:?} via proxy TCP)",
+                    gw6.map(|v| format!(", {v}")).unwrap_or_default(),
+                    opts.dns_servers
+                );
+                Some(g)
+            }
+            Err(e) => {
+                log_warn!(
+                    "tun/dns",
+                    "could not update /etc/resolv.conf (DNS hijack still listens on {gw4}:53): {}",
+                    format_error_chain(&e)
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(2048);
+
+    let stack_sd = shutdown.clone();
+    let stack_cfg = StackConfig {
+        mtu: opts.mtu as usize,
+        tun_ip4: opts.address,
+        tun_prefix4: opts.prefix,
+        tun_ip6: active_ip6.map(|ip6| (ip6, opts.prefix6)),
+        hijack_dns: opts.hijack_dns,
+        dns_servers: opts.dns_servers,
+        dns_cfg: opts.dns_cfg,
+    };
+    let stack_task = tokio::spawn(stack::run_stack(rx_rx, tx_tx, stack_cfg, router, stack_sd));
+
+    let tun_r = tun.clone();
+    let mut sd_r = shutdown.clone();
+    let mtu = opts.mtu as usize;
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; mtu + 64];
+        loop {
+            tokio::select! {
+                _ = sd_r.changed() => break,
+                res = tun_r.read_packet(&mut buf) => {
+                    match res {
+                        Ok(n) if n > 0 => {
+                            if rx_tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log_error!("tun/dev", "read error on {}: {e}", tun_r.name);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let tun_w = tun.clone();
+    let mut sd_w = shutdown.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sd_w.changed() => break,
+                maybe = tx_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    if let Err(e) = tun_w.write_packet(&pkt).await {
+                        log_error!("tun/dev", "write error on {}: {e}", tun_w.name);
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = shutdown.changed().await;
+    if let Some(wd) = watchdog {
+        wd.abort();
+    }
+    reader.abort();
+    writer.abort();
+    let _ = stack_task.await;
+
+    if let Some(ref mut g) = dns_guard {
+        g.restore();
+        log_info!("tun/dns", "/etc/resolv.conf restored");
+    }
+    if let Some(ref rg) = route_guard {
+        rg.lock().await.restore();
+        log_info!("tun", "routes restored, interface {} closed", tun.name);
+    }
+    Ok(())
+}

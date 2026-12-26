@@ -1,0 +1,17 @@
+/target
+/dist
+
+# Local private configs & logs (never commit)
+links.txt
+list.txt
+config.json
+*.local.json
+log.txt
+*.log
+*.srs
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*~
+*.swp
