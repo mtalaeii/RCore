@@ -10,9 +10,10 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::common::{BoxPacketConn, BoxStream, PacketConn, TargetAddr};
+use crate::common::{BoxPacketConn, BoxStream, ManagedStream, PacketConn, TargetAddr};
 use crate::outbound::Outbound;
 use crate::transport::{dial_transport, SecurityConfig, TransportConfig};
 
@@ -78,18 +79,18 @@ pub async fn wrap_vless_tcp(mut stream: BoxStream, header: Vec<u8>) -> Result<Bo
     stream.write_all(&header).await?;
     stream.flush().await?;
 
-    let (app, inner) = tokio::io::duplex(64 * 1024);
+    let (app, inner) = tokio::io::duplex(32 * 1024);
     let (mut app_r, mut app_w) = tokio::io::split(inner);
     let (mut net_r, mut net_w) = tokio::io::split(stream);
 
     // Uplink: raw passthrough
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut app_r, &mut net_w).await;
         let _ = net_w.shutdown().await;
     });
 
     // Downlink: strip VLESS response header `[ver: 0x00, addons_len, ...addons]` then raw copy
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         let mut rh = [0u8; 2];
         if net_r.read_exact(&mut rh).await.is_ok() && rh[0] == VLESS_VERSION {
             if rh[1] > 0 {
@@ -104,12 +105,21 @@ pub async fn wrap_vless_tcp(mut stream: BoxStream, header: Vec<u8>) -> Result<Bo
         let _ = app_w.shutdown().await;
     });
 
-    Ok(Box::new(app))
+    Ok(Box::new(ManagedStream::new(app, vec![up_task, dn_task])))
 }
 
 struct VlessUdpConn {
     tx: mpsc::Sender<Vec<u8>>,
     rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
+    tasks: [JoinHandle<()>; 2],
+}
+
+impl Drop for VlessUdpConn {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -134,11 +144,11 @@ pub async fn wrap_vless_udp(mut stream: BoxStream, header: Vec<u8>) -> Result<Bo
     stream.write_all(&header).await?;
     stream.flush().await?;
 
-    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(64);
-    let (dn_tx, dn_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(16);
+    let (dn_tx, dn_rx) = mpsc::channel::<Vec<u8>>(16);
     let (mut net_r, mut net_w) = tokio::io::split(stream);
 
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         while let Some(pkt) = up_rx.recv().await {
             if pkt.is_empty() || pkt.len() > u16::MAX as usize {
                 continue;
@@ -153,7 +163,7 @@ pub async fn wrap_vless_udp(mut stream: BoxStream, header: Vec<u8>) -> Result<Bo
         let _ = net_w.shutdown().await;
     });
 
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         let mut rh = [0u8; 2];
         if net_r.read_exact(&mut rh).await.is_err() || rh[0] != VLESS_VERSION {
             return;
@@ -183,6 +193,7 @@ pub async fn wrap_vless_udp(mut stream: BoxStream, header: Vec<u8>) -> Result<Bo
     Ok(Box::new(VlessUdpConn {
         tx: up_tx,
         rx: AsyncMutex::new(dn_rx),
+        tasks: [up_task, dn_task],
     }))
 }
 

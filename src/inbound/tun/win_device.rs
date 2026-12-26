@@ -51,7 +51,7 @@ type FnReleaseReceivePacket = unsafe extern "system" fn(WintunSessionHandle, *co
 type FnAllocateSendPacket = unsafe extern "system" fn(WintunSessionHandle, u32) -> *mut u8;
 type FnSendPacket = unsafe extern "system" fn(WintunSessionHandle, *const u8);
 
-const RING_CAPACITY: u32 = 0x40_0000; // 4 MiB ring buffer
+const RING_CAPACITY: u32 = 0x20_0000; // 2 MiB ring buffer
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()

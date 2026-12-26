@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::common::BoxStream;
+use crate::common::{BoxStream, ManagedStream};
 
 /// Encode a protobuf varint.
 fn put_varint(out: &mut BytesMut, mut v: usize) {
@@ -95,7 +95,7 @@ pub async fn connect_grpc(
         .await
         .context("gRPC HTTP/2 handshake failed")?;
 
-    tokio::spawn(async move {
+    let conn_task = tokio::spawn(async move {
         let _ = conn.await;
     });
 
@@ -113,11 +113,11 @@ pub async fn connect_grpc(
         .send_request(req, false)
         .context("sending gRPC HTTP/2 request")?;
 
-    let (app, inner) = tokio::io::duplex(64 * 1024);
+    let (app, inner) = tokio::io::duplex(32 * 1024);
     let (mut app_r, mut app_w) = tokio::io::split(inner);
 
     // Uplink: app -> gRPC Gun frames
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; 16384];
         loop {
             match app_r.read(&mut buf).await {
@@ -136,7 +136,7 @@ pub async fn connect_grpc(
     });
 
     // Downlink: gRPC Gun frames -> app
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         let Ok(resp) = resp_fut.await else {
             let _ = app_w.shutdown().await;
             return;
@@ -170,7 +170,10 @@ pub async fn connect_grpc(
         let _ = app_w.shutdown().await;
     });
 
-    Ok(Box::new(app))
+    Ok(Box::new(ManagedStream::new(
+        app,
+        vec![conn_task, up_task, dn_task],
+    )))
 }
 
 #[cfg(test)]

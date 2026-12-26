@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::common::BoxStream;
+use crate::common::{BoxStream, ManagedStream};
 
 pub async fn connect_ws(stream: BoxStream, host: &str, path: &str) -> Result<BoxStream> {
     let path = if path.is_empty() {
@@ -29,11 +29,11 @@ pub async fn connect_ws(stream: BoxStream, host: &str, path: &str) -> Result<Box
         .context("WebSocket transport handshake failed")?;
 
     let (mut ws_sink, mut ws_stream) = ws.split();
-    let (app, inner) = tokio::io::duplex(64 * 1024);
+    let (app, inner) = tokio::io::duplex(32 * 1024);
     let (mut app_r, mut app_w) = tokio::io::split(inner);
 
     // app -> ws
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; 16384];
         loop {
             match app_r.read(&mut buf).await {
@@ -51,7 +51,7 @@ pub async fn connect_ws(stream: BoxStream, host: &str, path: &str) -> Result<Box
     });
 
     // ws -> app
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         while let Some(item) = ws_stream.next().await {
             match item {
                 Ok(Message::Binary(data)) => {
@@ -71,5 +71,5 @@ pub async fn connect_ws(stream: BoxStream, host: &str, path: &str) -> Result<Box
         let _ = app_w.shutdown().await;
     });
 
-    Ok(Box::new(app))
+    Ok(Box::new(ManagedStream::new(app, vec![up_task, dn_task])))
 }

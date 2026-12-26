@@ -25,15 +25,36 @@ use smoltcp::wire::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio::task::JoinHandle;
 
 use crate::common::TargetAddr;
 use crate::config::DnsConfig;
 use crate::inbound::tun::dns::{DnsProxy, IpDomainMap};
 use crate::log::format_error_chain;
 use crate::router::Router;
-use crate::{log_debug, log_error};
+use crate::{log_debug, log_error, log_warn};
 
 type Tuple4 = (IpAddr, u16, IpAddr, u16);
+
+const MAX_TCP_SESSIONS: usize = 512;
+const MAX_UDP_SESSIONS: usize = 256;
+const MAX_RX_QUEUE: usize = 512;
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn is_unroutable_noise(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_multicast() || v4.is_broadcast() || v4.is_unspecified() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
 
 pub struct StackConfig {
     pub mtu: usize,
@@ -119,6 +140,7 @@ impl Device for VirtualDevice {
 
 struct TcpBridge {
     handle: SocketHandle,
+    task: JoinHandle<()>,
     to_upstream: Option<mpsc::Sender<Vec<u8>>>,
     from_upstream: mpsc::Receiver<Vec<u8>>,
     pending_tx: VecDeque<u8>,
@@ -126,7 +148,14 @@ struct TcpBridge {
     connect_failed: Arc<AtomicBool>,
     closed_sent: bool,
     created_at: StdInstant,
-    time_wait_since: Option<StdInstant>,
+    last_active: StdInstant,
+    closing_since: Option<StdInstant>,
+}
+
+impl Drop for TcpBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn smol_now(epoch: StdInstant) -> SmolInstant {
@@ -358,6 +387,7 @@ pub async fn run_stack(
                     match sock.recv_slice(&mut tmp) {
                         Ok(0) => break,
                         Ok(n) => {
+                            bridge.last_active = wall_now;
                             if tx.try_send(tmp[..n].to_vec()).is_err() {
                                 sock.abort();
                                 break;
@@ -382,7 +412,7 @@ pub async fn run_stack(
             }
 
             if !bridge.upstream_eof {
-                while bridge.pending_tx.len() < 65536 {
+                while bridge.pending_tx.len() < 32768 {
                     match bridge.from_upstream.try_recv() {
                         Ok(chunk) => bridge.pending_tx.extend(chunk),
                         Err(mpsc::error::TryRecvError::Empty) => break,
@@ -402,6 +432,7 @@ pub async fn run_stack(
                 match sock.send_slice(slice) {
                     Ok(0) => break,
                     Ok(n) => {
+                        bridge.last_active = wall_now;
                         bridge.pending_tx.drain(..n);
                     }
                     Err(_) => break,
@@ -420,14 +451,31 @@ pub async fn run_stack(
             match sock.state() {
                 TcpState::Closed => dead.push(*key),
                 TcpState::TimeWait => {
-                    let since = *bridge.time_wait_since.get_or_insert(wall_now);
-                    if wall_now.duration_since(since) > Duration::from_secs(5) {
+                    let since = *bridge.closing_since.get_or_insert(wall_now);
+                    if wall_now.duration_since(since) > Duration::from_secs(3) {
+                        sock.abort();
+                        dead.push(*key);
+                    }
+                }
+                TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::Closing
+                | TcpState::LastAck
+                | TcpState::CloseWait => {
+                    let since = *bridge.closing_since.get_or_insert(wall_now);
+                    if wall_now.duration_since(since) > Duration::from_secs(10) {
                         sock.abort();
                         dead.push(*key);
                     }
                 }
                 TcpState::Listen | TcpState::SynReceived => {
-                    if wall_now.duration_since(bridge.created_at) > Duration::from_secs(30) {
+                    if wall_now.duration_since(bridge.created_at) > Duration::from_secs(15) {
+                        sock.abort();
+                        dead.push(*key);
+                    }
+                }
+                TcpState::Established => {
+                    if wall_now.duration_since(bridge.last_active) > Duration::from_secs(300) {
                         sock.abort();
                         dead.push(*key);
                     }
@@ -439,7 +487,11 @@ pub async fn run_stack(
         for key in dead {
             if let Some(b) = tcp_sessions.remove(&key) {
                 sockets.remove(b.handle);
+                // Dropping `b` automatically aborts `b.task` and frees its upstream tunnel.
             }
+        }
+        if tcp_sessions.is_empty() && tcp_sessions.capacity() > 64 {
+            tcp_sessions.shrink_to(32);
         }
 
         // 3. Poll smoltcp egress.
@@ -477,6 +529,12 @@ async fn handle_inbound_packet(
         return;
     };
 
+    // Drop multicast, broadcast, link-local, and unspecified background noise
+    // (SSDP, mDNS, LLMNR, NetBIOS, IPv6 RS/RA) before allocating any session state!
+    if is_unroutable_noise(dst_ip) {
+        return;
+    }
+
     match proto {
         IpProtocol::Tcp => {
             let mut created_new = false;
@@ -486,32 +544,24 @@ async fn handle_inbound_packet(
                 let key = (src_ip, src_port, dst_ip, dst_port);
 
                 if tcp_pkt.syn() && !tcp_pkt.ack() && !tcp_sessions.contains_key(&key) {
+                    if tcp_sessions.len() >= MAX_TCP_SESSIONS {
+                        log_warn!(
+                            "tun/tcp",
+                            "max concurrent TCP sessions ({MAX_TCP_SESSIONS}) reached; dropping SYN to {dst_ip}:{dst_port}"
+                        );
+                        return;
+                    }
                     let mut sock = tcp::Socket::new(
-                        SocketBuffer::new(vec![0u8; 65536]),
-                        SocketBuffer::new(vec![0u8; 65536]),
+                        SocketBuffer::new(vec![0u8; 32768]),
+                        SocketBuffer::new(vec![0u8; 32768]),
                     );
                     sock.set_nagle_enabled(false);
                     if sock.listen(IpEndpoint::new(to_smol_ip(dst_ip), dst_port)).is_ok() {
                         let handle = sockets.add(sock);
-                        let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(128);
-                        let (from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(128);
+                        let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(16);
+                        let (from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(16);
                         let connect_failed = Arc::new(AtomicBool::new(false));
-
-                        tcp_sessions.insert(
-                            key,
-                            TcpBridge {
-                                handle,
-                                to_upstream: Some(to_up_tx),
-                                from_upstream: from_up_rx,
-                                pending_tx: VecDeque::new(),
-                                upstream_eof: false,
-                                connect_failed: connect_failed.clone(),
-                                closed_sent: false,
-                                created_at: StdInstant::now(),
-                                time_wait_since: None,
-                            },
-                        );
-                        created_new = true;
+                        let cf_task = connect_failed.clone();
 
                         // If an app sends TCP DNS directly to our virtual TUN gateway,
                         // remap it to the configured clean upstream DNS server (e.g. 1.1.1.1:53).
@@ -530,7 +580,7 @@ async fn handle_inbound_packet(
                             .read()
                             .ok()
                             .and_then(|m| m.get(&target_sa.ip()).cloned());
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
                             let (tag, ob) = r.select_with_domain(&target, domain_hint.as_deref());
                             let tag = tag.to_string();
                             let dom_label = domain_hint
@@ -538,15 +588,31 @@ async fn handle_inbound_packet(
                                 .map(|d| format!(" ({d})"))
                                 .unwrap_or_default();
                             log_debug!("tun/tcp", "{src_ip}:{src_port} -> {target}{dom_label} [{tag}]");
-                            let upstream = match ob.connect_tcp(&target).await {
-                                Ok(s) => s,
-                                Err(e) => {
+                            let upstream = match tokio::time::timeout(
+                                TCP_CONNECT_TIMEOUT,
+                                ob.connect_tcp(&target),
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                Ok(Err(e)) => {
                                     log_error!(
                                         "tun/tcp",
                                         "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] failed: {}",
                                         format_error_chain(&e)
                                     );
-                                    connect_failed.store(true, Ordering::Relaxed);
+                                    cf_task.store(true, Ordering::Relaxed);
+                                    drop(from_up_tx);
+                                    w.notify_one();
+                                    return;
+                                }
+                                Err(_) => {
+                                    log_error!(
+                                        "tun/tcp",
+                                        "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] timed out after {}s",
+                                        TCP_CONNECT_TIMEOUT.as_secs()
+                                    );
+                                    cf_task.store(true, Ordering::Relaxed);
                                     drop(from_up_tx);
                                     w.notify_one();
                                     return;
@@ -554,8 +620,8 @@ async fn handle_inbound_packet(
                             };
                             let (mut ur, mut uw) = tokio::io::split(upstream);
                             let w_down = w.clone();
-                            let down = tokio::spawn(async move {
-                                let mut buf = vec![0u8; 16384];
+                            let down = async move {
+                                let mut buf = vec![0u8; 8192];
                                 loop {
                                     match ur.read(&mut buf).await {
                                         Ok(0) | Err(_) => break,
@@ -569,21 +635,42 @@ async fn handle_inbound_packet(
                                 }
                                 drop(from_up_tx);
                                 w_down.notify_one();
-                            });
-                            let up = tokio::spawn(async move {
+                            };
+                            let up = async move {
                                 while let Some(data) = to_up_rx.recv().await {
                                     if uw.write_all(&data).await.is_err() {
                                         break;
                                     }
                                 }
                                 let _ = uw.shutdown().await;
-                            });
+                            };
                             let _ = tokio::join!(down, up);
                         });
+
+                        let now_wall = StdInstant::now();
+                        tcp_sessions.insert(
+                            key,
+                            TcpBridge {
+                                handle,
+                                task,
+                                to_upstream: Some(to_up_tx),
+                                from_upstream: from_up_rx,
+                                pending_tx: VecDeque::new(),
+                                upstream_eof: false,
+                                connect_failed,
+                                closed_sent: false,
+                                created_at: now_wall,
+                                last_active: now_wall,
+                                closing_since: None,
+                            },
+                        );
+                        created_new = true;
                     }
                 }
             }
-            dev.rx_queue.push_back(pkt);
+            if dev.rx_queue.len() < MAX_RX_QUEUE {
+                dev.rx_queue.push_back(pkt);
+            }
             if created_new {
                 iface.poll(smol_now(epoch), dev, sockets);
             }
@@ -627,7 +714,10 @@ async fn handle_inbound_packet(
                 }
                 map.remove(&key);
             } else {
-                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+                if map.len() >= MAX_UDP_SESSIONS {
+                    return;
+                }
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
                 let _ = tx.try_send(udp_payload);
                 map.insert(key, tx);
                 drop(map);
@@ -649,23 +739,20 @@ async fn handle_inbound_packet(
                         .map(|d| format!(" ({d})"))
                         .unwrap_or_default();
                     log_debug!("tun/udp", "{src_ip}:{src_port} -> {target}{dom_label} [{tag}]");
-                    match ob.connect_udp(&target).await {
-                        Ok(conn) => {
-                            let conn = Arc::new(conn);
-                            let c_up = conn.clone();
-                            let up = tokio::spawn(async move {
+                    match tokio::time::timeout(UDP_CONNECT_TIMEOUT, ob.connect_udp(&target)).await {
+                        Ok(Ok(conn)) => {
+                            let up = async {
                                 while let Ok(Some(dgram)) =
-                                    tokio::time::timeout(Duration::from_secs(60), rx.recv()).await
+                                    tokio::time::timeout(UDP_IDLE_TIMEOUT, rx.recv()).await
                                 {
-                                    if c_up.send(&dgram).await.is_err() {
+                                    if conn.send(&dgram).await.is_err() {
                                         break;
                                     }
                                 }
-                            });
-                            let c_dn = conn.clone();
-                            let dn = tokio::spawn(async move {
+                            };
+                            let dn = async {
                                 while let Ok(Ok(reply)) =
-                                    tokio::time::timeout(Duration::from_secs(60), c_dn.recv()).await
+                                    tokio::time::timeout(UDP_IDLE_TIMEOUT, conn.recv()).await
                                 {
                                     if let Some(ip_pkt) = build_udp_ip_packet(
                                         dst_ip, dst_port, src_ip, src_port, &reply,
@@ -675,17 +762,25 @@ async fn handle_inbound_packet(
                                         }
                                     }
                                 }
-                            });
+                            };
                             tokio::select! {
                                 _ = up => {}
                                 _ = dn => {}
                             }
+                            // Dropping `conn` here immediately aborts any VMess/VLESS UDP pump tasks.
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             log_error!(
                                 "tun/udp",
                                 "{src_ip}:{src_port} -> {target} [{tag}] failed: {}",
                                 format_error_chain(&e)
+                            );
+                        }
+                        Err(_) => {
+                            log_error!(
+                                "tun/udp",
+                                "{src_ip}:{src_port} -> {target} [{tag}] connect timed out after {}s",
+                                UDP_CONNECT_TIMEOUT.as_secs()
                             );
                         }
                     }
@@ -694,7 +789,9 @@ async fn handle_inbound_packet(
             }
         }
         IpProtocol::Icmp | IpProtocol::Icmpv6 => {
-            dev.rx_queue.push_back(pkt);
+            if dev.rx_queue.len() < MAX_RX_QUEUE {
+                dev.rx_queue.push_back(pkt);
+            }
         }
         _ => {}
     }

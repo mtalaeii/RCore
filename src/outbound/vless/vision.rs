@@ -8,7 +8,7 @@
 use rand::{Rng, RngCore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::common::BoxStream;
+use crate::common::{BoxStream, ManagedStream};
 
 const CMD_PADDING_CONTINUE: u8 = 0x00;
 const CMD_PADDING_END: u8 = 0x01;
@@ -55,12 +55,12 @@ fn is_tls13_app_data(data: &[u8]) -> bool {
 /// Wrap an outer TLS/REALITY `BoxStream` with XTLS-RPRX-Vision framing.
 /// `vless_header` is written right before the first Vision padded block.
 pub fn wrap_vision(stream: BoxStream, uuid: [u8; 16], vless_header: Vec<u8>) -> BoxStream {
-    let (app, inner) = tokio::io::duplex(64 * 1024);
+    let (app, inner) = tokio::io::duplex(32 * 1024);
     let (mut app_r, mut app_w) = tokio::io::split(inner);
     let (mut net_r, mut net_w) = tokio::io::split(stream);
 
     // Uplink: app -> Vision padding -> direct copy
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_VISION_CHUNK];
         let mut header_opt = Some(vless_header);
         let mut padding = true;
@@ -121,7 +121,7 @@ pub fn wrap_vision(stream: BoxStream, uuid: [u8; 16], vless_header: Vec<u8>) -> 
     });
 
     // Downlink: strip VLESS response header, then Vision unpadding -> direct copy
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         // 1. Read VLESS response header: [version: 1B, addons_len: 1B, ...addons]
         let mut rh = [0u8; 2];
         if net_r.read_exact(&mut rh).await.is_err() || rh[0] != 0 {
@@ -196,7 +196,7 @@ pub fn wrap_vision(stream: BoxStream, uuid: [u8; 16], vless_header: Vec<u8>) -> 
         let _ = app_w.shutdown().await;
     });
 
-    Box::new(app)
+    Box::new(ManagedStream::new(app, vec![up_task, dn_task]))
 }
 
 #[cfg(test)]

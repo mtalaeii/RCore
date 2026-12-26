@@ -19,11 +19,12 @@ use chacha20poly1305::ChaCha20Poly1305;
 use md5::Md5;
 use rand::{Rng, RngCore};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::common::{BoxPacketConn, BoxStream, PacketConn, TargetAddr};
+use crate::common::{BoxPacketConn, BoxStream, ManagedStream, PacketConn, TargetAddr};
 use crate::outbound::Outbound;
 use crate::transport::{dial_transport, SecurityConfig, TransportConfig};
 use kdf::{kdf, kdf16};
@@ -286,7 +287,7 @@ impl ErrorSlot {
 }
 
 pub struct Tunnel {
-    pub stream: DuplexStream,
+    pub stream: ManagedStream,
     #[allow(dead_code)]
     pub errors: ErrorSlot,
 }
@@ -324,13 +325,13 @@ pub async fn connect_tcp(
     let mut enc = ChunkCodec::new(sec, &req_key, &req_iv);
     let mut dec = ChunkCodec::new(sec, &resp_key, &resp_iv);
 
-    let (app, inner) = tokio::io::duplex(64 * 1024);
+    let (app, inner) = tokio::io::duplex(32 * 1024);
     let (mut app_r, mut app_w) = tokio::io::split(inner);
     let (mut tcp_r, mut tcp_w) = tokio::io::split(base);
     let errors = ErrorSlot::default();
 
     let errs = errors.clone();
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let res: Result<()> = async {
             tcp_w.write_all(&sealed).await?;
             let mut buf = vec![0u8; MAX_CHUNK];
@@ -342,6 +343,7 @@ pub async fn connect_tcp(
                     break;
                 }
             }
+            let _ = tcp_w.shutdown().await;
             Ok(())
         }
         .await;
@@ -351,7 +353,7 @@ pub async fn connect_tcp(
     });
 
     let errs = errors.clone();
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         let res: Result<()> = async {
             read_response_header(&mut tcp_r, &resp_key, &resp_iv, resp_v).await?;
             loop {
@@ -378,13 +380,25 @@ pub async fn connect_tcp(
         let _ = app_w.shutdown().await;
     });
 
-    Ok(Tunnel { stream: app, errors })
+    Ok(Tunnel {
+        stream: ManagedStream::new(app, vec![up_task, dn_task]),
+        errors,
+    })
 }
 
 struct VmessUdpConn {
     tx: mpsc::Sender<Vec<u8>>,
     rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     errors: ErrorSlot,
+    tasks: [JoinHandle<()>; 2],
+}
+
+impl Drop for VmessUdpConn {
+    fn drop(&mut self) {
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -429,13 +443,13 @@ pub async fn connect_udp(
     let mut enc = ChunkCodec::new(sec, &req_key, &req_iv);
     let mut dec = ChunkCodec::new(sec, &resp_key, &resp_iv);
 
-    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(64);
-    let (dn_tx, dn_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(16);
+    let (dn_tx, dn_rx) = mpsc::channel::<Vec<u8>>(16);
     let (mut tcp_r, mut tcp_w) = tokio::io::split(base);
     let errors = ErrorSlot::default();
 
     let errs = errors.clone();
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let res: Result<()> = async {
             tcp_w.write_all(&sealed).await?;
             while let Some(pkt) = up_rx.recv().await {
@@ -447,6 +461,7 @@ pub async fn connect_udp(
             }
             let eof = enc.seal(&[])?;
             let _ = tcp_w.write_all(&eof).await;
+            let _ = tcp_w.shutdown().await;
             Ok(())
         }
         .await;
@@ -456,7 +471,7 @@ pub async fn connect_udp(
     });
 
     let errs = errors.clone();
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         let res: Result<()> = async {
             read_response_header(&mut tcp_r, &resp_key, &resp_iv, resp_v).await?;
             loop {
@@ -488,6 +503,7 @@ pub async fn connect_udp(
         tx: up_tx,
         rx: AsyncMutex::new(dn_rx),
         errors,
+        tasks: [up_task, dn_task],
     }))
 }
 

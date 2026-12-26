@@ -17,7 +17,7 @@ use std::ptr::{null, null_mut};
 
 use anyhow::{bail, Result};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
+use windows_sys::Win32::Foundation::{FreeLibrary, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
     DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
@@ -292,19 +292,29 @@ impl RouteGuard {
             match ip {
                 IpAddr::V4(v4) => {
                     if let Some(dr) = default_route4 {
-                        let row = make_route_row(dr.luid, IpAddr::V4(v4), 32, dr.gateway, 5);
-                        if add_route(&row).is_ok() {
-                            guard.installed.push(row);
-                            guard.bypass_count += 1;
+                        let row = make_route_row(dr.luid, IpAddr::V4(v4), 32, dr.gateway, 0);
+                        match add_route(&row) {
+                            Ok(()) => {
+                                guard.installed.push(row);
+                                guard.bypass_count += 1;
+                            }
+                            Err(e) => {
+                                log_warn!("tun/win", "failed to install IPv4 bypass route {v4}/32: {e:#}");
+                            }
                         }
                     }
                 }
                 IpAddr::V6(v6) => {
                     if let Some(dr) = default_route6 {
-                        let row = make_route_row(dr.luid, IpAddr::V6(v6), 128, dr.gateway, 5);
-                        if add_route(&row).is_ok() {
-                            guard.installed.push(row);
-                            guard.bypass_count += 1;
+                        let row = make_route_row(dr.luid, IpAddr::V6(v6), 128, dr.gateway, 0);
+                        match add_route(&row) {
+                            Ok(()) => {
+                                guard.installed.push(row);
+                                guard.bypass_count += 1;
+                            }
+                            Err(e) => {
+                                log_warn!("tun/win", "failed to install IPv6 bypass route {v6}/128: {e:#}");
+                            }
                         }
                     }
                 }
@@ -313,7 +323,7 @@ impl RouteGuard {
 
         // 2. Install split default IPv4 routes (0.0.0.0/1 + 128.0.0.0/1 -> Wintun).
         for net in [Ipv4Addr::new(0, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0)] {
-            let row = make_route_row(tun_luid, IpAddr::V4(net), 1, None, 5);
+            let row = make_route_row(tun_luid, IpAddr::V4(net), 1, None, 0);
             add_route(&row)?;
             guard.installed.push(row);
         }
@@ -324,7 +334,7 @@ impl RouteGuard {
                 Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0),
                 Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0),
             ] {
-                let row = make_route_row(tun_luid, IpAddr::V6(net), 1, None, 5);
+                let row = make_route_row(tun_luid, IpAddr::V6(net), 1, None, 0);
                 if add_route(&row).is_ok() {
                     guard.installed.push(row);
                 }
@@ -353,7 +363,7 @@ impl RouteGuard {
             match ip {
                 IpAddr::V4(v4) => {
                     if let Some(dr) = default_route4 {
-                        let row = make_route_row(dr.luid, IpAddr::V4(v4), 32, dr.gateway, 5);
+                        let row = make_route_row(dr.luid, IpAddr::V4(v4), 32, dr.gateway, 0);
                         if add_route(&row).is_ok() {
                             added.push(row);
                         }
@@ -361,7 +371,7 @@ impl RouteGuard {
                 }
                 IpAddr::V6(v6) => {
                     if let Some(dr) = default_route6 {
-                        let row = make_route_row(dr.luid, IpAddr::V6(v6), 128, dr.gateway, 5);
+                        let row = make_route_row(dr.luid, IpAddr::V6(v6), 128, dr.gateway, 0);
                         if add_route(&row).is_ok() {
                             added.push(row);
                         }
@@ -424,6 +434,7 @@ pub fn flush_dns_cache() {
                 let f: FnDnsFlushResolverCache = std::mem::transmute(sym);
                 let _ = f();
             }
+            FreeLibrary(h);
         }
     }
 }
@@ -444,6 +455,7 @@ pub fn configure_interface_dns(luid: u64, dns4: Ipv4Addr, dns6: Option<Ipv6Addr>
             bail!("LoadLibraryA(iphlpapi.dll) failed");
         }
         let Some(sym) = GetProcAddress(h, b"SetInterfaceDnsSettings\0".as_ptr()) else {
+            FreeLibrary(h);
             bail!("SetInterfaceDnsSettings not available on this Windows version (requires Win10 2004+)");
         };
         let set_dns: FnSetInterfaceDnsSettings = std::mem::transmute(sym);
@@ -467,6 +479,7 @@ pub fn configure_interface_dns(luid: u64, dns4: Ipv4Addr, dns6: Option<Ipv6Addr>
         };
         let rc4 = set_dns(guid, &settings4);
         if rc4 != NO_ERROR {
+            FreeLibrary(h);
             bail!("SetInterfaceDnsSettings(IPv4={dns4}) failed with Win32 error {rc4}");
         }
 
@@ -493,6 +506,7 @@ pub fn configure_interface_dns(luid: u64, dns4: Ipv4Addr, dns6: Option<Ipv6Addr>
                 log_warn!("tun/dns", "SetInterfaceDnsSettings(IPv6={ip6}) returned Win32 error {rc6}");
             }
         }
+        FreeLibrary(h);
         flush_dns_cache();
     }
     Ok(())

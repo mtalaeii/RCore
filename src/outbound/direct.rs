@@ -44,10 +44,9 @@ impl PacketConn for DirectUdp {
     }
 
     async fn recv(&self) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; 65535];
+        let mut buf = vec![0u8; 16384];
         let n = self.sock.recv(&mut buf).await?;
-        buf.truncate(n);
-        Ok(buf)
+        Ok(buf[..n].to_vec())
     }
 }
 

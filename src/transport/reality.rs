@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::common::BoxStream;
+use crate::common::{BoxStream, ManagedStream};
 use crate::log_trace;
 
 fn describe_tls_alert(body: &[u8]) -> String {
@@ -868,12 +868,12 @@ pub async fn connect_reality(mut stream: BoxStream, cfg: &RealityConfig) -> Resu
     let mut c_app = TrafficCipher::from_secret(cs, &c_app_secret);
     let mut s_app = TrafficCipher::from_secret(cs, &s_app_secret);
 
-    let (app, inner) = tokio::io::duplex(64 * 1024);
+    let (app, inner) = tokio::io::duplex(32 * 1024);
     let (mut app_r, mut app_w) = tokio::io::split(inner);
     let (mut net_r, mut net_w) = tokio::io::split(stream);
 
     // Uplink: app -> TLS 1.3 Application Data records
-    tokio::spawn(async move {
+    let up_task = tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_TLS_PLAINTEXT];
         loop {
             match app_r.read(&mut buf).await {
@@ -898,7 +898,7 @@ pub async fn connect_reality(mut stream: BoxStream, cfg: &RealityConfig) -> Resu
     });
 
     // Downlink: TLS 1.3 Application Data records -> app
-    tokio::spawn(async move {
+    let dn_task = tokio::spawn(async move {
         loop {
             let Ok((hdr, body)) = read_tls_record(&mut net_r).await else {
                 break;
@@ -930,7 +930,7 @@ pub async fn connect_reality(mut stream: BoxStream, cfg: &RealityConfig) -> Resu
         let _ = app_w.shutdown().await;
     });
 
-    Ok(Box::new(app))
+    Ok(Box::new(ManagedStream::new(app, vec![up_task, dn_task])))
 }
 
 #[cfg(test)]

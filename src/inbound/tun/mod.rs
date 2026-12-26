@@ -185,8 +185,8 @@ pub async fn serve(
         None
     };
 
-    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(2048);
-    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(512);
 
     let stack_sd = shutdown.clone();
     let stack_cfg = StackConfig {
@@ -393,8 +393,8 @@ pub async fn serve(
         }
     }
 
-    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(2048);
-    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(512);
 
     let stack_sd = shutdown.clone();
     let stack_cfg = StackConfig {
