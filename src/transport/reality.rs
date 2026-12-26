@@ -13,6 +13,7 @@
 //!    `Finished` MAC verification.
 //! 5. Exposes an encrypted RFC 8446 TLS 1.3 record stream as a plain `BoxStream`.
 
+use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -27,11 +28,12 @@ use ml_kem::kem::Decapsulate;
 use ml_kem::{Ciphertext, EncodedSizeUser, KemCore, MlKem768};
 use rand::RngCore;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::common::{BoxStream, ManagedStream};
-use crate::log_trace;
+use crate::log::format_error_chain;
+use crate::{log_error, log_trace, log_warn};
 
 fn describe_tls_alert(body: &[u8]) -> String {
     if body.len() < 2 {
@@ -469,15 +471,34 @@ fn build_reality_client_hello(
 }
 
 async fn read_tls_record<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<([u8; 5], Vec<u8>)> {
+    read_tls_record_opt(r)
+        .await?
+        .ok_or_else(|| anyhow!("unexpected EOF reading TLS record header"))
+}
+
+/// Read a single TLS record, returning `Ok(None)` on clean EOF at record boundary.
+async fn read_tls_record_opt<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<Option<([u8; 5], Vec<u8>)>> {
     let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr).await.context("reading TLS record header")?;
+    let mut got = 0usize;
+    while got < 5 {
+        let n = r.read(&mut hdr[got..]).await.context("reading TLS record header")?;
+        if n == 0 {
+            if got == 0 {
+                return Ok(None);
+            }
+            bail!("unexpected EOF inside TLS record header ({got}/5 bytes)");
+        }
+        got += n;
+    }
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     if len > 18432 {
         bail!("TLS record too large ({len} bytes)");
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await.context("reading TLS record body")?;
-    Ok((hdr, body))
+    Ok(Some((hdr, body)))
 }
 
 enum ServerKeyShare {
@@ -633,9 +654,205 @@ fn verify_reality_cert(cert_der: &[u8], auth_key: &[u8; 32]) -> Result<Verifying
     VerifyingKey::from_bytes(&pub_bytes).context("invalid Ed25519 verifying key")
 }
 
+/// Split REALITY TLS 1.3 connection whose reader and writer can independently
+/// switch to raw TCP direct-copy mode at an exact TLS record boundary for
+/// XTLS-RPRX-Vision (zero read-ahead race).
+pub struct RealityConn {
+    pub reader: RealityReader,
+    pub writer: RealityWriter,
+}
+
+pub struct RealityReader {
+    net_r: ReadHalf<BoxStream>,
+    cipher: TrafficCipher,
+    plaintext_buf: VecDeque<u8>,
+    direct_mode: bool,
+}
+
+pub struct RealityWriter {
+    net_w: WriteHalf<BoxStream>,
+    cipher: TrafficCipher,
+    direct_mode: bool,
+}
+
+impl RealityReader {
+    /// Switch downlink to raw TCP passthrough (XTLS-RPRX-Vision `CMD_PADDING_DIRECT`).
+    pub fn enable_direct_mode(&mut self) {
+        self.direct_mode = true;
+    }
+
+    pub async fn read(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if !self.plaintext_buf.is_empty() {
+            let (front, _) = self.plaintext_buf.as_slices();
+            if front.is_empty() {
+                self.plaintext_buf.make_contiguous();
+            }
+            let (front, _) = self.plaintext_buf.as_slices();
+            let n = front.len().min(dst.len());
+            dst[..n].copy_from_slice(&front[..n]);
+            self.plaintext_buf.drain(..n);
+            return Ok(n);
+        }
+        if self.direct_mode {
+            return Ok(self.net_r.read(dst).await?);
+        }
+
+        loop {
+            let Some((hdr, body)) = read_tls_record_opt(&mut self.net_r).await? else {
+                return Ok(0);
+            };
+            match hdr[0] {
+                REC_CHANGE_CIPHER_SPEC => continue,
+                REC_ALERT => {
+                    if !(body.len() >= 2 && body[1] == 0) {
+                        log_warn!(
+                            "reality",
+                            "outer plaintext TLS alert: {}",
+                            describe_tls_alert(&body)
+                        );
+                    }
+                    return Ok(0);
+                }
+                REC_APP_DATA => {
+                    let (inner_type, pt) = self
+                        .cipher
+                        .open_record(&hdr, &body)
+                        .context("REALITY outer TLS 1.3 record decryption failed (bad_record_mac)")?;
+                    match inner_type {
+                        REC_APP_DATA => {
+                            if !pt.is_empty() {
+                                let n = pt.len().min(dst.len());
+                                dst[..n].copy_from_slice(&pt[..n]);
+                                if n < pt.len() {
+                                    self.plaintext_buf.extend(&pt[n..]);
+                                }
+                                return Ok(n);
+                            }
+                        }
+                        REC_HANDSHAKE => {
+                            // Ignore post-handshake messages like NewSessionTicket (4).
+                            let _ = HS_NEW_SESSION_TICKET;
+                        }
+                        REC_ALERT => {
+                            if !(pt.len() >= 2 && pt[1] == 0) {
+                                log_warn!(
+                                    "reality",
+                                    "outer encrypted TLS alert: {}",
+                                    describe_tls_alert(&pt)
+                                );
+                            }
+                            return Ok(0);
+                        }
+                        _ => {}
+                    }
+                }
+                other => bail!("unexpected outer TLS record type {other} in REALITY stream"),
+            }
+        }
+    }
+
+    pub async fn read_exact(&mut self, dst: &mut [u8]) -> Result<()> {
+        let mut off = 0usize;
+        while off < dst.len() {
+            let n = self.read(&mut dst[off..]).await?;
+            if n == 0 {
+                bail!("unexpected EOF reading REALITY stream ({off}/{} bytes)", dst.len());
+            }
+            off += n;
+        }
+        Ok(())
+    }
+}
+
+impl RealityWriter {
+    /// Switch uplink to raw TCP passthrough (XTLS-RPRX-Vision `CMD_PADDING_DIRECT`).
+    pub fn enable_direct_mode(&mut self) {
+        self.direct_mode = true;
+    }
+
+    pub async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        if self.direct_mode {
+            self.net_w.write_all(data).await?;
+            return Ok(());
+        }
+        for chunk in data.chunks(MAX_TLS_PLAINTEXT) {
+            let rec = self.cipher.seal_record(REC_APP_DATA, chunk)?;
+            self.net_w.write_all(&rec).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn flush(&mut self) -> Result<()> {
+        self.net_w.flush().await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        if !self.direct_mode {
+            if let Ok(rec) = self.cipher.seal_record(REC_ALERT, &[1, 0]) {
+                let _ = self.net_w.write_all(&rec).await;
+            }
+        }
+        self.net_w.shutdown().await?;
+        Ok(())
+    }
+}
+
+impl RealityConn {
+    /// Wrap this REALITY connection as a standard encrypted `BoxStream` (non-Vision mode).
+    pub fn into_box_stream(self) -> BoxStream {
+        let (app, inner) = tokio::io::duplex(32 * 1024);
+        let (mut app_r, mut app_w) = tokio::io::split(inner);
+        let mut writer = self.writer;
+        let mut reader = self.reader;
+
+        let up_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_TLS_PLAINTEXT];
+            loop {
+                match app_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = writer.shutdown().await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if let Err(e) = writer.write_all(&buf[..n]).await {
+                            log_warn!("reality", "uplink write error: {}", format_error_chain(&e));
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let dn_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_TLS_PLAINTEXT];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if app_w.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        log_error!("reality", "downlink error: {}", format_error_chain(&e));
+                        break;
+                    }
+                }
+            }
+            let _ = app_w.shutdown().await;
+        });
+
+        Box::new(ManagedStream::new(app, vec![up_task, dn_task]))
+    }
+}
+
 /// Complete a pure-Rust XTLS REALITY TLS 1.3 handshake over `stream` and return
-/// the encrypted duplex `BoxStream`.
-pub async fn connect_reality(mut stream: BoxStream, cfg: &RealityConfig) -> Result<BoxStream> {
+/// a split `RealityConn` (supporting atomic XTLS-RPRX-Vision direct-copy switching).
+pub async fn connect_reality_conn(mut stream: BoxStream, cfg: &RealityConfig) -> Result<RealityConn> {
     let (client_priv, mlkem_dk, ch, auth_key) = {
         let mut rng = rand::thread_rng();
         let client_priv = StaticSecret::random_from_rng(&mut rng);
@@ -864,73 +1081,30 @@ pub async fn connect_reality(mut stream: BoxStream, cfg: &RealityConfig) -> Resu
     stream.write_all(&flight).await?;
     stream.flush().await?;
 
-    // Transition to TLS 1.3 Application Data duplex stream!
-    let mut c_app = TrafficCipher::from_secret(cs, &c_app_secret);
-    let mut s_app = TrafficCipher::from_secret(cs, &s_app_secret);
+    // Transition to TLS 1.3 Application Data split connection!
+    let c_app = TrafficCipher::from_secret(cs, &c_app_secret);
+    let s_app = TrafficCipher::from_secret(cs, &s_app_secret);
+    let (net_r, net_w) = tokio::io::split(stream);
 
-    let (app, inner) = tokio::io::duplex(32 * 1024);
-    let (mut app_r, mut app_w) = tokio::io::split(inner);
-    let (mut net_r, mut net_w) = tokio::io::split(stream);
+    Ok(RealityConn {
+        reader: RealityReader {
+            net_r,
+            cipher: s_app,
+            plaintext_buf: VecDeque::new(),
+            direct_mode: false,
+        },
+        writer: RealityWriter {
+            net_w,
+            cipher: c_app,
+            direct_mode: false,
+        },
+    })
+}
 
-    // Uplink: app -> TLS 1.3 Application Data records
-    let up_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; MAX_TLS_PLAINTEXT];
-        loop {
-            match app_r.read(&mut buf).await {
-                Ok(0) | Err(_) => {
-                    // Send close_notify alert (best-effort)
-                    if let Ok(rec) = c_app.seal_record(REC_ALERT, &[1, 0]) {
-                        let _ = net_w.write_all(&rec).await;
-                    }
-                    let _ = net_w.shutdown().await;
-                    break;
-                }
-                Ok(n) => {
-                    let Ok(rec) = c_app.seal_record(REC_APP_DATA, &buf[..n]) else {
-                        break;
-                    };
-                    if net_w.write_all(&rec).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    // Downlink: TLS 1.3 Application Data records -> app
-    let dn_task = tokio::spawn(async move {
-        loop {
-            let Ok((hdr, body)) = read_tls_record(&mut net_r).await else {
-                break;
-            };
-            match hdr[0] {
-                REC_CHANGE_CIPHER_SPEC => continue,
-                REC_ALERT => break,
-                REC_APP_DATA => {
-                    let Ok((inner_type, pt)) = s_app.open_record(&hdr, &body) else {
-                        break;
-                    };
-                    match inner_type {
-                        REC_APP_DATA => {
-                            if !pt.is_empty() && app_w.write_all(&pt).await.is_err() {
-                                break;
-                            }
-                        }
-                        REC_HANDSHAKE => {
-                            // Ignore post-handshake messages like NewSessionTicket (4)
-                            let _ = HS_NEW_SESSION_TICKET;
-                        }
-                        REC_ALERT => break,
-                        _ => {}
-                    }
-                }
-                _ => break,
-            }
-        }
-        let _ = app_w.shutdown().await;
-    });
-
-    Ok(Box::new(ManagedStream::new(app, vec![up_task, dn_task])))
+/// Complete a pure-Rust XTLS REALITY TLS 1.3 handshake over `stream` and return
+/// the encrypted duplex `BoxStream`.
+pub async fn connect_reality(stream: BoxStream, cfg: &RealityConfig) -> Result<BoxStream> {
+    Ok(connect_reality_conn(stream, cfg).await?.into_box_stream())
 }
 
 #[cfg(test)]
@@ -1112,6 +1286,186 @@ mod tests {
         let mut out = vec![0u8; 64];
         let n = s.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"REALITY-OK:secret-vless");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reality_vision_tls13_direct_copy_roundtrip() {
+        use crate::outbound::vless::vision::wrap_vision;
+        use crate::transport::{VisionOuterConn, VisionOuterReader, VisionOuterWriter};
+
+        let server_static_priv = StaticSecret::random_from_rng(rand::thread_rng());
+        let server_static_pub = PublicKey::from(&server_static_priv);
+        let short_id = [0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0];
+        let uuid = [0x55u8; 16];
+
+        let cfg = RealityConfig {
+            sni: "www.microsoft.com".into(),
+            public_key: *server_static_pub.as_bytes(),
+            short_id,
+            alpn: vec![],
+        };
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+
+        let srv = tokio::spawn(async move {
+            // 1. REALITY Server handshake (same as above)
+            let (_hdr, ch) = read_tls_record(&mut server_io).await.unwrap();
+            let client_random = &ch[6..38];
+            let enc_sid = ch[39..71].to_vec();
+            let client_pub_bytes: [u8; 32] = ch[ch.len() - 32..].try_into().unwrap();
+            let shared = server_static_priv.diffie_hellman(&PublicKey::from(client_pub_bytes));
+            let hk = Hkdf::<Sha256>::new(Some(&client_random[..20]), shared.as_bytes());
+            let mut auth_key = [0u8; 32];
+            hk.expand(b"REALITY", &mut auth_key).unwrap();
+
+            let server_eph_priv = StaticSecret::random_from_rng(rand::thread_rng());
+            let server_eph_pub = PublicKey::from(&server_eph_priv);
+            let mut sh_exts = Vec::new();
+            push_ext(&mut sh_exts, 0x002b, &[0x03, 0x04]);
+            let mut ks = vec![0x00, 0x1d, 0x00, 0x20];
+            ks.extend_from_slice(server_eph_pub.as_bytes());
+            push_ext(&mut sh_exts, 0x0033, &ks);
+
+            let mut sh_body = vec![0x03, 0x03];
+            sh_body.extend_from_slice(&[8u8; 32]);
+            sh_body.push(32);
+            sh_body.extend_from_slice(&enc_sid);
+            sh_body.extend_from_slice(&[0x13, 0x01, 0x00]);
+            sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
+            sh_body.extend_from_slice(&sh_exts);
+
+            let mut sh = vec![HS_SERVER_HELLO, 0, (sh_body.len() >> 8) as u8, sh_body.len() as u8];
+            sh.extend_from_slice(&sh_body);
+            let mut sh_rec = vec![REC_HANDSHAKE, 0x03, 0x03, (sh.len() >> 8) as u8, sh.len() as u8];
+            sh_rec.extend_from_slice(&sh);
+            server_io.write_all(&sh_rec).await.unwrap();
+
+            let cs = CipherSuite::Aes128GcmSha256;
+            let ecdhe = server_eph_priv.diffie_hellman(&PublicKey::from(client_pub_bytes));
+            let zero = vec![0u8; 32];
+            let empty_h = cs.hash(&[]);
+            let early = cs.hkdf_extract(&zero, &zero);
+            let hs_sec = cs.hkdf_extract(&cs.derive_secret(&early, b"derived", &empty_h), ecdhe.as_bytes());
+            let mut transcript = [ch.as_slice(), sh.as_slice()].concat();
+            let ch_sh_h = cs.hash(&transcript);
+            let c_hs = cs.derive_secret(&hs_sec, b"c hs traffic", &ch_sh_h);
+            let s_hs = cs.derive_secret(&hs_sec, b"s hs traffic", &ch_sh_h);
+            let mut s_hs_c = TrafficCipher::from_secret(cs, &s_hs);
+            let mut c_hs_c = TrafficCipher::from_secret(cs, &c_hs);
+
+            let ee = vec![HS_ENCRYPTED_EXTENSIONS, 0, 0, 2, 0, 0];
+            transcript.extend_from_slice(&ee);
+            let ed_sk = SigningKey::from_bytes(&[3u8; 32]);
+            let ed_pk = ed_sk.verifying_key();
+            let cert_der = make_mock_reality_cert(ed_pk.as_bytes(), &auth_key);
+            let mut cert_payload = vec![0u8];
+            let entry_len = 3 + cert_der.len() + 2;
+            cert_payload.extend_from_slice(&[0, (entry_len >> 8) as u8, entry_len as u8]);
+            cert_payload.extend_from_slice(&[0, (cert_der.len() >> 8) as u8, cert_der.len() as u8]);
+            cert_payload.extend_from_slice(&cert_der);
+            cert_payload.extend_from_slice(&[0, 0]);
+            let mut cert_msg = vec![HS_CERTIFICATE, 0, (cert_payload.len() >> 8) as u8, cert_payload.len() as u8];
+            cert_msg.extend_from_slice(&cert_payload);
+            transcript.extend_from_slice(&cert_msg);
+
+            let th_cv = cs.hash(&transcript);
+            let mut to_sign = vec![0x20u8; 64];
+            to_sign.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+            to_sign.extend_from_slice(&th_cv);
+            let sig = ed_sk.sign(&to_sign);
+            let mut cv_msg = vec![HS_CERTIFICATE_VERIFY, 0, 0, 68, 0x08, 0x07, 0x00, 0x40];
+            cv_msg.extend_from_slice(&sig.to_bytes());
+            transcript.extend_from_slice(&cv_msg);
+
+            let th_fin = cs.hash(&transcript);
+            let fin_key = cs.hkdf_expand_label(&s_hs, b"finished", &[], 32);
+            let fin_mac = cs.hmac(&fin_key, &th_fin);
+            let mut fin_msg = vec![HS_FINISHED, 0, 0, 32];
+            fin_msg.extend_from_slice(&fin_mac);
+            transcript.extend_from_slice(&fin_msg);
+
+            let flight = [ee, cert_msg, cv_msg, fin_msg].concat();
+            server_io.write_all(&s_hs_c.seal_record(REC_HANDSHAKE, &flight).unwrap()).await.unwrap();
+
+            let (h1, _) = read_tls_record(&mut server_io).await.unwrap();
+            assert_eq!(h1[0], REC_CHANGE_CIPHER_SPEC);
+            let (h2, b2) = read_tls_record(&mut server_io).await.unwrap();
+            let (_t, pt) = c_hs_c.open_record(&h2, &b2).unwrap();
+            assert_eq!(pt[0], HS_FINISHED);
+
+            let sf_h = cs.hash(&transcript);
+            let master = cs.hkdf_extract(&cs.derive_secret(&hs_sec, b"derived", &empty_h), &zero);
+            let mut c_app = TrafficCipher::from_secret(cs, &cs.derive_secret(&master, b"c ap traffic", &sf_h));
+            let mut s_app = TrafficCipher::from_secret(cs, &cs.derive_secret(&master, b"s ap traffic", &sf_h));
+
+            // 2. Read VLESS hdr + Vision block 1 (inner TLS ClientHello) inside outer REALITY
+            let (hd1, bd1) = read_tls_record(&mut server_io).await.unwrap();
+            let (_, pt1) = c_app.open_record(&hd1, &bd1).unwrap();
+            assert_eq!(&pt1[..4], b"VLSH");
+            assert_eq!(&pt1[4..20], &uuid);
+            assert_eq!(pt1[20], 0x00); // CMD_PADDING_CONTINUE
+
+            // 3. Reply with VLESS resp hdr + Vision block with inner TLS 1.3 ServerHello + CMD_PADDING_DIRECT
+            let mut inner_sh_body = vec![0x03, 0x03];
+            inner_sh_body.extend_from_slice(&[0x22u8; 32]);
+            inner_sh_body.push(0);
+            inner_sh_body.extend_from_slice(&[0x13, 0x01, 0x00]);
+            inner_sh_body.extend_from_slice(&[0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+            let mut inner_sh = vec![0x16, 0x03, 0x03];
+            inner_sh.extend_from_slice(&((4 + inner_sh_body.len()) as u16).to_be_bytes());
+            inner_sh.extend_from_slice(&[0x02, 0, 0, inner_sh_body.len() as u8]);
+            inner_sh.extend_from_slice(&inner_sh_body);
+
+            let mut resp_blk = vec![0x00, 0x00]; // VLESS response header
+            resp_blk.extend_from_slice(&uuid);
+            resp_blk.push(0x02); // CMD_PADDING_DIRECT
+            resp_blk.extend_from_slice(&(inner_sh.len() as u16).to_be_bytes());
+            resp_blk.extend_from_slice(&4u16.to_be_bytes());
+            resp_blk.extend_from_slice(&inner_sh);
+            resp_blk.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            server_io.write_all(&s_app.seal_record(REC_APP_DATA, &resp_blk).unwrap()).await.unwrap();
+
+            // 4. Immediately write RAW direct-copy inner TLS record WITHOUT outer REALITY encryption!
+            let raw_server_appdata = b"\x17\x03\x03\x00\x0bRAW-SRV-TLS";
+            server_io.write_all(raw_server_appdata).await.unwrap();
+            server_io.flush().await.unwrap();
+
+            // 5. Read client's inner TLS 1.3 AppData block (must be CMD_PADDING_DIRECT inside outer REALITY)
+            let (hd2, bd2) = read_tls_record(&mut server_io).await.unwrap();
+            let (_, pt2) = c_app.open_record(&hd2, &bd2).unwrap();
+            assert_eq!(pt2[0], 0x02); // CMD_PADDING_DIRECT!
+
+            // 6. Read client's NEXT chunk as RAW TCP (NO outer REALITY decryption!)
+            let mut raw_client = vec![0u8; 16];
+            server_io.read_exact(&mut raw_client).await.unwrap();
+            assert_eq!(&raw_client, b"\x17\x03\x03\x00\x0bRAW-CLI-TLS");
+        });
+
+        let rconn = connect_reality_conn(Box::new(client_io), &cfg).await.unwrap();
+        let vconn = VisionOuterConn {
+            reader: VisionOuterReader::Reality(rconn.reader),
+            writer: VisionOuterWriter::Reality(rconn.writer),
+        };
+        let mut s = wrap_vision(vconn, uuid, b"VLSH".to_vec());
+
+        // Client sends inner TLS ClientHello
+        s.write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00])
+            .await
+            .unwrap();
+        // Client reads inner ServerHello (55B) + raw direct-copy server record (16B) seamlessly!
+        let mut got = vec![0u8; 55 + 16];
+        s.read_exact(&mut got).await.unwrap();
+        assert!(got.ends_with(b"\x17\x03\x03\x00\x0bRAW-SRV-TLS"));
+
+        // Client sends first TLS 1.3 AppData (triggers CMD_PADDING_DIRECT + switch to raw TCP)
+        s.write_all(b"\x17\x03\x03\x00\x05FIRST").await.unwrap();
+        // Yield briefly so the two writes are processed as distinct chunks by Vision
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Client sends second TLS 1.3 AppData -> must go over RAW TCP!
+        s.write_all(b"\x17\x03\x03\x00\x0bRAW-CLI-TLS").await.unwrap();
+        s.flush().await.unwrap();
+
         srv.await.unwrap();
     }
 }

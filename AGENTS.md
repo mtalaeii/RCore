@@ -8,6 +8,7 @@ Read `PROJECT.md` at the start of a task for the current module map and roadmap.
 
 ## Build & Workflow Preferences
 - **Do NOT run local builds (`cargo build`, `cargo check`, `cargo test`) unless the user explicitly asks.** GitHub Actions (`.github/workflows/ci.yml`) automatically runs tests and builds release binaries for Linux `x86_64`, Linux `aarch64` (static musl), and Windows `x86_64` (MSVC with `windows/rcore.manifest` + `windows/rcore.rc`).
+- **Auto-commit locally after changes (do not push)**: Once edits are verified, stage intended files (checking `git status` / public hygiene first) and create a local `git commit` automatically so the user can just run `git push`.
 - Keep changes clean, carefully type-checked by inspection when local builds are disabled, and update `PROJECT.md` / `README.md` when adding features.
 
 ## Pure-Rust Core Invariants
@@ -17,6 +18,7 @@ Read `PROJECT.md` at the start of a task for the current module map and roadmap.
 
 ## Hard-Won Protocol, TUN & Memory Guardrails
 - **XTLS REALITY (`src/transport/reality.rs`)**: Always offer post-quantum `X25519MLKEM768` (`0x11ec`) before `X25519` (`0x001d`) in `ClientHello`; verify `HMAC-SHA512(auth_key, ed25519_pub)` + Ed25519 `CertificateVerify` + `Finished`.
+- **XTLS-RPRX-Vision (`src/outbound/vless/vision.rs`, `src/transport/reality.rs`, `src/transport/tls.rs`)**: Only emit `CMD_PADDING_DIRECT` (`0x02`) after verifying inner TLS 1.3 `ServerHello` (`supported_versions == 0x0304`, non-HRR, cipher `!= 0x1305`), and atomically switch outer REALITY/TLS read/write halves to raw TCP using single-record reads (no read-ahead past record boundaries). Always log post-connect TLS/Vision/VMess/TUN stream errors instead of silently breaking.
 - **Linux & Windows TUN (`src/inbound/tun/`)**:
   - Assign TUN `.1` and `smoltcp` peer `.2` (IPv4 & IPv6) with split default routes (`0.0.0.0/1` + `128.0.0.0/1`, `::/1` + `8000::/1`), `/32`/`/128` proxy bypass (metric offset `0` on Windows), and 3s WAN watchdog.
   - Socket pinning (`SO_BINDTODEVICE` on Linux, `IP_UNICAST_IF`/`IPV6_UNICAST_IF` on Windows) must fail hard when TUN is active to prevent routing loops.

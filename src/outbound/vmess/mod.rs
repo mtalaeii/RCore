@@ -25,8 +25,10 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::common::{BoxPacketConn, BoxStream, ManagedStream, PacketConn, TargetAddr};
+use crate::log::format_error_chain;
 use crate::outbound::Outbound;
 use crate::transport::{dial_transport, SecurityConfig, TransportConfig};
+use crate::{log_error, log_warn};
 use kdf::{kdf, kdf16};
 
 const MAX_CHUNK: usize = 8192;
@@ -348,7 +350,9 @@ pub async fn connect_tcp(
         }
         .await;
         if let Err(e) = res {
-            errs.set(&e.context("uplink"));
+            let err = e.context("uplink");
+            log_warn!("vmess", "TCP {}", format_error_chain(&err));
+            errs.set(&err);
         }
     });
 
@@ -375,7 +379,9 @@ pub async fn connect_tcp(
         }
         .await;
         if let Err(e) = res {
-            errs.set(&e.context("downlink"));
+            let err = e.context("downlink");
+            log_error!("vmess", "TCP {}", format_error_chain(&err));
+            errs.set(&err);
         }
         let _ = app_w.shutdown().await;
     });
@@ -466,7 +472,9 @@ pub async fn connect_udp(
         }
         .await;
         if let Err(e) = res {
-            errs.set(&e.context("udp uplink"));
+            let err = e.context("udp uplink");
+            log_warn!("vmess", "{}", format_error_chain(&err));
+            errs.set(&err);
         }
     });
 
@@ -495,7 +503,9 @@ pub async fn connect_udp(
         }
         .await;
         if let Err(e) = res {
-            errs.set(&e.context("udp downlink"));
+            let err = e.context("udp downlink");
+            log_error!("vmess", "{}", format_error_chain(&err));
+            errs.set(&err);
         }
     });
 

@@ -620,11 +620,21 @@ async fn handle_inbound_packet(
                             };
                             let (mut ur, mut uw) = tokio::io::split(upstream);
                             let w_down = w.clone();
+                            let target_up = target.clone();
+                            let tag_up = tag.clone();
+                            let dom_up = dom_label.clone();
                             let down = async move {
                                 let mut buf = vec![0u8; 8192];
                                 loop {
                                     match ur.read(&mut buf).await {
-                                        Ok(0) | Err(_) => break,
+                                        Ok(0) => break,
+                                        Err(e) => {
+                                            log_error!(
+                                                "tun/tcp",
+                                                "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] read error: {e}"
+                                            );
+                                            break;
+                                        }
                                         Ok(n) => {
                                             if from_up_tx.send(buf[..n].to_vec()).await.is_err() {
                                                 break;
@@ -638,7 +648,11 @@ async fn handle_inbound_packet(
                             };
                             let up = async move {
                                 while let Some(data) = to_up_rx.recv().await {
-                                    if uw.write_all(&data).await.is_err() {
+                                    if let Err(e) = uw.write_all(&data).await {
+                                        log_error!(
+                                            "tun/tcp",
+                                            "{src_ip}:{src_port} -> {target_up}{dom_up} [{tag_up}] write error: {e}"
+                                        );
                                         break;
                                     }
                                 }
@@ -745,21 +759,38 @@ async fn handle_inbound_packet(
                                 while let Ok(Some(dgram)) =
                                     tokio::time::timeout(UDP_IDLE_TIMEOUT, rx.recv()).await
                                 {
-                                    if conn.send(&dgram).await.is_err() {
+                                    if let Err(e) = conn.send(&dgram).await {
+                                        log_error!(
+                                            "tun/udp",
+                                            "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] send error: {}",
+                                            format_error_chain(&e)
+                                        );
                                         break;
                                     }
                                 }
                             };
                             let dn = async {
-                                while let Ok(Ok(reply)) =
-                                    tokio::time::timeout(UDP_IDLE_TIMEOUT, conn.recv()).await
-                                {
-                                    if let Some(ip_pkt) = build_udp_ip_packet(
-                                        dst_ip, dst_port, src_ip, src_port, &reply,
-                                    ) {
-                                        if out_tx.send(ip_pkt).await.is_err() {
+                                loop {
+                                    match tokio::time::timeout(UDP_IDLE_TIMEOUT, conn.recv()).await
+                                    {
+                                        Ok(Ok(reply)) => {
+                                            if let Some(ip_pkt) = build_udp_ip_packet(
+                                                dst_ip, dst_port, src_ip, src_port, &reply,
+                                            ) {
+                                                if out_tx.send(ip_pkt).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Ok(Err(e)) => {
+                                            log_error!(
+                                                "tun/udp",
+                                                "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] recv error: {}",
+                                                format_error_chain(&e)
+                                            );
                                             break;
                                         }
+                                        Err(_) => break,
                                     }
                                 }
                             };
@@ -772,14 +803,14 @@ async fn handle_inbound_packet(
                         Ok(Err(e)) => {
                             log_error!(
                                 "tun/udp",
-                                "{src_ip}:{src_port} -> {target} [{tag}] failed: {}",
+                                "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] failed: {}",
                                 format_error_chain(&e)
                             );
                         }
                         Err(_) => {
                             log_error!(
                                 "tun/udp",
-                                "{src_ip}:{src_port} -> {target} [{tag}] connect timed out after {}s",
+                                "{src_ip}:{src_port} -> {target}{dom_label} [{tag}] connect timed out after {}s",
                                 UDP_CONNECT_TIMEOUT.as_secs()
                             );
                         }

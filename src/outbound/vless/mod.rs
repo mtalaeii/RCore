@@ -14,8 +14,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::common::{BoxPacketConn, BoxStream, ManagedStream, PacketConn, TargetAddr};
+use crate::log_warn;
 use crate::outbound::Outbound;
-use crate::transport::{dial_transport, SecurityConfig, TransportConfig};
+use crate::transport::{dial_transport, dial_vision_transport, SecurityConfig, TransportConfig};
 
 const VLESS_VERSION: u8 = 0x00;
 const CMD_TCP: u8 = 0x01;
@@ -92,15 +93,35 @@ pub async fn wrap_vless_tcp(mut stream: BoxStream, header: Vec<u8>) -> Result<Bo
     // Downlink: strip VLESS response header `[ver: 0x00, addons_len, ...addons]` then raw copy
     let dn_task = tokio::spawn(async move {
         let mut rh = [0u8; 2];
-        if net_r.read_exact(&mut rh).await.is_ok() && rh[0] == VLESS_VERSION {
-            if rh[1] > 0 {
-                let mut skip = vec![0u8; rh[1] as usize];
-                if net_r.read_exact(&mut skip).await.is_err() {
-                    let _ = app_w.shutdown().await;
-                    return;
+        match net_r.read_exact(&mut rh).await {
+            Ok(_) if rh[0] == VLESS_VERSION => {
+                if rh[1] > 0 {
+                    let mut skip = vec![0u8; rh[1] as usize];
+                    if let Err(e) = net_r.read_exact(&mut skip).await {
+                        log_warn!("vless", "failed reading VLESS response addons: {e}");
+                        let _ = app_w.shutdown().await;
+                        return;
+                    }
+                }
+                if let Err(e) = tokio::io::copy(&mut net_r, &mut app_w).await {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe
+                        && e.kind() != std::io::ErrorKind::ConnectionReset
+                    {
+                        log_warn!("vless", "downlink copy error: {e}");
+                    }
                 }
             }
-            let _ = tokio::io::copy(&mut net_r, &mut app_w).await;
+            Ok(_) => {
+                log_warn!(
+                    "vless",
+                    "unexpected VLESS response version {} (expected {VLESS_VERSION})",
+                    rh[0]
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(e) => {
+                log_warn!("vless", "failed reading VLESS response header: {e}");
+            }
         }
         let _ = app_w.shutdown().await;
     });
@@ -240,15 +261,6 @@ impl Outbound for VlessOutbound {
     }
 
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxStream> {
-        let stream = dial_transport(
-            self.server_addr,
-            &self.server_host,
-            self.bind_iface.as_deref(),
-            &self.security,
-            &self.transport,
-        )
-        .await?;
-
         let use_vision = self.flow.eq_ignore_ascii_case("xtls-rprx-vision")
             && self.security.is_tls_or_reality()
             && matches!(self.transport, TransportConfig::Tcp);
@@ -263,8 +275,23 @@ impl Outbound for VlessOutbound {
         )?;
 
         if use_vision {
-            Ok(vision::wrap_vision(stream, *self.uuid.as_bytes(), header))
+            let conn = dial_vision_transport(
+                self.server_addr,
+                &self.server_host,
+                self.bind_iface.as_deref(),
+                &self.security,
+            )
+            .await?;
+            Ok(vision::wrap_vision(conn, *self.uuid.as_bytes(), header))
         } else {
+            let stream = dial_transport(
+                self.server_addr,
+                &self.server_host,
+                self.bind_iface.as_deref(),
+                &self.security,
+                &self.transport,
+            )
+            .await?;
             wrap_vless_tcp(stream, header).await
         }
     }
