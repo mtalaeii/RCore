@@ -11,9 +11,12 @@
 //!    `dns.rules -> local-dns`) by resolving them directly via the `direct` outbound.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs as unix_fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -28,7 +31,9 @@ use crate::config::DnsConfig;
 use crate::log::format_error_chain;
 use crate::outbound::Outbound;
 use crate::router::Router;
-use crate::{log_debug, log_info, log_trace, log_warn};
+#[cfg(unix)]
+use crate::log_info;
+use crate::{log_debug, log_trace, log_warn};
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE_ENTRIES: usize = 512;
@@ -388,12 +393,16 @@ impl DnsProxy {
     }
 }
 
+#[cfg(unix)]
 const RESOLV_MARKER: &str = "# Managed temporarily by rcore TUN";
+#[cfg(unix)]
 const BACKUP_FILE: &str = "/run/rcore-resolv.conf.bak";
+#[cfg(unix)]
 const BACKUP_LINK: &str = "/run/rcore-resolv.conf.link";
 
 /// Recover `/etc/resolv.conf` if a previous `rcore --tun` instance crashed or was
 /// killed with `SIGKILL` before restoring it. Must run BEFORE resolving proxy hosts!
+#[cfg(unix)]
 pub fn recover_stale_resolv_conf() {
     let path = Path::new("/etc/resolv.conf");
     let Ok(text) = fs::read_to_string(path) else {
@@ -436,6 +445,10 @@ pub fn recover_stale_resolv_conf() {
     }
 }
 
+#[cfg(not(unix))]
+pub fn recover_stale_resolv_conf() {}
+
+#[cfg(unix)]
 enum SavedResolvConf {
     Symlink(PathBuf),
     File(Vec<u8>),
@@ -446,11 +459,13 @@ enum SavedResolvConf {
 /// Safely unlinks any existing symlink (e.g. `systemd-resolved`) before writing
 /// so systemd's runtime file is never mutated, persists a backup in `/run` for
 /// crash recovery, and restores the exact previous symlink or file on `Drop`.
+#[cfg(unix)]
 pub struct ResolvConfGuard {
     path: PathBuf,
     saved: Option<SavedResolvConf>,
 }
 
+#[cfg(unix)]
 impl ResolvConfGuard {
     pub fn install(dns4: Ipv4Addr, dns6: Option<Ipv6Addr>) -> Result<Self> {
         // Never back up our own temporary resolv.conf if a stale one somehow remained.
@@ -512,6 +527,7 @@ impl ResolvConfGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ResolvConfGuard {
     fn drop(&mut self) {
         self.restore();

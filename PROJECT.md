@@ -12,7 +12,8 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 ```
 src/
   main.rs                    CLI: run | gen-config | info | tcping | ping | real-delay | ws | loss | all + global -c/-L/--log-format/--log-file
-  log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & errno diagnostics)
+  elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (UAC ShellExecuteExW runas)
+  log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & OS errno diagnostics)
   common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)
   config/
     mod.rs                   CoreConfig (sing-box-style JSON config + builder from share links)
@@ -43,9 +44,11 @@ src/
     http.rs                  Pure-Rust HTTP/HTTPS proxy (CONNECT tunnel + plain HTTP forwarding + Basic auth)
     mixed.rs                 Single-port auto-detecting SOCKS5 + HTTP proxy
     tun/
-      mod.rs                 Linux TUN inbound orchestrator
-      device.rs              Pure-Rust /dev/net/tun (ioctl TUNSETIFF + tokio AsyncFd)
-      netlink.rs             Pure-Rust Linux rtnetlink (AF_NETLINK): IP/MTU/UP, split default routes, bypass routes, RAII restore
+      mod.rs                 Cross-platform TUN inbound orchestrator (Linux + Windows)
+      device.rs              Linux `/dev/net/tun` (ioctl TUNSETIFF + tokio AsyncFd)
+      netlink.rs             Linux rtnetlink (AF_NETLINK): IP/MTU/UP, split default routes, bypass routes, WAN watchdog, RAII restore
+      win_device.rs          Windows Wintun (`wintun.dll` dynamic loader via Win32 LoadLibraryW)
+      win_net.rs             Windows IP Helper API (`GetIpForwardTable2`, `CreateIpForwardEntry2`, `SetInterfaceDnsSettings`, RAII restore)
       dns.rs                 Anti-poisoning DNS-over-TCP proxy, local-DNS rules, reverse IP->domain map for TUN geosite routing, RAII `/etc/resolv.conf` guard
       stack.rs               Pure-Rust userspace TCP/IP stack (smoltcp any_ip TCP + smoltcp::wire UDP NAT + reverse-DNS routing + ICMP)
   net.rs                     TLS wrapper (rustls) & URL targets for probes
@@ -74,6 +77,8 @@ src/
 - [x] Pure-Rust dual-stack IPv4 + IPv6 Linux TUN + `smoltcp` + `rtnetlink` + anti-poisoning DNS-over-TCP hijack
 - [x] Full `sing-box` 1.11/1.12+ JSON config support (files AND inline JSON strings `-c '{ ... }'`)
 - [x] Pure-Rust GeoIP / GeoSite `.srs` binary rule-set engine (`geoip-ir`, `geosite-ir`, remote detour download + cache + TUN reverse-DNS matching)
+- [x] Full Windows CLI + Wintun TUN + IP Helper API routing + UAC auto-elevation + native ICMP ping (`IcmpSendEcho`)
+- [x] Linux TUN auto-elevation (`sudo` password, falling back to `su` root password when sudo is unavailable)
 - [ ] More protocols: Trojan, Shadowsocks, WireGuard, Hysteria2
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output

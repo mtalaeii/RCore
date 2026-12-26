@@ -687,7 +687,9 @@ fn cache_path_for(tag: &str, format: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    PathBuf::from(format!("/tmp/rcore-rulesets/{safe}.{ext}"))
+    std::env::temp_dir()
+        .join("rcore-rulesets")
+        .join(format!("{safe}.{ext}"))
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {

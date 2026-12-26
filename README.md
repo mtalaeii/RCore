@@ -12,7 +12,11 @@ A **100% pure-Rust** proxy core (in the spirit of `sing-box` / `xray`) with buil
   - **XTLS REALITY TLS 1.3** (post-quantum `X25519MLKEM768` + `X25519`, AES-256-GCM SessionId, HMAC-SHA512 cert auth, Ed25519 `CertificateVerify`)
   - **TLS 1.2 / 1.3** (`rustls`), **TCP**, **WebSocket**, **HTTPUpgrade**, and **gRPC (Gun HTTP/2)**
 - **Inbounds**
-  - **Linux Dual-Stack TUN (IPv4 + IPv6)**: `/dev/net/tun` ioctl, pure-Rust `rtnetlink` split-default auto-routing with `/32`/`/128` proxy bypass and WAN reconnect watchdog, `smoltcp` userspace TCP/IP stack, anti-poisoning DNS-over-TCP hijack with RAII `/etc/resolv.conf` guard & crash recovery
+  - **Linux & Windows Dual-Stack TUN (IPv4 + IPv6)**:
+    - **Linux**: `/dev/net/tun` ioctl + pure-Rust `rtnetlink` split-default auto-routing + `/32`/`/128` proxy bypass + WAN reconnect watchdog + `/etc/resolv.conf` RAII guard & crash recovery
+    - **Windows**: WireGuard's signed `wintun.dll` (loaded dynamically) + pure-Rust Win32 IP Helper API (`CreateIpForwardEntry2`, `IP_UNICAST_IF` loop protection, `SetInterfaceDnsSettings` DNS hijack)
+    - **Shared Userspace Stack**: `smoltcp` TCP/IP stack + anti-poisoning DNS-over-TCP proxy
+    - **Auto-Elevation**: Linux automatically prompts via `sudo` (or falls back to `su` root password if the user lacks sudo access); Windows automatically shows the native UAC Administrator prompt
   - **SOCKS5** (TCP CONNECT + UDP ASSOCIATE + auth), **HTTP/HTTPS** (CONNECT + plain forwarding), and **Mixed** (single-port auto-detect)
 - **Routing & `sing-box` Compatibility**
   - Accepts `vless://` / `vmess://` links, plain-text link lists, native JSON, **and `sing-box` (1.11 / 1.12+) JSON** (both `.json` files and inline JSON strings `-c '{ ... }'`)
@@ -24,38 +28,48 @@ A **100% pure-Rust** proxy core (in the spirit of `sing-box` / `xray`) with buil
 ## Building
 
 ```bash
-# Native build (e.g. x86_64 Linux)
+# Linux (x86_64)
 cargo build --release
 
-# Static ARM64 build (e.g. Raspberry Pi / aarch64 Linux)
+# Linux ARM64 static binary (e.g. Raspberry Pi)
 rustup target add aarch64-unknown-linux-musl
 cargo build --release --target aarch64-unknown-linux-musl
+
+# Windows (x86_64, native MSVC or GitHub Actions)
+cargo build --release
 ```
+
+### Windows TUN Setup (`--tun`)
+1. Download the official signed `wintun.dll` from [wintun.net](https://www.wintun.net/).
+2. Extract `wintun/bin/amd64/wintun.dll` into the same folder as `rcore.exe` (or `C:\Windows\System32`).
+3. Run `rcore.exe run -c "vless://..." --tun` (or `-c singbox.json`) — `rcore` will automatically request Administrator privileges via Windows UAC.
+
+*(SOCKS5, HTTP, Mixed, `sing-box` JSON, `.srs` rule-sets, and all diagnostics including `ping` work on Windows with **no** `wintun.dll` and **no** Administrator privileges.)*
 
 ## Quick Start
 
 ```bash
 # 1. Start local SOCKS5 (:1080) + HTTP (:8080) from a share link
-./target/release/rcore run -c "vless://..."
-./target/release/rcore run -c "vmess://..."
+./rcore run -c "vless://..."
+./rcore run -c "vmess://..."
 
-# 2. Full Linux system tunnel (TUN, requires root or CAP_NET_ADMIN)
-sudo ./target/release/rcore run -c "vless://..." --tun
+# 2. Full system tunnel (auto-elevates: Linux sudo/su root prompt, Windows UAC prompt)
+./rcore run -c "vless://..." --tun
 
 # 3. Run directly from a sing-box JSON file (including TUN & .srs GeoIP/GeoSite rules)
-sudo ./target/release/rcore run -c singbox.json -L info
+./rcore run -c singbox.json -L info
 
 # 4. Run from an inline sing-box JSON string
-sudo ./target/release/rcore run -c '{"inbounds":[{"type":"tun",...}],"outbounds":[...],"route":{...}}'
+./rcore run -c '{"inbounds":[{"type":"tun",...}],"outbounds":[...],"route":{...}}'
 
 # 5. Generate a starter JSON config
-./target/release/rcore gen-config -c "vless://..." --tun > config.json
+./rcore gen-config -c "vless://..." --tun > config.json
 
 # 6. Diagnostics
-./target/release/rcore info -c "vless://..."
-./target/release/rcore real-delay -c "vless://..."
-./target/release/rcore all -c links.txt
-./target/release/rcore loss -c links.txt -n 30
+./rcore info -c "vless://..."
+./rcore real-delay -c "vless://..."
+./rcore all -c links.txt
+./rcore loss -c links.txt -n 30
 ```
 
 ## Running Tests

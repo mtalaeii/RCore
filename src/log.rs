@@ -160,7 +160,24 @@ fn is_stderr_tty() -> bool {
     unsafe {
         libc::isatty(libc::STDERR_FILENO) == 1
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            STD_ERROR_HANDLE,
+        };
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        if h.is_null() {
+            return false;
+        }
+        let mut mode: u32 = 0;
+        if GetConsoleMode(h, &mut mode) == 0 {
+            return false;
+        }
+        let _ = SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
@@ -235,8 +252,10 @@ pub fn format_error_chain(err: &anyhow::Error) -> String {
     out
 }
 
-/// Format an OS error with its symbolic Linux errno name (e.g. `EPERM (errno 1)`).
+/// Format an OS error with its symbolic Linux errno or Windows Win32/WinSock name.
+#[allow(dead_code)]
 pub fn describe_os_error(errno: i32) -> String {
+    #[cfg(unix)]
     let sym = match errno {
         libc::EPERM => "EPERM (operation not permitted — needs sudo or CAP_NET_ADMIN/CAP_NET_RAW)",
         libc::ENOENT => "ENOENT (file, route, or kernel device not found)",
@@ -256,6 +275,25 @@ pub fn describe_os_error(errno: i32) -> String {
         libc::ETIMEDOUT => "ETIMEDOUT (connection timed out)",
         _ => "OS error",
     };
+    #[cfg(windows)]
+    let sym = match errno {
+        5 => "ERROR_ACCESS_DENIED (needs Administrator privileges)",
+        126 => "ERROR_MOD_NOT_FOUND (required DLL missing — check wintun.dll)",
+        1223 => "ERROR_CANCELLED (UAC prompt cancelled by user)",
+        10013 => "WSAEACCES (socket permission denied)",
+        10048 => "WSAEADDRINUSE (port already in use by another process)",
+        10049 => "WSAEADDRNOTAVAIL (cannot assign requested local address)",
+        10050 => "WSAENETDOWN (network interface is down)",
+        10051 => "WSAENETUNREACH (no route to network — check Wi-Fi/Ethernet gateway)",
+        10054 => "WSAECONNRESET (connection reset by peer)",
+        10060 => "WSAETIMEDOUT (connection timed out)",
+        10061 => "WSAECONNREFUSED (remote port refused connection)",
+        10065 => "WSAEHOSTUNREACH (host unreachable on local network)",
+        _ => "Win32/WinSock error",
+    };
+    #[cfg(not(any(unix, windows)))]
+    let sym = "OS error";
+
     let io_msg = io::Error::from_raw_os_error(errno);
     format!("{sym} [errno={errno}: {io_msg}]")
 }
@@ -429,9 +467,18 @@ mod tests {
     }
 
     #[test]
-    fn describes_linux_errno() {
-        let s = describe_os_error(libc::EPERM);
-        assert!(s.contains("EPERM"));
-        assert!(s.contains("CAP_NET_ADMIN"));
+    fn describes_os_errno() {
+        #[cfg(unix)]
+        {
+            let s = describe_os_error(libc::EPERM);
+            assert!(s.contains("EPERM"));
+            assert!(s.contains("CAP_NET_ADMIN"));
+        }
+        #[cfg(windows)]
+        {
+            let s = describe_os_error(5);
+            assert!(s.contains("ERROR_ACCESS_DENIED"));
+            assert!(s.contains("Administrator"));
+        }
     }
 }

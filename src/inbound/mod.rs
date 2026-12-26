@@ -40,11 +40,11 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
     // Detect original IPv4 + IPv6 default routes BEFORE modifying routes so
     // outbound sockets can bind to the WAN interface and bypass routes work.
     let (default_route4, default_route6) = if has_tun_auto_route {
-        let r4 = match tun::netlink::detect_default_route() {
+        let r4 = match tun::net::detect_default_route() {
             Ok(scan) => {
                 if let Some(d) = scan.default {
                     log_info!(
-                        "core/netlink",
+                        "core/route",
                         "detected physical WAN IPv4 iface={} (ifindex={}) gw={:?} metric={}",
                         d.iface_name,
                         d.oif,
@@ -55,19 +55,19 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
                 } else {
                     emit_diagnostic(
                         LogLevel::Warn,
-                        "core/netlink",
+                        "core/route",
                         Diagnostic {
-                            summary: "no IPv4 default route (0.0.0.0/0) found in kernel RT_TABLE_MAIN",
+                            summary: "no IPv4 default route (0.0.0.0/0) found in system routing table",
                             cause: Some(format!(
                                 "scanned {} unicast {} route(s); seen={:?}",
                                 scan.total_main_routes, scan.family_name, scan.seen_routes
                             )),
                             detail: Some(
-                                "TUN auto-route cannot add /32 bypass route via a physical gateway or pin SO_BINDTODEVICE"
+                                "TUN auto-route cannot add /32 bypass route via a physical gateway or pin outbound sockets"
                                     .into(),
                             ),
                             hint: Some(
-                                "ensure Wi-Fi/Ethernet is connected with a default gateway (`ip route`), or pass --no-auto-route",
+                                "ensure Wi-Fi/Ethernet is connected with a default gateway, or pass --no-auto-route",
                             ),
                         },
                     );
@@ -77,22 +77,22 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
             Err(e) => {
                 emit_diagnostic(
                     LogLevel::Error,
-                    "core/netlink",
+                    "core/route",
                     Diagnostic {
-                        summary: "failed to query IPv4 routing table via AF_NETLINK (RTM_GETROUTE)",
+                        summary: "failed to query IPv4 routing table",
                         cause: Some(format_error_chain(&e)),
                         detail: None,
-                        hint: Some("verify Linux kernel netlink support and permissions"),
+                        hint: Some("verify network permissions and active network adapter"),
                     },
                 );
                 None
             }
         };
-        let r6 = match tun::netlink::detect_default_route6() {
+        let r6 = match tun::net::detect_default_route6() {
             Ok(scan) => {
                 if let Some(d) = scan.default {
                     log_info!(
-                        "core/netlink",
+                        "core/route",
                         "detected physical WAN IPv6 iface={} (ifindex={}) gw={:?} metric={}",
                         d.iface_name,
                         d.oif,
@@ -102,15 +102,15 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
                     Some(d)
                 } else {
                     log_debug!(
-                        "core/netlink",
-                        "no IPv6 default route in RT_TABLE_MAIN ({} unicast IPv6 routes seen)",
+                        "core/route",
+                        "no IPv6 default route ({} unicast IPv6 routes seen)",
                         scan.total_main_routes
                     );
                     None
                 }
             }
             Err(e) => {
-                log_debug!("core/netlink", "IPv6 route table query skipped: {e:#}");
+                log_debug!("core/route", "IPv6 route table query skipped: {e:#}");
                 None
             }
         };

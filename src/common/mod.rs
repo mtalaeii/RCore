@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
 use anyhow::{Context, Result};
@@ -90,6 +91,47 @@ pub fn bind_to_device<F: AsRawFd>(sock: &F, iface: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bind a raw socket to a specific Windows physical interface index using
+/// `IP_UNICAST_IF` (IPv4, big-endian) or `IPV6_UNICAST_IF` (IPv6, host-endian)
+/// so outbound traffic bypasses the Wintun adapter even when default routes point to TUN.
+#[cfg(windows)]
+pub fn bind_to_interface_index<S: std::os::windows::io::AsRawSocket>(
+    sock: &S,
+    iface: &str,
+    v6: bool,
+) -> Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET,
+    };
+
+    let ifindex: u32 = iface
+        .parse()
+        .with_context(|| format!("invalid Windows interface index '{iface}'"))?;
+    let (level, optname, val): (i32, i32, u32) = if v6 {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, ifindex)
+    } else {
+        (IPPROTO_IP, IP_UNICAST_IF, ifindex.to_be())
+    };
+    let ret = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as SOCKET,
+            level,
+            optname,
+            &val as *const u32 as *const u8,
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "{}(ifindex={ifindex})",
+                if v6 { "IPV6_UNICAST_IF" } else { "IP_UNICAST_IF" }
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Connect a TCP socket, optionally binding to an interface first to avoid TUN loops.
 /// If `bind_iface` is set, binding MUST succeed — otherwise an unbound socket could
 /// route back into `rcore0` and trigger a routing loop when the WAN interface flaps.
@@ -106,6 +148,16 @@ pub async fn dial_tcp(addr: SocketAddr, bind_iface: Option<&str>) -> Result<TcpS
             )
         })?;
     }
+    #[cfg(windows)]
+    if let Some(iface) = bind_iface {
+        bind_to_interface_index(&sock, iface, addr.is_ipv6()).with_context(|| {
+            format!(
+                "refusing to dial {addr} unbound while TUN is active (WAN interface '{iface}' unavailable)"
+            )
+        })?;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = bind_iface;
     let stream = sock
         .connect(addr)
         .await
@@ -128,5 +180,13 @@ pub async fn bind_udp(v6: bool, bind_iface: Option<&str>) -> Result<UdpSocket> {
             format!("refusing to bind UDP unbound while TUN is active (WAN interface '{iface}' unavailable)")
         })?;
     }
+    #[cfg(windows)]
+    if let Some(iface) = bind_iface {
+        bind_to_interface_index(&sock, iface, v6).with_context(|| {
+            format!("refusing to bind UDP unbound while TUN is active (WAN interface '{iface}' unavailable)")
+        })?;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = bind_iface;
     Ok(sock)
 }

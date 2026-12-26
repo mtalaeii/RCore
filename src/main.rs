@@ -1,5 +1,6 @@
 mod common;
 mod config;
+mod elevate;
 mod inbound;
 mod log;
 mod net;
@@ -87,7 +88,7 @@ enum Cmd {
         #[arg(long)]
         mixed: Option<SocketAddr>,
 
-        /// Enable complete Linux system tunnel (TUN interface + pure-Rust smoltcp stack + DNS hijack)
+        /// Enable complete system tunnel (Linux TUN / Windows Wintun + pure-Rust smoltcp stack + DNS hijack)
         #[arg(long)]
         tun: bool,
 
@@ -379,6 +380,18 @@ async fn run_main() -> Result<()> {
                 core_cfg.log.color = false;
             }
             log::init(&core_cfg.log)?;
+
+            // Auto-elevate when TUN is configured (Linux: sudo -> su root fallback; Windows: UAC prompt)
+            let needs_tun = core_cfg
+                .inbounds
+                .iter()
+                .any(|i| matches!(i, config::InboundConfig::Tun { .. }));
+            if needs_tun {
+                if let Some(code) = elevate::ensure_tun_privileges()? {
+                    std::process::exit(code);
+                }
+            }
+
             inbound::run_core(core_cfg).await
         }
         Cmd::GenConfig {

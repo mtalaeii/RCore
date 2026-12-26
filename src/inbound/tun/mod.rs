@@ -1,10 +1,23 @@
-//! Complete pure-Rust dual-stack (IPv4 + IPv6) Linux system tunnel (TUN) inbound
-//! with built-in anti-poisoning DNS-over-TCP hijack.
+//! Complete pure-Rust dual-stack (IPv4 + IPv6) system tunnel (TUN) inbound
+//! for **Linux** (`/dev/net/tun` + `rtnetlink`) and **Windows** (`wintun.dll` +
+//! Win32 IP Helper API), sharing one pure-Rust `smoltcp` TCP/IP stack and
+//! anti-poisoning DNS-over-TCP hijack.
 
+#[cfg(target_os = "linux")]
 pub mod device;
 pub mod dns;
+#[cfg(target_os = "linux")]
 pub mod netlink;
 pub mod stack;
+#[cfg(windows)]
+pub mod win_device;
+#[cfg(windows)]
+pub mod win_net;
+
+#[cfg(target_os = "linux")]
+pub use netlink as net;
+#[cfg(windows)]
+pub use win_net as net;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -17,9 +30,6 @@ use crate::config::DnsConfig;
 use crate::log::format_error_chain;
 use crate::router::Router;
 use crate::{log_error, log_info, log_warn};
-use device::TunDevice;
-use dns::ResolvConfGuard;
-use netlink::{configure_tun_interface, detect_default_route, detect_default_route6, DefaultRoute, RouteGuard};
 use stack::{peer_ip4, peer_ip6, StackConfig};
 
 pub struct TunOptions {
@@ -35,14 +45,21 @@ pub struct TunOptions {
     pub dns_cfg: DnsConfig,
 }
 
+#[cfg(target_os = "linux")]
 pub async fn serve(
     opts: TunOptions,
     router: Arc<Router>,
-    default_route4: Option<DefaultRoute>,
-    default_route6: Option<DefaultRoute>,
+    default_route4: Option<netlink::DefaultRoute>,
+    default_route6: Option<netlink::DefaultRoute>,
     bypass_ips: Vec<IpAddr>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    use device::TunDevice;
+    use dns::ResolvConfGuard;
+    use netlink::{
+        configure_tun_interface, detect_default_route, detect_default_route6, RouteGuard,
+    };
+
     let tun = Arc::new(TunDevice::open(&opts.interface_name)?);
     let ipv6_ok = configure_tun_interface(
         tun.ifindex,
@@ -87,8 +104,8 @@ pub async fn serve(
         None
     };
 
-    // WAN watchdog: if a physical interface (e.g. USB Ethernet `enu1u1`) resets
-    // and comes back with a new ifindex, automatically reinstall /32 bypass routes!
+    // WAN watchdog: if a physical interface (e.g. USB Ethernet) resets and comes
+    // back with a new ifindex, automatically reinstall /32 bypass routes!
     let watchdog = if let Some(ref rg) = route_guard {
         let rg = rg.clone();
         let bips = bypass_ips.clone();
@@ -241,5 +258,206 @@ pub async fn serve(
         rg.lock().await.restore();
         log_info!("tun", "routes restored, interface {} closed", tun.name);
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn serve(
+    opts: TunOptions,
+    router: Arc<Router>,
+    default_route4: Option<win_net::DefaultRoute>,
+    default_route6: Option<win_net::DefaultRoute>,
+    bypass_ips: Vec<IpAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use win_device::WintunDevice;
+    use win_net::{
+        configure_interface_dns, configure_tun_interface, detect_default_route,
+        detect_default_route6, flush_dns_cache, RouteGuard,
+    };
+
+    let tun = Arc::new(WintunDevice::open(&opts.interface_name)?);
+    let ipv6_ok = configure_tun_interface(
+        tun.luid,
+        opts.address,
+        opts.prefix,
+        opts.address6,
+        opts.prefix6,
+        opts.mtu,
+    )?;
+
+    let active_ip6 = ipv6_ok.then_some(opts.address6);
+    let route_guard = if opts.auto_route {
+        let g = RouteGuard::install(
+            tun.luid,
+            opts.address,
+            active_ip6,
+            default_route4.as_ref(),
+            default_route6.as_ref(),
+            &bypass_ips,
+        )?;
+        log_info!(
+            "tun",
+            "Wintun adapter '{}' UP ({}/{}{}, mtu {}), auto-route active (bypass: {:?})",
+            tun.name,
+            opts.address,
+            opts.prefix,
+            if ipv6_ok {
+                format!(", {}/{}", opts.address6, opts.prefix6)
+            } else {
+                String::new()
+            },
+            opts.mtu,
+            bypass_ips
+        );
+        Some(Arc::new(Mutex::new(g)))
+    } else {
+        log_info!(
+            "tun",
+            "Wintun adapter '{}' UP ({}/{}, mtu {}), manual routing mode",
+            tun.name, opts.address, opts.prefix, opts.mtu
+        );
+        None
+    };
+
+    // WAN watchdog for Windows interface changes (Wi-Fi / Ethernet reconnects)
+    let watchdog = if let Some(ref rg) = route_guard {
+        let rg = rg.clone();
+        let bips = bypass_ips.clone();
+        let mut last_oif4 = default_route4.as_ref().map(|d| (d.luid, d.gateway));
+        let mut last_oif6 = default_route6.as_ref().map(|d| (d.luid, d.gateway));
+        let mut sd_wd = shutdown.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sd_wd.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+                let cur4 = detect_default_route().ok().and_then(|s| s.default);
+                let cur6 = detect_default_route6().ok().and_then(|s| s.default);
+                let sig4 = cur4.as_ref().map(|d| (d.luid, d.gateway));
+                let sig6 = cur6.as_ref().map(|d| (d.luid, d.gateway));
+
+                if sig4 != last_oif4 || sig6 != last_oif6 {
+                    if let Some(ref d) = cur4 {
+                        log_warn!(
+                            "tun/win",
+                            "WAN IPv4 route changed -> ifindex={} (gw={:?}); refreshing bypass routes",
+                            d.oif,
+                            d.gateway
+                        );
+                    }
+                    if cur4.is_some() || cur6.is_some() {
+                        let mut g = rg.lock().await;
+                        match g.refresh_bypass_routes(cur4.as_ref(), cur6.as_ref(), &bips) {
+                            Ok(n) if n > 0 => {
+                                log_info!("tun/win", "reinstalled {n} proxy bypass route(s) after WAN recovery");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log_error!("tun/win", "failed to refresh bypass routes: {}", format_error_chain(&e));
+                            }
+                        }
+                    }
+                    last_oif4 = sig4;
+                    last_oif6 = sig6;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    if opts.auto_route && opts.hijack_dns {
+        let gw4 = peer_ip4(opts.address);
+        let gw6 = active_ip6.map(peer_ip6);
+        match configure_interface_dns(tun.luid, gw4, gw6) {
+            Ok(()) => {
+                log_info!(
+                    "tun/dns",
+                    "Windows DNS hijack active (adapter '{}' -> {gw4}{} -> {:?} via proxy TCP)",
+                    tun.name,
+                    gw6.map(|v| format!(", {v}")).unwrap_or_default(),
+                    opts.dns_servers
+                );
+            }
+            Err(e) => {
+                log_warn!(
+                    "tun/dns",
+                    "could not set Windows adapter DNS (DNS hijack still listens on {gw4}:53): {}",
+                    format_error_chain(&e)
+                );
+            }
+        }
+    }
+
+    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(2048);
+    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(2048);
+
+    let stack_sd = shutdown.clone();
+    let stack_cfg = StackConfig {
+        mtu: opts.mtu as usize,
+        tun_ip4: opts.address,
+        tun_prefix4: opts.prefix,
+        tun_ip6: active_ip6.map(|ip6| (ip6, opts.prefix6)),
+        hijack_dns: opts.hijack_dns,
+        dns_servers: opts.dns_servers,
+        dns_cfg: opts.dns_cfg,
+    };
+    let stack_task = tokio::spawn(stack::run_stack(rx_rx, tx_tx, stack_cfg, router, stack_sd));
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let tun_r = tun.clone();
+    let stop_r = stop_flag.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        while !stop_r.load(Ordering::Relaxed) {
+            match tun_r.read_packet_timeout(100) {
+                Ok(Some(pkt)) => {
+                    if rx_tx.blocking_send(pkt).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if !stop_r.load(Ordering::Relaxed) {
+                        log_error!("tun/wintun", "read error on {}: {e}", tun_r.name);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    let tun_w = tun.clone();
+    let mut sd_w = shutdown.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sd_w.changed() => break,
+                maybe = tx_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    if let Err(e) = tun_w.write_packet(&pkt) {
+                        log_error!("tun/wintun", "write error on {}: {e}", tun_w.name);
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = shutdown.changed().await;
+    stop_flag.store(true, Ordering::Relaxed);
+    if let Some(wd) = watchdog {
+        wd.abort();
+    }
+    writer.abort();
+    let _ = reader.await;
+    let _ = stack_task.await;
+
+    if let Some(ref rg) = route_guard {
+        rg.lock().await.restore();
+    }
+    flush_dns_cache();
+    log_info!("tun", "routes restored, Wintun adapter '{}' closed", tun.name);
     Ok(())
 }
