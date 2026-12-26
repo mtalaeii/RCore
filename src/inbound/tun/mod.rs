@@ -273,8 +273,8 @@ pub async fn serve(
     use std::sync::atomic::{AtomicBool, Ordering};
     use win_device::WintunDevice;
     use win_net::{
-        configure_interface_dns, configure_tun_interface, detect_default_route,
-        detect_default_route6, flush_dns_cache, RouteGuard,
+        configure_tun_interface, detect_default_route, detect_default_route6, flush_dns_cache,
+        RouteGuard, WindowsDnsGuard,
     };
 
     let downloaded_dll = win_device::ensure_wintun_dll(&router).await?;
@@ -370,29 +370,6 @@ pub async fn serve(
         None
     };
 
-    if opts.auto_route && opts.hijack_dns {
-        let gw4 = peer_ip4(opts.address);
-        let gw6 = active_ip6.map(peer_ip6);
-        match configure_interface_dns(tun.luid, gw4, gw6) {
-            Ok(()) => {
-                log_info!(
-                    "tun/dns",
-                    "Windows DNS hijack active (adapter '{}' -> {gw4}{} -> {:?} via proxy TCP)",
-                    tun.name,
-                    gw6.map(|v| format!(", {v}")).unwrap_or_default(),
-                    opts.dns_servers
-                );
-            }
-            Err(e) => {
-                log_warn!(
-                    "tun/dns",
-                    "could not set Windows adapter DNS (DNS hijack still listens on {gw4}:53): {}",
-                    format_error_chain(&e)
-                );
-            }
-        }
-    }
-
     let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(512);
     let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(512);
 
@@ -403,7 +380,7 @@ pub async fn serve(
         tun_prefix4: opts.prefix,
         tun_ip6: active_ip6.map(|ip6| (ip6, opts.prefix6)),
         hijack_dns: opts.hijack_dns,
-        dns_servers: opts.dns_servers,
+        dns_servers: opts.dns_servers.clone(),
         dns_cfg: opts.dns_cfg,
     };
     let stack_task = tokio::spawn(stack::run_stack(rx_rx, tx_tx, stack_cfg, router, stack_sd));
@@ -446,18 +423,54 @@ pub async fn serve(
         }
     });
 
+    // Install Windows DNS settings + NRPT catch-all AFTER the TUN stack/reader/writer
+    // are live so the very first DNS query after cache flush is answered immediately.
+    let mut dns_guard = if opts.auto_route && opts.hijack_dns {
+        let gw4 = peer_ip4(opts.address);
+        let gw6 = active_ip6.map(peer_ip6);
+        match WindowsDnsGuard::install(tun.luid, gw4, gw6) {
+            Ok(g) => {
+                log_info!(
+                    "tun/dns",
+                    "Windows DNS hijack active (adapter '{}' -> {gw4}{}{}, upstreams {:?} via proxy TCP)",
+                    tun.name,
+                    gw6.map(|v| format!(", {v}")).unwrap_or_default(),
+                    if g.nrpt_active() { ", NRPT anti-SMHNR active" } else { "" },
+                    opts.dns_servers
+                );
+                Some(g)
+            }
+            Err(e) => {
+                log_warn!(
+                    "tun/dns",
+                    "could not set Windows adapter DNS (DNS hijack still listens on {gw4}:53): {}",
+                    format_error_chain(&e)
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let _ = shutdown.changed().await;
     stop_flag.store(true, Ordering::Relaxed);
     if let Some(wd) = watchdog {
         wd.abort();
     }
+    // Restore DNS policy & routes immediately on shutdown so console-close timeouts
+    // never leave stale NRPT rules or routes behind.
+    if let Some(ref mut g) = dns_guard {
+        g.restore();
+        log_info!("tun/dns", "Windows NRPT DNS policy restored");
+    }
+    if let Some(ref rg) = route_guard {
+        rg.lock().await.restore();
+    }
     writer.abort();
     let _ = reader.await;
     let _ = stack_task.await;
 
-    if let Some(ref rg) = route_guard {
-        rg.lock().await.restore();
-    }
     flush_dns_cache();
     log_info!("tun", "routes restored, Wintun adapter '{}' closed", tun.name);
     Ok(())

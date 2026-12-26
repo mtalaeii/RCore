@@ -445,7 +445,12 @@ pub fn recover_stale_resolv_conf() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn recover_stale_resolv_conf() {
+    crate::inbound::tun::win_net::recover_stale_dns_policy();
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn recover_stale_resolv_conf() {}
 
 #[cfg(unix)]
