@@ -40,11 +40,15 @@ cargo build --release
 ```
 
 ### Windows TUN Setup (`--tun`)
-1. Download the official signed `wintun.dll` from [wintun.net](https://www.wintun.net/).
-2. Extract `wintun/bin/amd64/wintun.dll` into the same folder as `rcore.exe` (or `C:\Windows\System32`).
-3. Run `rcore.exe run -c "vless://..." --tun` (or `-c singbox.json`) — `rcore` will automatically request Administrator privileges via Windows UAC.
+Zero manual setup required:
+1. Run `rcore.exe run -c "vless://..." --tun` (or `-c singbox.json`).
+2. `rcore` automatically requests Administrator privileges via Windows UAC.
+3. On first run, if `wintun.dll` is not present, `rcore` detects your CPU architecture (`amd64` / `arm64` / `x86` / `arm`), downloads the official signed `wintun-0.14.1.zip` directly from [wintun.net](https://www.wintun.net/) (falling back through the proxy if needed), verifies its SHA-256 hash and ZIP CRC32, extracts `wintun.dll` next to `rcore.exe`, and starts the tunnel immediately.
 
 *(SOCKS5, HTTP, Mixed, `sing-box` JSON, `.srs` rule-sets, and all diagnostics including `ping` work on Windows with **no** `wintun.dll` and **no** Administrator privileges.)*
+
+### Note on Windows Defender / SmartScreen
+`rcore.exe` embeds a proper Windows 10/11 application manifest (`windows/rcore.manifest`) and PE `VERSIONINFO` metadata (`windows/rcore.rc`), and releases include `SHA256SUMS.txt` for verification. Because binaries built by GitHub Actions are not yet Authenticode code-signed, Windows SmartScreen may still show an "Unknown publisher" prompt on new releases until signed with a code-signing certificate (e.g. free open-source signing via [SignPath.io](https://signpath.io/) or Microsoft Trusted Signing) or submitted as a false positive to [Microsoft Security Intelligence](https://www.microsoft.com/en-us/wdsi/filesubmission).
 
 ## Quick Start
 

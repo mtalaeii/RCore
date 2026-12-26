@@ -713,7 +713,7 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn http_get_via_outbound(url_str: &str, outbound: &Arc<dyn Outbound>) -> Result<Vec<u8>> {
+pub(crate) async fn http_get_via_outbound(url_str: &str, outbound: &Arc<dyn Outbound>) -> Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut current = url_str.to_string();
     for _redirect in 0..4 {

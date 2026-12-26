@@ -277,7 +277,8 @@ pub async fn serve(
         detect_default_route6, flush_dns_cache, RouteGuard,
     };
 
-    let tun = Arc::new(WintunDevice::open(&opts.interface_name)?);
+    let downloaded_dll = win_device::ensure_wintun_dll(&router).await?;
+    let tun = Arc::new(WintunDevice::open(&opts.interface_name, downloaded_dll.as_deref())?);
     let ipv6_ok = configure_tun_interface(
         tun.luid,
         opts.address,
