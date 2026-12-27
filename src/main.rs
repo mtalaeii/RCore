@@ -28,7 +28,7 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
     about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Linux TUN) and diagnostics"
 )]
 struct Cli {
-    /// Config source: a `vless://` or `vmess://` link, an inline sing-box/rcore JSON string, a `.txt` links file, or a `.json` config file [env: RCORE_LINK]
+    /// Config source: a `vless://` or `vmess://` link, an inline sing-box JSON string, a `.txt` links file, or a sing-box `.json` config file [env: RCORE_LINK]
     #[arg(
         short = 'c',
         long = "config",
@@ -100,7 +100,7 @@ enum Cmd {
         #[arg(long)]
         no_auto_route: bool,
     },
-    /// Generate a ready-to-edit JSON config file from `-c` and print to stdout
+    /// Generate a `sing-box`-compatible JSON config from `-c` and print to stdout
     GenConfig {
         #[arg(long, default_value = "127.0.0.1:1080")]
         socks: SocketAddr,
@@ -285,21 +285,22 @@ fn load_core_config(
         return CoreConfig::from_proxy_link(&link, socks, http, mixed, tun, tun_name, auto_route);
     }
 
-    // 2. Inline raw JSON string (`sing-box` JSON or native `rcore` JSON)
+    // 2. Inline raw `sing-box` JSON string
     if trimmed.starts_with('{') {
-        let mut cfg = config::parse_json_config(trimmed).context("parsing inline JSON config")?;
+        let mut cfg =
+            config::parse_json_config(trimmed).context("parsing inline sing-box JSON config")?;
         apply_cli_inbound_overrides(&mut cfg, socks, http, mixed, tun, tun_name, auto_route);
         return Ok(cfg);
     }
 
-    // 3. File path (JSON config OR plain-text links file)
+    // 3. File path (`sing-box` JSON config OR plain-text links file)
     let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let path = Path::new(path_str);
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config '{}'", path.display()))?;
     if text.trim_start().starts_with('{') {
         let mut cfg = config::parse_json_config(&text)
-            .with_context(|| format!("parsing JSON config '{}'", path.display()))?;
+            .with_context(|| format!("parsing sing-box JSON config '{}'", path.display()))?;
         apply_cli_inbound_overrides(&mut cfg, socks, http, mixed, tun, tun_name, auto_route);
         return Ok(cfg);
     }
@@ -410,7 +411,7 @@ async fn run_main() -> Result<()> {
                 tun_name,
                 true,
             )?;
-            println!("{}", serde_json::to_string_pretty(&cfg)?);
+            println!("{}", config::to_singbox_json_pretty(&cfg)?);
             Ok(())
         }
         cmd => {

@@ -19,7 +19,7 @@ A **100% pure-Rust** proxy core (in the spirit of `sing-box` / `xray`) with buil
     - **Auto-Elevation**: Linux automatically prompts via `sudo` (or falls back to `su` root password if the user lacks sudo access); Windows automatically shows the native UAC Administrator prompt
   - **SOCKS5** (TCP CONNECT + UDP ASSOCIATE + auth), **HTTP/HTTPS** (CONNECT + plain forwarding), and **Mixed** (single-port auto-detect)
 - **Routing & `sing-box` Compatibility**
-  - Accepts `vless://` / `vmess://` links, plain-text link lists, native JSON, **and `sing-box` (1.11 / 1.12+) JSON** (both `.json` files and inline JSON strings `-c '{ ... }'`)
+  - Accepts `vless://` / `vmess://` links, plain-text link lists, and strictly **`sing-box` (1.11 / 1.12+) JSON** (both `.json` files and inline JSON strings `-c '{ ... }'`); `gen-config` emits `sing-box`-compatible JSON
   - Pure-Rust **`.srs` binary GeoIP / GeoSite rule-set engine** (zlib + succinct domain trie + sorted IPv4/IPv6 range sets), remote download via detour with on-disk caching, plus reverse-DNS IP→domain matching in TUN mode
 - **Built-in Diagnostics & Structured Logging**
   - `info`, `tcping`, pure-Rust `IPPROTO_ICMP` `ping`, `real-delay`, `ws` echo, `loss`, and `all`
@@ -66,7 +66,7 @@ Zero manual setup required:
 # 4. Run from an inline sing-box JSON string
 ./rcore run -c '{"inbounds":[{"type":"tun",...}],"outbounds":[...],"route":{...}}'
 
-# 5. Generate a starter JSON config
+# 5. Generate a sing-box-compatible JSON config
 ./rcore gen-config -c "vless://..." --tun > config.json
 
 # 6. Diagnostics

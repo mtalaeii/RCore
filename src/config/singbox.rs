@@ -1,19 +1,15 @@
-//! Full `sing-box` (1.11 / 1.12+) JSON configuration parser & translator.
+//! Strict `sing-box` (1.11 / 1.12+) JSON configuration parser & serializer.
 //!
-//! Allows passing standard `sing-box` JSON configs directly to `rcore` (either as
-//! a file `-c config.json` or an inline JSON string `-c '{ ... }'`), including:
-//! - `log.level`
-//! - `dns` (`local`, `fakeip`, rules routing specific domains to `local-dns`)
-//! - `inbounds` (`tun` with CIDR `address: [...]`, `socks`/`http`/`mixed` with `listen` + `listen_port`)
-//! - `outbounds` (`vmess`/`vless` with `server_port`, nested `tls` + `reality`, `transport`, `direct`, `block`)
-//! - `route` (`rules` with string-or-array fields, `ip_is_private`, `action: sniff/hijack-dns/route/reject`,
-//!   `rule_set` remote/local `.srs` files, `default_http_client`, and `http_clients` detour mapping)
+//! `rcore` accepts **only** `sing-box`-compatible JSON configurations (both
+//! files `-c config.json` and inline JSON strings `-c '{ ... }'`) and
+//! `gen-config` emits valid `sing-box` JSON that works unmodified in both
+//! `sing-box` and `rcore`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 use crate::config::{
     AuthConfig, CoreConfig, DnsConfig, InboundConfig, OutboundConfig, RouteConfig, RouteRule,
@@ -21,6 +17,260 @@ use crate::config::{
 use crate::log::{LogConfig, LogLevel};
 use crate::router::ruleset::RuleSetConfig;
 use crate::transport::{SecurityConfig, TransportConfig};
+
+const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "log",
+    "dns",
+    "ntp",
+    "certificate",
+    "endpoints",
+    "inbounds",
+    "outbounds",
+    "route",
+    "services",
+    "experimental",
+    "http_clients",
+];
+
+const ALLOWED_LOG_KEYS: &[&str] = &["disabled", "level", "output", "timestamp"];
+
+const ALLOWED_DNS_KEYS: &[&str] = &[
+    "servers",
+    "rules",
+    "final",
+    "strategy",
+    "disable_cache",
+    "disable_expire",
+    "independent_cache",
+    "cache_capacity",
+    "reverse_mapping",
+    "client_subnet",
+    "fakeip",
+];
+
+const ALLOWED_ROUTE_KEYS: &[&str] = &[
+    "rules",
+    "rule_set",
+    "final",
+    "auto_detect_interface",
+    "override_android_vpn",
+    "default_interface",
+    "default_mark",
+    "default_domain_resolver",
+    "default_network_interface",
+    "default_http_client",
+    "find_process",
+    "geoip",
+    "geosite",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+    "fallback_delay",
+];
+
+const ALLOWED_PROXY_INBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "listen",
+    "listen_port",
+    "bind_interface",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "udp_timeout",
+    "detour",
+    "sniff",
+    "sniff_override_destination",
+    "sniff_timeout",
+    "domain_strategy",
+    "udp_disable_domain_unmapping",
+    "users",
+    "tls",
+    "set_system_proxy",
+];
+
+const ALLOWED_TUN_INBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "interface_name",
+    "address",
+    "inet4_address",
+    "inet6_address",
+    "mtu",
+    "gso",
+    "auto_route",
+    "iproute2_table_index",
+    "iproute2_rule_index",
+    "auto_redirect",
+    "auto_redirect_input_mark",
+    "auto_redirect_output_mark",
+    "auto_redirect_reset_mark",
+    "auto_redirect_nfqueue",
+    "exclude_mptcp",
+    "loopback_address",
+    "strict_route",
+    "route_address",
+    "inet4_route_address",
+    "inet6_route_address",
+    "route_exclude_address",
+    "inet4_route_exclude_address",
+    "inet6_route_exclude_address",
+    "route_address_set",
+    "route_exclude_address_set",
+    "endpoint_independent_nat",
+    "udp_timeout",
+    "stack",
+    "include_interface",
+    "exclude_interface",
+    "include_uid",
+    "include_uid_range",
+    "exclude_uid",
+    "exclude_uid_range",
+    "include_android_user",
+    "include_package",
+    "exclude_package",
+    "platform",
+    "sniff",
+    "sniff_override_destination",
+    "sniff_timeout",
+    "domain_strategy",
+    "udp_disable_domain_unmapping",
+];
+
+const ALLOWED_VMESS_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "uuid",
+    "security",
+    "alter_id",
+    "global_padding",
+    "authenticated_length",
+    "network",
+    "tls",
+    "packet_encoding",
+    "multiplex",
+    "transport",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
+const ALLOWED_VLESS_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "uuid",
+    "flow",
+    "network",
+    "tls",
+    "multiplex",
+    "transport",
+    "packet_encoding",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
+const ALLOWED_DIRECT_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "override_address",
+    "override_port",
+    "proxy_protocol",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
+const ALLOWED_TLS_KEYS: &[&str] = &[
+    "enabled",
+    "disable_sni",
+    "server_name",
+    "insecure",
+    "alpn",
+    "min_version",
+    "max_version",
+    "cipher_suites",
+    "curve_preferences",
+    "certificate",
+    "certificate_path",
+    "certificate_public_key_sha256",
+    "client_certificate",
+    "client_certificate_path",
+    "client_key",
+    "client_key_path",
+    "fragment",
+    "fragment_fallback_delay",
+    "record_fragment",
+    "ech",
+    "utls",
+    "reality",
+];
+
+fn expect_object<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>> {
+    val.as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))
+}
+
+fn reject_unknown_keys(obj: &Map<String, Value>, allowed: &[&str], ctx: &str) -> Result<()> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            bail!("{ctx}: unknown or non-sing-box field '{key}'");
+        }
+    }
+    Ok(())
+}
 
 fn str_or_vec(v: Option<&Value>) -> Vec<String> {
     match v {
@@ -35,7 +285,11 @@ fn str_or_vec(v: Option<&Value>) -> Vec<String> {
 
 fn u16_or_vec(v: Option<&Value>) -> Vec<u16> {
     match v {
-        Some(Value::Number(n)) => n.as_u64().and_then(|x| u16::try_from(x).ok()).into_iter().collect(),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|x| u16::try_from(x).ok())
+            .into_iter()
+            .collect(),
         Some(Value::Array(arr)) => arr
             .iter()
             .filter_map(|x| x.as_u64().and_then(|p| u16::try_from(p).ok()))
@@ -46,81 +300,189 @@ fn u16_or_vec(v: Option<&Value>) -> Vec<u16> {
 
 fn parse_cidr_v4(s: &str) -> Option<(Ipv4Addr, u8)> {
     let (ip, p) = s.split_once('/')?;
-    Some((ip.parse().ok()?, p.parse().ok()?))
+    let prefix: u8 = p.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    Some((ip.parse().ok()?, prefix))
 }
 
 fn parse_cidr_v6(s: &str) -> Option<(Ipv6Addr, u8)> {
     let (ip, p) = s.split_once('/')?;
-    Some((ip.parse().ok()?, p.parse().ok()?))
+    let prefix: u8 = p.parse().ok()?;
+    if prefix > 128 {
+        return None;
+    }
+    Some((ip.parse().ok()?, prefix))
 }
 
-fn parse_listen_addr(obj: &Value) -> Result<SocketAddr> {
-    let listen = obj
-        .get("listen")
-        .and_then(|v| v.as_str())
-        .unwrap_or("127.0.0.1");
-    if let Ok(sa) = listen.parse::<SocketAddr>() {
-        return Ok(sa);
+fn parse_singbox_log_level(s: &str) -> Result<LogLevel> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "trace" => Ok(LogLevel::Trace),
+        "debug" => Ok(LogLevel::Debug),
+        "info" => Ok(LogLevel::Info),
+        "warn" => Ok(LogLevel::Warn),
+        "error" => Ok(LogLevel::Error),
+        "fatal" | "panic" => Ok(LogLevel::Fatal),
+        other => bail!(
+            "invalid sing-box log.level '{other}' (expected: trace, debug, info, warn, error, fatal, panic; use 'disabled': true to turn logging off)"
+        ),
     }
-    let ip: IpAddr = listen
-        .parse()
-        .with_context(|| format!("invalid inbound listen IP '{listen}'"))?;
+}
+
+fn parse_listen_addr(obj: &Map<String, Value>, tag: &str) -> Result<SocketAddr> {
+    let ip: IpAddr = match obj.get("listen") {
+        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Some(v) => {
+            let listen = v
+                .as_str()
+                .ok_or_else(|| anyhow!("inbound '{tag}': 'listen' must be an IP string"))?;
+            if listen.parse::<SocketAddr>().is_ok() {
+                bail!(
+                    "inbound '{tag}': 'listen' ('{listen}') must be an IP address without a port in sing-box format (use 'listen' + 'listen_port')"
+                );
+            }
+            listen
+                .parse()
+                .with_context(|| format!("inbound '{tag}': invalid listen IP '{listen}'"))?
+        }
+    };
     let port = obj
         .get("listen_port")
         .and_then(|v| v.as_u64())
         .and_then(|p| u16::try_from(p).ok())
-        .ok_or_else(|| anyhow!("inbound missing 'listen_port'"))?;
+        .ok_or_else(|| {
+            anyhow!("inbound '{tag}' missing valid integer 'listen_port' (required in sing-box)")
+        })?;
     Ok(SocketAddr::new(ip, port))
 }
 
-fn parse_auth(obj: &Value) -> Option<AuthConfig> {
-    if let Some(a) = obj.get("auth") {
-        let u = a.get("username")?.as_str()?.to_string();
-        let p = a.get("password")?.as_str()?.to_string();
-        return Some(AuthConfig { username: u, password: p });
+fn parse_auth(obj: &Map<String, Value>, tag: &str) -> Result<Option<AuthConfig>> {
+    if obj.contains_key("auth") {
+        bail!(
+            "inbound '{tag}': field 'auth' is not valid in sing-box (use 'users': [{{\"username\": \"...\", \"password\": \"...\"}}])"
+        );
     }
-    if let Some(users) = obj.get("users").and_then(|v| v.as_array()) {
-        let first = users.first()?;
-        let u = first.get("username")?.as_str()?.to_string();
-        let p = first.get("password")?.as_str()?.to_string();
-        return Some(AuthConfig { username: u, password: p });
+    let Some(users_val) = obj.get("users") else {
+        return Ok(None);
+    };
+    let users = users_val
+        .as_array()
+        .ok_or_else(|| anyhow!("inbound '{tag}': 'users' must be an array"))?;
+    let mut first_auth = None;
+    for (idx, u) in users.iter().enumerate() {
+        let uobj = expect_object(u, &format!("inbound '{tag}' users[{idx}]"))?;
+        reject_unknown_keys(
+            uobj,
+            &["username", "password"],
+            &format!("inbound '{tag}' users[{idx}]"),
+        )?;
+        let username = uobj
+            .get("username")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("inbound '{tag}' users[{idx}] missing string 'username'"))?
+            .to_string();
+        let password = uobj
+            .get("password")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("inbound '{tag}' users[{idx}] missing string 'password'"))?
+            .to_string();
+        if first_auth.is_none() {
+            first_auth = Some(AuthConfig { username, password });
+        }
     }
-    None
+    Ok(first_auth)
 }
 
-fn parse_singbox_tls(tls_val: Option<&Value>) -> SecurityConfig {
-    let Some(t) = tls_val else {
-        return SecurityConfig::None;
+fn extract_header_host(headers: Option<&Value>) -> String {
+    let Some(h) = headers.and_then(|v| v.as_object()) else {
+        return String::new();
     };
-    // Support rcore native format (`{"type": "tls" | "reality" | "none", ...}`)
-    if let Some(ty) = t.get("type").and_then(|v| v.as_str()) {
-        if let Ok(parsed) = serde_json::from_value::<SecurityConfig>(t.clone()) {
-            return parsed;
-        }
-        if ty == "none" {
-            return SecurityConfig::None;
+    for (k, v) in h {
+        if k.eq_ignore_ascii_case("host") {
+            if let Some(s) = v.as_str() {
+                return s.to_string();
+            }
+            if let Some(first) = v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()) {
+                return first.to_string();
+            }
         }
     }
-    // sing-box format: `{ "enabled": true, "server_name": "...", "reality": { "enabled": true, ... } }`
-    if !t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return SecurityConfig::None;
+    String::new()
+}
+
+fn parse_singbox_tls(tls_val: Option<&Value>, tag: &str) -> Result<SecurityConfig> {
+    let Some(raw) = tls_val else {
+        return Ok(SecurityConfig::None);
+    };
+    let ctx = format!("outbound '{tag}' tls");
+    let t = expect_object(raw, &ctx)?;
+    if t.contains_key("type") {
+        bail!(
+            "{ctx}: field 'type' is not valid in sing-box (use 'enabled': true and optional 'reality': {{\"enabled\": true, ...}})"
+        );
     }
+    if t.contains_key("sni") {
+        bail!("{ctx}: field 'sni' is not valid in sing-box (use 'server_name')");
+    }
+    if t.contains_key("allow_insecure") {
+        bail!("{ctx}: field 'allow_insecure' is not valid in sing-box (use 'insecure')");
+    }
+    if t.contains_key("public_key") || t.contains_key("short_id") {
+        bail!("{ctx}: 'public_key' and 'short_id' must be nested inside 'tls.reality' in sing-box");
+    }
+    reject_unknown_keys(t, ALLOWED_TLS_KEYS, &ctx)?;
+
+    let mut fingerprint = String::new();
+    if let Some(utls_val) = t.get("utls") {
+        let u = expect_object(utls_val, &format!("{ctx}.utls"))?;
+        reject_unknown_keys(u, &["enabled", "fingerprint"], &format!("{ctx}.utls"))?;
+        if let Some(fp) = u.get("fingerprint").and_then(|v| v.as_str()) {
+            fingerprint = fp.to_string();
+        }
+    }
+
+    let mut reality_obj: Option<&Map<String, Value>> = None;
+    if let Some(r_val) = t.get("reality") {
+        let r = expect_object(r_val, &format!("{ctx}.reality"))?;
+        reject_unknown_keys(
+            r,
+            &["enabled", "public_key", "short_id"],
+            &format!("{ctx}.reality"),
+        )?;
+        reality_obj = Some(r);
+    }
+
+    let enabled = match t.get("enabled") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| anyhow!("{ctx}: 'enabled' must be a boolean"))?,
+    };
+    if !enabled {
+        return Ok(SecurityConfig::None);
+    }
+
     let sni = t
         .get("server_name")
-        .or_else(|| t.get("sni"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
     let alpn = str_or_vec(t.get("alpn"));
     let allow_insecure = t
         .get("insecure")
-        .or_else(|| t.get("allow_insecure"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    if let Some(r) = t.get("reality") {
-        if r.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-            return SecurityConfig::Reality {
+    if let Some(r) = reality_obj {
+        let r_enabled = match r.get("enabled") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| anyhow!("{ctx}.reality: 'enabled' must be a boolean"))?,
+        };
+        if r_enabled {
+            return Ok(SecurityConfig::Reality {
                 sni,
                 public_key: r
                     .get("public_key")
@@ -133,91 +495,219 @@ fn parse_singbox_tls(tls_val: Option<&Value>) -> SecurityConfig {
                     .unwrap_or("")
                     .to_string(),
                 alpn,
-            };
+                fingerprint,
+            });
         }
     }
-    SecurityConfig::Tls {
+
+    Ok(SecurityConfig::Tls {
         sni,
         alpn,
         allow_insecure,
-    }
+    })
 }
 
-fn parse_singbox_transport(tr_val: Option<&Value>) -> TransportConfig {
-    let Some(tr) = tr_val else {
-        return TransportConfig::Tcp;
+fn parse_singbox_transport(tr_val: Option<&Value>, tag: &str) -> Result<TransportConfig> {
+    let Some(raw) = tr_val else {
+        return Ok(TransportConfig::Tcp);
     };
+    let ctx = format!("outbound '{tag}' transport");
+    let tr = expect_object(raw, &ctx)?;
     let ty = tr
         .get("type")
         .and_then(|v| v.as_str())
-        .unwrap_or("tcp")
+        .ok_or_else(|| anyhow!("{ctx} missing string 'type'"))?
         .to_ascii_lowercase();
-    let host = tr
-        .get("host")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            tr.get("headers")
-                .and_then(|h| h.get("Host").or_else(|| h.get("host")))
-                .and_then(|v| v.as_str())
-        })
-        .unwrap_or("")
-        .to_string();
-    let path = tr
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+
     match ty.as_str() {
-        "ws" | "websocket" => TransportConfig::Ws { host, path },
-        "httpupgrade" => TransportConfig::HttpUpgrade { host, path },
-        "grpc" => TransportConfig::Grpc {
-            service_name: tr
-                .get("service_name")
+        "tcp" => bail!(
+            "{ctx}: transport type 'tcp' is not valid in sing-box (omit 'transport' for plain TCP)"
+        ),
+        "websocket" => bail!(
+            "{ctx}: transport type 'websocket' is not valid in sing-box (use 'ws')"
+        ),
+        "ws" => {
+            if tr.contains_key("host") {
+                bail!(
+                    "{ctx}: ws transport does not accept 'host' in sing-box (use 'headers': {{\"Host\": \"...\"}})"
+                );
+            }
+            reject_unknown_keys(
+                tr,
+                &[
+                    "type",
+                    "path",
+                    "headers",
+                    "max_early_data",
+                    "early_data_header_name",
+                ],
+                &ctx,
+            )?;
+            let host = extract_header_host(tr.get("headers"));
+            let path = tr
+                .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .to_string(),
-        },
-        _ => TransportConfig::Tcp,
+                .to_string();
+            Ok(TransportConfig::Ws { host, path })
+        }
+        "httpupgrade" => {
+            reject_unknown_keys(tr, &["type", "host", "path", "headers"], &ctx)?;
+            let host = tr
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| extract_header_host(tr.get("headers")));
+            let path = tr
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(TransportConfig::HttpUpgrade { host, path })
+        }
+        "grpc" => {
+            reject_unknown_keys(
+                tr,
+                &[
+                    "type",
+                    "service_name",
+                    "idle_timeout",
+                    "ping_timeout",
+                    "permit_without_stream",
+                ],
+                &ctx,
+            )?;
+            Ok(TransportConfig::Grpc {
+                service_name: tr
+                    .get("service_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        }
+        other => bail!(
+            "{ctx}: unsupported or invalid sing-box transport type '{other}' (supported: ws, httpupgrade, grpc)"
+        ),
     }
 }
 
-/// Parse EITHER native `rcore` JSON OR standard `sing-box` JSON into `CoreConfig`.
+fn parse_dns_server_addr(s: &Map<String, Value>) -> Option<SocketAddr> {
+    let stype = s.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if stype == "tcp" || stype == "udp" {
+        let server = s.get("server").and_then(|v| v.as_str())?;
+        let ip: IpAddr = server.parse().ok()?;
+        let port = s
+            .get("server_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(53);
+        return Some(SocketAddr::new(ip, port));
+    }
+    // Legacy sing-box 1.11 `address` format (e.g. "1.1.1.1", "tcp://1.1.1.1:53", "udp://8.8.8.8")
+    if let Some(addr) = s.get("address").and_then(|v| v.as_str()) {
+        let stripped = addr
+            .strip_prefix("tcp://")
+            .or_else(|| addr.strip_prefix("udp://"))
+            .unwrap_or(addr);
+        if let Ok(sa) = stripped.parse::<SocketAddr>() {
+            return Some(sa);
+        }
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            return Some(SocketAddr::new(ip, 53));
+        }
+    }
+    None
+}
+
+/// Strictly parse a `sing-box` (1.11 / 1.12+) JSON configuration into `CoreConfig`.
+/// Rejects non-sing-box keys and legacy `rcore`-native JSON formats.
 pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
-    let root: Value = serde_json::from_str(text).context("parsing JSON configuration")?;
+    let root_val: Value = serde_json::from_str(text).context("parsing sing-box JSON configuration")?;
+    let root = expect_object(&root_val, "sing-box config root")?;
+    reject_unknown_keys(root, ALLOWED_TOP_LEVEL_KEYS, "sing-box config")?;
 
     // 1. Log config
     let mut log = LogConfig::default();
-    if let Some(l) = root.get("log") {
-        if let Some(lvl) = l.get("level").and_then(|v| v.as_str()) {
-            log.level = LogLevel::parse(lvl)?;
+    if let Some(l_val) = root.get("log") {
+        let l = expect_object(l_val, "log")?;
+        if l.contains_key("format") || l.contains_key("color") {
+            bail!(
+                "log: fields 'format'/'color' are not valid in sing-box (allowed: disabled, level, output, timestamp; use CLI flags --log-format / --no-color)"
+            );
         }
-        if let Some(ts) = l.get("timestamp").and_then(|v| v.as_bool()) {
-            log.timestamp = ts;
+        reject_unknown_keys(l, ALLOWED_LOG_KEYS, "log")?;
+        if let Some(lvl_val) = l.get("level") {
+            let lvl = lvl_val
+                .as_str()
+                .ok_or_else(|| anyhow!("log.level must be a string"))?;
+            log.level = parse_singbox_log_level(lvl)?;
         }
-        if let Some(out) = l.get("output").and_then(|v| v.as_str()) {
+        if let Some(disabled_val) = l.get("disabled") {
+            let disabled = disabled_val
+                .as_bool()
+                .ok_or_else(|| anyhow!("log.disabled must be a boolean"))?;
+            if disabled {
+                log.level = LogLevel::Off;
+            }
+        }
+        if let Some(ts_val) = l.get("timestamp") {
+            log.timestamp = ts_val
+                .as_bool()
+                .ok_or_else(|| anyhow!("log.timestamp must be a boolean"))?;
+        }
+        if let Some(out_val) = l.get("output") {
+            let out = out_val
+                .as_str()
+                .ok_or_else(|| anyhow!("log.output must be a string"))?;
             if !out.is_empty() {
                 log.output = Some(out.to_string());
             }
         }
     }
 
-    // 2. DNS config (capture local-dns domains + upstream servers)
+    // 2. DNS config (capture local-dns domains + plain-IP upstream servers)
     let mut dns = DnsConfig::default();
-    if let Some(d) = root.get("dns") {
+    let mut remote_dns_servers: Vec<SocketAddr> = Vec::new();
+    if let Some(d_val) = root.get("dns") {
+        let d = expect_object(d_val, "dns")?;
+        if d.contains_key("local_domains") || d.contains_key("local_domain_suffixes") {
+            bail!(
+                "dns: fields 'local_domains'/'local_domain_suffixes' are not valid in sing-box (use 'dns.servers' + 'dns.rules')"
+            );
+        }
+        reject_unknown_keys(d, ALLOWED_DNS_KEYS, "dns")?;
+
         let mut local_tags = Vec::new();
-        if let Some(servers) = d.get("servers").and_then(|v| v.as_array()) {
-            for s in servers {
+        if let Some(servers_val) = d.get("servers") {
+            let servers = servers_val
+                .as_array()
+                .ok_or_else(|| anyhow!("dns.servers must be an array"))?;
+            for (idx, s_val) in servers.iter().enumerate() {
+                let s = expect_object(s_val, &format!("dns.servers[{idx}]"))?;
                 let stype = s.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let tag = s.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-                if stype == "local" || s.get("address").and_then(|v| v.as_str()) == Some("local") {
+                let is_local =
+                    stype == "local" || s.get("address").and_then(|v| v.as_str()) == Some("local");
+                if is_local {
                     if !tag.is_empty() {
                         local_tags.push(tag.to_string());
+                    }
+                } else if stype != "fakeip" {
+                    if let Some(sa) = parse_dns_server_addr(s) {
+                        if !remote_dns_servers.contains(&sa) {
+                            remote_dns_servers.push(sa);
+                        }
                     }
                 }
             }
         }
-        if let Some(rules) = d.get("rules").and_then(|v| v.as_array()) {
-            for r in rules {
+        if let Some(rules_val) = d.get("rules") {
+            let rules = rules_val
+                .as_array()
+                .ok_or_else(|| anyhow!("dns.rules must be an array"))?;
+            for (idx, r_val) in rules.iter().enumerate() {
+                let r = expect_object(r_val, &format!("dns.rules[{idx}]"))?;
                 let server = r.get("server").and_then(|v| v.as_str()).unwrap_or("");
                 if local_tags.iter().any(|t| t == server) {
                     dns.local_domains.extend(str_or_vec(r.get("domain")));
@@ -230,8 +720,12 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
 
     // 3. `http_clients` detour map (sing-box 1.12+: `default_http_client` -> `detour`)
     let mut http_client_detours: HashMap<String, String> = HashMap::new();
-    if let Some(clients) = root.get("http_clients").and_then(|v| v.as_array()) {
-        for c in clients {
+    if let Some(clients_val) = root.get("http_clients") {
+        let clients = clients_val
+            .as_array()
+            .ok_or_else(|| anyhow!("http_clients must be an array"))?;
+        for (idx, c_val) in clients.iter().enumerate() {
+            let c = expect_object(c_val, &format!("http_clients[{idx}]"))?;
             if let (Some(tag), Some(detour)) = (
                 c.get("tag").and_then(|v| v.as_str()),
                 c.get("detour").and_then(|v| v.as_str()),
@@ -246,12 +740,13 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
     let ob_arr = root
         .get("outbounds")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("JSON config missing 'outbounds' array"))?;
-    for ob in ob_arr {
+        .ok_or_else(|| anyhow!("sing-box config missing 'outbounds' array"))?;
+    for (idx, ob_val) in ob_arr.iter().enumerate() {
+        let ob = expect_object(ob_val, &format!("outbounds[{idx}]"))?;
         let ty = ob
             .get("type")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("outbound missing 'type'"))?
+            .ok_or_else(|| anyhow!("outbounds[{idx}] missing string 'type'"))?
             .to_ascii_lowercase();
         let tag = ob
             .get("tag")
@@ -261,21 +756,32 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
 
         match ty.as_str() {
             "vmess" => {
+                if ob.contains_key("port") {
+                    bail!(
+                        "vmess outbound '{tag}': field 'port' is not valid in sing-box (use 'server_port')"
+                    );
+                }
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_VMESS_OUTBOUND_KEYS,
+                    &format!("vmess outbound '{tag}'"),
+                )?;
                 let server = ob
                     .get("server")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("vmess outbound '{tag}' missing 'server'"))?
+                    .ok_or_else(|| anyhow!("vmess outbound '{tag}' missing string 'server'"))?
                     .to_string();
                 let port = ob
                     .get("server_port")
-                    .or_else(|| ob.get("port"))
                     .and_then(|v| v.as_u64())
                     .and_then(|p| u16::try_from(p).ok())
-                    .ok_or_else(|| anyhow!("vmess outbound '{tag}' missing 'server_port'/'port'"))?;
+                    .ok_or_else(|| {
+                        anyhow!("vmess outbound '{tag}' missing valid integer 'server_port'")
+                    })?;
                 let uuid = ob
                     .get("uuid")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("vmess outbound '{tag}' missing 'uuid'"))?
+                    .ok_or_else(|| anyhow!("vmess outbound '{tag}' missing string 'uuid'"))?
                     .to_string();
                 let alter_id = ob.get("alter_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 let security = ob
@@ -283,6 +789,8 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("aes-128-gcm")
                     .to_string();
+                let tls = parse_singbox_tls(ob.get("tls"), &tag)?;
+                let transport = parse_singbox_transport(ob.get("transport"), &tag)?;
                 outbounds.push(OutboundConfig::Vmess {
                     tag,
                     server,
@@ -290,56 +798,81 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     uuid,
                     alter_id,
                     security,
-                    tls: parse_singbox_tls(ob.get("tls")),
-                    transport: parse_singbox_transport(ob.get("transport")),
+                    tls,
+                    transport,
                 });
             }
             "vless" => {
+                if ob.contains_key("port") {
+                    bail!(
+                        "vless outbound '{tag}': field 'port' is not valid in sing-box (use 'server_port')"
+                    );
+                }
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_VLESS_OUTBOUND_KEYS,
+                    &format!("vless outbound '{tag}'"),
+                )?;
                 let server = ob
                     .get("server")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("vless outbound '{tag}' missing 'server'"))?
+                    .ok_or_else(|| anyhow!("vless outbound '{tag}' missing string 'server'"))?
                     .to_string();
                 let port = ob
                     .get("server_port")
-                    .or_else(|| ob.get("port"))
                     .and_then(|v| v.as_u64())
                     .and_then(|p| u16::try_from(p).ok())
-                    .ok_or_else(|| anyhow!("vless outbound '{tag}' missing 'server_port'/'port'"))?;
+                    .ok_or_else(|| {
+                        anyhow!("vless outbound '{tag}' missing valid integer 'server_port'")
+                    })?;
                 let uuid = ob
                     .get("uuid")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("vless outbound '{tag}' missing 'uuid'"))?
+                    .ok_or_else(|| anyhow!("vless outbound '{tag}' missing string 'uuid'"))?
                     .to_string();
                 let flow = ob
                     .get("flow")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let tls = parse_singbox_tls(ob.get("tls"), &tag)?;
+                let transport = parse_singbox_transport(ob.get("transport"), &tag)?;
                 outbounds.push(OutboundConfig::Vless {
                     tag,
                     server,
                     port,
                     uuid,
                     flow,
-                    tls: parse_singbox_tls(ob.get("tls")),
-                    transport: parse_singbox_transport(ob.get("transport")),
+                    tls,
+                    transport,
                 });
             }
-            "direct" => outbounds.push(OutboundConfig::Direct { tag }),
-            "block" => outbounds.push(OutboundConfig::Block { tag }),
-            other => bail!("unsupported outbound type '{other}' (currently supported: vmess, vless, direct, block)"),
+            "direct" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_DIRECT_OUTBOUND_KEYS,
+                    &format!("direct outbound '{tag}'"),
+                )?;
+                outbounds.push(OutboundConfig::Direct { tag });
+            }
+            "block" => {
+                reject_unknown_keys(ob, &["type", "tag"], &format!("block outbound '{tag}'"))?;
+                outbounds.push(OutboundConfig::Block { tag });
+            }
+            other => bail!(
+                "unsupported outbound type '{other}' (currently supported: vmess, vless, direct, block)"
+            ),
         }
     }
 
-    // Ensure a direct and block outbound exist if the user referenced them implicitly.
+    // Ensure internal direct and block outbounds exist for router LAN bypass & `action: "reject"`.
     let direct_tag_name = outbounds
         .iter()
         .find_map(|o| matches!(o, OutboundConfig::Direct { .. }).then(|| o.tag().to_string()))
         .unwrap_or_else(|| "direct".to_string());
     if !outbounds.iter().any(|o| matches!(o, OutboundConfig::Direct { .. })) {
         outbounds.push(OutboundConfig::Direct {
-            tag: direct_tag_name.clone(),
+            tag: direct_tag_name,
         });
     }
     let block_tag_name = outbounds
@@ -364,12 +897,23 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
     };
     let mut hijack_dns_from_route = false;
 
-    if let Some(rt) = root.get("route") {
-        if let Some(fin) = rt.get("final").and_then(|v| v.as_str()) {
-            route.final_outbound = fin.to_string();
+    if let Some(rt_val) = root.get("route") {
+        let rt = expect_object(rt_val, "route")?;
+        if rt.contains_key("rule_sets") {
+            bail!("route: field 'rule_sets' is not valid in sing-box (use 'rule_set')");
         }
-        if let Some(bl) = rt.get("bypass_lan").and_then(|v| v.as_bool()) {
-            route.bypass_lan = bl;
+        if rt.contains_key("bypass_lan") {
+            bail!(
+                "route: field 'bypass_lan' is not valid in sing-box (use a route rule with 'ip_is_private': true)"
+            );
+        }
+        reject_unknown_keys(rt, ALLOWED_ROUTE_KEYS, "route")?;
+
+        if let Some(fin_val) = rt.get("final") {
+            let fin = fin_val
+                .as_str()
+                .ok_or_else(|| anyhow!("route.final must be a string"))?;
+            route.final_outbound = fin.to_string();
         }
 
         let default_detour = rt
@@ -378,8 +922,12 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
             .and_then(|c| http_client_detours.get(c))
             .cloned();
 
-        if let Some(rs_arr) = rt.get("rule_set").and_then(|v| v.as_array()) {
-            for rs in rs_arr {
+        if let Some(rs_val) = rt.get("rule_set") {
+            let rs_arr = rs_val
+                .as_array()
+                .ok_or_else(|| anyhow!("route.rule_set must be an array"))?;
+            for (idx, rs_item) in rs_arr.iter().enumerate() {
+                let rs = expect_object(rs_item, &format!("route.rule_set[{idx}]"))?;
                 let ty = rs
                     .get("type")
                     .and_then(|v| v.as_str())
@@ -388,19 +936,37 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 let tag = rs
                     .get("tag")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("rule_set entry missing 'tag'"))?
+                    .ok_or_else(|| anyhow!("route.rule_set[{idx}] missing string 'tag'"))?
                     .to_string();
                 let format = rs
                     .get("format")
                     .and_then(|v| v.as_str())
                     .unwrap_or("binary")
                     .to_string();
+                if format != "binary" && format != "source" {
+                    bail!(
+                        "rule_set '{tag}': invalid format '{format}' (expected 'binary' or 'source')"
+                    );
+                }
                 match ty.as_str() {
                     "remote" => {
+                        reject_unknown_keys(
+                            rs,
+                            &[
+                                "type",
+                                "tag",
+                                "format",
+                                "url",
+                                "download_detour",
+                                "update_interval",
+                                "http_client",
+                            ],
+                            &format!("remote rule_set '{tag}'"),
+                        )?;
                         let url = rs
                             .get("url")
                             .and_then(|v| v.as_str())
-                            .ok_or_else(|| anyhow!("remote rule_set '{tag}' missing 'url'"))?
+                            .ok_or_else(|| anyhow!("remote rule_set '{tag}' missing string 'url'"))?
                             .to_string();
                         let download_detour = rs
                             .get("download_detour")
@@ -415,27 +981,36 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         });
                     }
                     "local" => {
+                        reject_unknown_keys(
+                            rs,
+                            &["type", "tag", "format", "path"],
+                            &format!("local rule_set '{tag}'"),
+                        )?;
                         let path = rs
                             .get("path")
                             .and_then(|v| v.as_str())
-                            .ok_or_else(|| anyhow!("local rule_set '{tag}' missing 'path'"))?
+                            .ok_or_else(|| anyhow!("local rule_set '{tag}' missing string 'path'"))?
                             .to_string();
                         route.rule_sets.push(RuleSetConfig::Local { tag, format, path });
                     }
-                    other => bail!("unsupported rule_set type '{other}'"),
+                    other => bail!("unsupported rule_set type '{other}' (supported: remote, local)"),
                 }
             }
         }
 
-        if let Some(rules_arr) = rt.get("rules").and_then(|v| v.as_array()) {
-            for r in rules_arr {
+        if let Some(rules_val) = rt.get("rules") {
+            let rules_arr = rules_val
+                .as_array()
+                .ok_or_else(|| anyhow!("route.rules must be an array"))?;
+            for (idx, r_val) in rules_arr.iter().enumerate() {
+                let r = expect_object(r_val, &format!("route.rules[{idx}]"))?;
                 let action = r
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("route")
                     .to_ascii_lowercase();
                 match action.as_str() {
-                    "sniff" => continue, // built into rcore TUN automatically
+                    "sniff" | "resolve" | "route-options" => continue,
                     "hijack-dns" => {
                         hijack_dns_from_route = true;
                         continue;
@@ -473,7 +1048,9 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                             outbound: outbound.to_string(),
                         });
                     }
-                    _ => {}
+                    other => bail!(
+                        "route.rules[{idx}]: invalid sing-box rule action '{other}' (expected: route, reject, hijack-dns, sniff, resolve, route-options)"
+                    ),
                 }
             }
         }
@@ -481,12 +1058,16 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
 
     // 6. Inbounds
     let mut inbounds = Vec::new();
-    if let Some(in_arr) = root.get("inbounds").and_then(|v| v.as_array()) {
-        for ib in in_arr {
+    if let Some(in_val) = root.get("inbounds") {
+        let in_arr = in_val
+            .as_array()
+            .ok_or_else(|| anyhow!("inbounds must be an array"))?;
+        for (idx, ib_val) in in_arr.iter().enumerate() {
+            let ib = expect_object(ib_val, &format!("inbounds[{idx}]"))?;
             let ty = ib
                 .get("type")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("inbound missing 'type'"))?
+                .ok_or_else(|| anyhow!("inbounds[{idx}] missing string 'type'"))?
                 .to_ascii_lowercase();
             let tag = ib
                 .get("tag")
@@ -494,64 +1075,125 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 .unwrap_or(&ty)
                 .to_string();
             match ty.as_str() {
-                "socks" => inbounds.push(InboundConfig::Socks {
-                    tag,
-                    listen: parse_listen_addr(ib)?,
-                    auth: parse_auth(ib),
-                }),
-                "http" => inbounds.push(InboundConfig::Http {
-                    tag,
-                    listen: parse_listen_addr(ib)?,
-                    auth: parse_auth(ib),
-                }),
-                "mixed" => inbounds.push(InboundConfig::Mixed {
-                    tag,
-                    listen: parse_listen_addr(ib)?,
-                    auth: parse_auth(ib),
-                }),
+                "socks" => {
+                    let auth = parse_auth(ib, &tag)?;
+                    reject_unknown_keys(
+                        ib,
+                        ALLOWED_PROXY_INBOUND_KEYS,
+                        &format!("socks inbound '{tag}'"),
+                    )?;
+                    inbounds.push(InboundConfig::Socks {
+                        tag: tag.clone(),
+                        listen: parse_listen_addr(ib, &tag)?,
+                        auth,
+                    });
+                }
+                "http" => {
+                    let auth = parse_auth(ib, &tag)?;
+                    reject_unknown_keys(
+                        ib,
+                        ALLOWED_PROXY_INBOUND_KEYS,
+                        &format!("http inbound '{tag}'"),
+                    )?;
+                    inbounds.push(InboundConfig::Http {
+                        tag: tag.clone(),
+                        listen: parse_listen_addr(ib, &tag)?,
+                        auth,
+                    });
+                }
+                "mixed" => {
+                    let auth = parse_auth(ib, &tag)?;
+                    reject_unknown_keys(
+                        ib,
+                        ALLOWED_PROXY_INBOUND_KEYS,
+                        &format!("mixed inbound '{tag}'"),
+                    )?;
+                    inbounds.push(InboundConfig::Mixed {
+                        tag: tag.clone(),
+                        listen: parse_listen_addr(ib, &tag)?,
+                        auth,
+                    });
+                }
                 "tun" => {
+                    for bad in ["prefix", "address6", "prefix6"] {
+                        if ib.contains_key(bad) {
+                            bail!(
+                                "tun inbound '{tag}': field '{bad}' is not valid in sing-box (use CIDR array 'address': [\"172.19.0.1/30\", \"fdfe:dcba:9876::1/126\"])"
+                            );
+                        }
+                    }
+                    if ib.contains_key("hijack_dns") {
+                        bail!(
+                            "tun inbound '{tag}': field 'hijack_dns' is not valid in sing-box (use a route rule with 'action': 'hijack-dns')"
+                        );
+                    }
+                    if ib.contains_key("dns_servers") {
+                        bail!(
+                            "tun inbound '{tag}': field 'dns_servers' is not valid in sing-box (configure 'dns.servers')"
+                        );
+                    }
+                    reject_unknown_keys(
+                        ib,
+                        ALLOWED_TUN_INBOUND_KEYS,
+                        &format!("tun inbound '{tag}'"),
+                    )?;
+
                     let mut addr4 = Ipv4Addr::new(172, 19, 0, 1);
                     let mut prefix4 = 30u8;
                     let mut addr6 = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
                     let mut prefix6 = 126u8;
 
-                    // sing-box 1.10+: `address: ["172.18.0.1/30", "fdfe:dcba:9876::1/126"]`
-                    if let Some(addrs) = ib.get("address").and_then(|v| v.as_array()) {
-                        for entry in addrs.iter().filter_map(|v| v.as_str()) {
+                    // sing-box 1.10+: `address` is a CIDR string or array of CIDR strings.
+                    if let Some(addr_val) = ib.get("address") {
+                        let entries: Vec<&str> = match addr_val {
+                            Value::String(s) => vec![s.as_str()],
+                            Value::Array(arr) => {
+                                let mut out = Vec::with_capacity(arr.len());
+                                for item in arr {
+                                    let s = item.as_str().ok_or_else(|| {
+                                        anyhow!("tun inbound '{tag}': 'address' entries must be CIDR strings")
+                                    })?;
+                                    out.push(s);
+                                }
+                                out
+                            }
+                            _ => bail!("tun inbound '{tag}': 'address' must be a CIDR string or array of CIDR strings"),
+                        };
+                        for entry in entries {
                             if let Some((ip, p)) = parse_cidr_v4(entry) {
                                 addr4 = ip;
                                 prefix4 = p;
                             } else if let Some((ip, p)) = parse_cidr_v6(entry) {
                                 addr6 = ip;
                                 prefix6 = p;
+                            } else {
+                                bail!(
+                                    "tun inbound '{tag}': invalid CIDR '{entry}' in 'address' (expected e.g. \"172.19.0.1/30\" or \"fdfe:dcba:9876::1/126\")"
+                                );
                             }
                         }
-                    } else if let Some(s) = ib.get("address").and_then(|v| v.as_str()) {
-                        if let Some((ip, p)) = parse_cidr_v4(s) {
-                            addr4 = ip;
-                            prefix4 = p;
-                        } else if let Ok(ip) = s.parse::<Ipv4Addr>() {
-                            addr4 = ip;
-                            prefix4 = ib.get("prefix").and_then(|v| v.as_u64()).unwrap_or(30) as u8;
-                        }
                     }
-                    // Legacy sing-box `inet4_address` / `inet6_address`
-                    if let Some(s) = ib.get("inet4_address").and_then(|v| v.as_str()) {
-                        if let Some((ip, p)) = parse_cidr_v4(s) {
+                    // Legacy sing-box `inet4_address` / `inet6_address` (CIDR string or array).
+                    if let Some(v4_val) = ib.get("inet4_address") {
+                        for entry in str_or_vec(Some(v4_val)) {
+                            let (ip, p) = parse_cidr_v4(&entry).ok_or_else(|| {
+                                anyhow!(
+                                    "tun inbound '{tag}': invalid IPv4 CIDR '{entry}' in 'inet4_address'"
+                                )
+                            })?;
                             addr4 = ip;
                             prefix4 = p;
                         }
                     }
-                    if let Some(s) = ib.get("inet6_address").and_then(|v| v.as_str()) {
-                        if let Some((ip, p)) = parse_cidr_v6(s) {
+                    if let Some(v6_val) = ib.get("inet6_address") {
+                        for entry in str_or_vec(Some(v6_val)) {
+                            let (ip, p) = parse_cidr_v6(&entry).ok_or_else(|| {
+                                anyhow!(
+                                    "tun inbound '{tag}': invalid IPv6 CIDR '{entry}' in 'inet6_address'"
+                                )
+                            })?;
                             addr6 = ip;
                             prefix6 = p;
-                        }
-                    }
-                    if let Some(s) = ib.get("address6").and_then(|v| v.as_str()) {
-                        if let Ok(ip) = s.parse::<Ipv6Addr>() {
-                            addr6 = ip;
-                            prefix6 = ib.get("prefix6").and_then(|v| v.as_u64()).unwrap_or(126) as u8;
                         }
                     }
 
@@ -566,26 +1208,19 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         .get("auto_route")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    let hijack_dns = ib
-                        .get("hijack_dns")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true)
-                        || hijack_dns_from_route;
-                    let dns_servers: Vec<SocketAddr> = ib
-                        .get("dns_servers")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().and_then(|s| s.parse().ok()))
-                                .collect()
-                        })
-                        .filter(|v: &Vec<SocketAddr>| !v.is_empty())
-                        .unwrap_or_else(|| {
-                            vec![
-                                "1.1.1.1:53".parse().unwrap(),
-                                "8.8.8.8:53".parse().unwrap(),
-                            ]
-                        });
+                    // rcore's TUN stack intercepts DNS when requested via `route.rules`
+                    // (`action: "hijack-dns"`) and by default to avoid DNS leaks on
+                    // minimal sing-box TUN configs.
+                    let _ = hijack_dns_from_route;
+                    let hijack_dns = true;
+                    let dns_servers = if remote_dns_servers.is_empty() {
+                        vec![
+                            "1.1.1.1:53".parse().unwrap(),
+                            "8.8.8.8:53".parse().unwrap(),
+                        ]
+                    } else {
+                        remote_dns_servers.clone()
+                    };
 
                     inbounds.push(InboundConfig::Tun {
                         tag,
@@ -600,7 +1235,9 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         dns_servers,
                     });
                 }
-                other => bail!("unsupported inbound type '{other}' (supported: tun, socks, http, mixed)"),
+                other => bail!(
+                    "unsupported inbound type '{other}' (supported: tun, socks, http, mixed)"
+                ),
             }
         }
     }
@@ -614,9 +1251,459 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
     })
 }
 
+fn to_singbox_tls(sec: &SecurityConfig) -> Option<Value> {
+    match sec {
+        SecurityConfig::None => None,
+        SecurityConfig::Tls {
+            sni,
+            alpn,
+            allow_insecure,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("enabled".into(), Value::Bool(true));
+            if !sni.is_empty() {
+                obj.insert("server_name".into(), Value::String(sni.clone()));
+            }
+            if *allow_insecure {
+                obj.insert("insecure".into(), Value::Bool(true));
+            }
+            if !alpn.is_empty() {
+                obj.insert("alpn".into(), json!(alpn));
+            }
+            Some(Value::Object(obj))
+        }
+        SecurityConfig::Reality {
+            sni,
+            public_key,
+            short_id,
+            alpn,
+            fingerprint,
+        } => {
+            let mut obj = Map::new();
+            obj.insert("enabled".into(), Value::Bool(true));
+            if !sni.is_empty() {
+                obj.insert("server_name".into(), Value::String(sni.clone()));
+            }
+            if !alpn.is_empty() {
+                obj.insert("alpn".into(), json!(alpn));
+            }
+            let fp = if fingerprint.is_empty() {
+                "chrome"
+            } else {
+                fingerprint.as_str()
+            };
+            obj.insert(
+                "utls".into(),
+                json!({
+                    "enabled": true,
+                    "fingerprint": fp,
+                }),
+            );
+            let mut reality = Map::new();
+            reality.insert("enabled".into(), Value::Bool(true));
+            reality.insert("public_key".into(), Value::String(public_key.clone()));
+            if !short_id.is_empty() {
+                reality.insert("short_id".into(), Value::String(short_id.clone()));
+            }
+            obj.insert("reality".into(), Value::Object(reality));
+            Some(Value::Object(obj))
+        }
+    }
+}
+
+fn to_singbox_transport(tr: &TransportConfig) -> Option<Value> {
+    match tr {
+        TransportConfig::Tcp => None,
+        TransportConfig::Ws { host, path } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), Value::String("ws".into()));
+            if !path.is_empty() {
+                obj.insert("path".into(), Value::String(path.clone()));
+            }
+            if !host.is_empty() {
+                obj.insert("headers".into(), json!({ "Host": host }));
+            }
+            Some(Value::Object(obj))
+        }
+        TransportConfig::HttpUpgrade { host, path } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), Value::String("httpupgrade".into()));
+            if !host.is_empty() {
+                obj.insert("host".into(), Value::String(host.clone()));
+            }
+            if !path.is_empty() {
+                obj.insert("path".into(), Value::String(path.clone()));
+            }
+            Some(Value::Object(obj))
+        }
+        TransportConfig::Grpc { service_name } => {
+            let mut obj = Map::new();
+            obj.insert("type".into(), Value::String("grpc".into()));
+            if !service_name.is_empty() {
+                obj.insert("service_name".into(), Value::String(service_name.clone()));
+            }
+            Some(Value::Object(obj))
+        }
+    }
+}
+
+/// Convert a `CoreConfig` into a standard `sing-box` (1.12+) JSON `Value`.
+pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
+    let mut root = Map::new();
+
+    // 1. Log
+    let mut log_obj = Map::new();
+    if cfg.log.level == LogLevel::Off {
+        log_obj.insert("disabled".into(), Value::Bool(true));
+    } else {
+        log_obj.insert(
+            "level".into(),
+            Value::String(cfg.log.level.as_json_str().into()),
+        );
+    }
+    log_obj.insert("timestamp".into(), Value::Bool(cfg.log.timestamp));
+    if let Some(ref output) = cfg.log.output {
+        if !output.is_empty() {
+            log_obj.insert("output".into(), Value::String(output.clone()));
+        }
+    }
+    root.insert("log".into(), Value::Object(log_obj));
+
+    let tun_inbound = cfg.inbounds.iter().find_map(|ib| match ib {
+        InboundConfig::Tun {
+            hijack_dns,
+            dns_servers,
+            ..
+        } => Some((*hijack_dns, dns_servers.as_slice())),
+        _ => None,
+    });
+    let has_tun = tun_inbound.is_some();
+
+    let proxy_tag = cfg
+        .outbounds
+        .iter()
+        .find_map(|o| match o {
+            OutboundConfig::Vless { tag, .. } | OutboundConfig::Vmess { tag, .. } => {
+                Some(tag.as_str())
+            }
+            _ => None,
+        })
+        .unwrap_or(cfg.route.final_outbound.as_str());
+
+    let direct_tag = cfg.outbounds.iter().find_map(|o| match o {
+        OutboundConfig::Direct { tag } => Some(tag.as_str()),
+        _ => None,
+    });
+
+    let block_tags: HashSet<&str> = cfg
+        .outbounds
+        .iter()
+        .filter_map(|o| match o {
+            OutboundConfig::Block { tag } => Some(tag.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    // 2. DNS (emitted for TUN or when local DNS rules are present)
+    let emit_dns = has_tun
+        || !cfg.dns.local_domains.is_empty()
+        || !cfg.dns.local_domain_suffixes.is_empty();
+    if emit_dns {
+        let mut servers = Vec::new();
+        if let Some((_, dns_servers)) = tun_inbound {
+            let primary = dns_servers
+                .first()
+                .copied()
+                .unwrap_or_else(|| "1.1.1.1:53".parse().unwrap());
+            let mut remote = Map::new();
+            remote.insert("type".into(), Value::String("tcp".into()));
+            remote.insert("tag".into(), Value::String("remote-dns".into()));
+            remote.insert("server".into(), Value::String(primary.ip().to_string()));
+            if primary.port() != 53 {
+                remote.insert("server_port".into(), json!(primary.port()));
+            }
+            remote.insert("detour".into(), Value::String(proxy_tag.into()));
+            servers.push(Value::Object(remote));
+        }
+        servers.push(json!({
+            "type": "local",
+            "tag": "local-dns",
+        }));
+
+        let mut dns_obj = Map::new();
+        dns_obj.insert("servers".into(), Value::Array(servers));
+
+        if !cfg.dns.local_domains.is_empty() || !cfg.dns.local_domain_suffixes.is_empty() {
+            let mut rule = Map::new();
+            if !cfg.dns.local_domains.is_empty() {
+                rule.insert("domain".into(), json!(cfg.dns.local_domains));
+            }
+            if !cfg.dns.local_domain_suffixes.is_empty() {
+                rule.insert("domain_suffix".into(), json!(cfg.dns.local_domain_suffixes));
+            }
+            rule.insert("action".into(), Value::String("route".into()));
+            rule.insert("server".into(), Value::String("local-dns".into()));
+            dns_obj.insert("rules".into(), Value::Array(vec![Value::Object(rule)]));
+        }
+
+        dns_obj.insert(
+            "final".into(),
+            Value::String(if has_tun { "remote-dns" } else { "local-dns" }.into()),
+        );
+        root.insert("dns".into(), Value::Object(dns_obj));
+    }
+
+    // 3. Inbounds
+    let mut inbounds_out = Vec::with_capacity(cfg.inbounds.len());
+    for ib in &cfg.inbounds {
+        match ib {
+            InboundConfig::Socks { tag, listen, auth }
+            | InboundConfig::Http { tag, listen, auth }
+            | InboundConfig::Mixed { tag, listen, auth } => {
+                let ty = match ib {
+                    InboundConfig::Socks { .. } => "socks",
+                    InboundConfig::Http { .. } => "http",
+                    InboundConfig::Mixed { .. } => "mixed",
+                    InboundConfig::Tun { .. } => unreachable!(),
+                };
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String(ty.into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("listen".into(), Value::String(listen.ip().to_string()));
+                obj.insert("listen_port".into(), json!(listen.port()));
+                if let Some(a) = auth {
+                    obj.insert(
+                        "users".into(),
+                        json!([{ "username": a.username, "password": a.password }]),
+                    );
+                }
+                inbounds_out.push(Value::Object(obj));
+            }
+            InboundConfig::Tun {
+                tag,
+                interface_name,
+                address,
+                prefix,
+                address6,
+                prefix6,
+                mtu,
+                auto_route,
+                ..
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("tun".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                if !interface_name.is_empty() {
+                    obj.insert(
+                        "interface_name".into(),
+                        Value::String(interface_name.clone()),
+                    );
+                }
+                obj.insert(
+                    "address".into(),
+                    json!([
+                        format!("{address}/{prefix}"),
+                        format!("{address6}/{prefix6}"),
+                    ]),
+                );
+                obj.insert("mtu".into(), json!(mtu));
+                obj.insert("auto_route".into(), Value::Bool(*auto_route));
+                obj.insert("strict_route".into(), Value::Bool(true));
+                inbounds_out.push(Value::Object(obj));
+            }
+        }
+    }
+    root.insert("inbounds".into(), Value::Array(inbounds_out));
+
+    // 4. Outbounds (omit `block` outbound — sing-box 1.12+ uses `action: "reject"` in route.rules)
+    let mut outbounds_out = Vec::with_capacity(cfg.outbounds.len());
+    for ob in &cfg.outbounds {
+        match ob {
+            OutboundConfig::Vmess {
+                tag,
+                server,
+                port,
+                uuid,
+                alter_id,
+                security,
+                tls,
+                transport,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("vmess".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("server".into(), Value::String(server.clone()));
+                obj.insert("server_port".into(), json!(port));
+                obj.insert("uuid".into(), Value::String(uuid.clone()));
+                obj.insert("security".into(), Value::String(security.clone()));
+                obj.insert("alter_id".into(), json!(alter_id));
+                if let Some(t) = to_singbox_tls(tls) {
+                    obj.insert("tls".into(), t);
+                }
+                if let Some(tr) = to_singbox_transport(transport) {
+                    obj.insert("transport".into(), tr);
+                }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Vless {
+                tag,
+                server,
+                port,
+                uuid,
+                flow,
+                tls,
+                transport,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("vless".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("server".into(), Value::String(server.clone()));
+                obj.insert("server_port".into(), json!(port));
+                obj.insert("uuid".into(), Value::String(uuid.clone()));
+                if !flow.is_empty() {
+                    obj.insert("flow".into(), Value::String(flow.clone()));
+                }
+                if let Some(t) = to_singbox_tls(tls) {
+                    obj.insert("tls".into(), t);
+                }
+                if let Some(tr) = to_singbox_transport(transport) {
+                    obj.insert("transport".into(), tr);
+                }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Direct { tag } => {
+                outbounds_out.push(json!({
+                    "type": "direct",
+                    "tag": tag,
+                }));
+            }
+            OutboundConfig::Block { .. } => {}
+        }
+    }
+    root.insert("outbounds".into(), Value::Array(outbounds_out));
+
+    // 5. Route
+    let mut route_obj = Map::new();
+    if has_tun {
+        route_obj.insert("auto_detect_interface".into(), Value::Bool(true));
+    }
+    if emit_dns {
+        route_obj.insert(
+            "default_domain_resolver".into(),
+            Value::String("local-dns".into()),
+        );
+    }
+
+    let mut rules_out = Vec::new();
+    rules_out.push(json!({ "action": "sniff" }));
+    if let Some((hijack_dns, _)) = tun_inbound {
+        if hijack_dns {
+            rules_out.push(json!({
+                "protocol": "dns",
+                "action": "hijack-dns",
+            }));
+        }
+    }
+
+    let mut has_private_rule = false;
+    for r in &cfg.route.rules {
+        if r.ip_is_private {
+            has_private_rule = true;
+        }
+        let mut robj = Map::new();
+        if !r.domain.is_empty() {
+            robj.insert("domain".into(), json!(r.domain));
+        }
+        if !r.domain_suffix.is_empty() {
+            robj.insert("domain_suffix".into(), json!(r.domain_suffix));
+        }
+        if !r.domain_keyword.is_empty() {
+            robj.insert("domain_keyword".into(), json!(r.domain_keyword));
+        }
+        if !r.ip_cidr.is_empty() {
+            robj.insert("ip_cidr".into(), json!(r.ip_cidr));
+        }
+        if r.ip_is_private {
+            robj.insert("ip_is_private".into(), Value::Bool(true));
+        }
+        if !r.port.is_empty() {
+            robj.insert("port".into(), json!(r.port));
+        }
+        if !r.rule_set.is_empty() {
+            robj.insert("rule_set".into(), json!(r.rule_set));
+        }
+        if block_tags.contains(r.outbound.as_str()) {
+            robj.insert("action".into(), Value::String("reject".into()));
+        } else {
+            robj.insert("action".into(), Value::String("route".into()));
+            robj.insert("outbound".into(), Value::String(r.outbound.clone()));
+        }
+        rules_out.push(Value::Object(robj));
+    }
+
+    if cfg.route.bypass_lan && !has_private_rule {
+        if let Some(dtag) = direct_tag {
+            rules_out.push(json!({
+                "ip_is_private": true,
+                "action": "route",
+                "outbound": dtag,
+            }));
+        }
+    }
+
+    route_obj.insert("rules".into(), Value::Array(rules_out));
+
+    if !cfg.route.rule_sets.is_empty() {
+        let mut rs_out = Vec::with_capacity(cfg.route.rule_sets.len());
+        for rs in &cfg.route.rule_sets {
+            match rs {
+                RuleSetConfig::Remote {
+                    tag,
+                    format,
+                    url,
+                    download_detour,
+                } => {
+                    let mut rso = Map::new();
+                    rso.insert("type".into(), Value::String("remote".into()));
+                    rso.insert("tag".into(), Value::String(tag.clone()));
+                    rso.insert("format".into(), Value::String(format.clone()));
+                    rso.insert("url".into(), Value::String(url.clone()));
+                    if let Some(detour) = download_detour {
+                        rso.insert("download_detour".into(), Value::String(detour.clone()));
+                    }
+                    rs_out.push(Value::Object(rso));
+                }
+                RuleSetConfig::Local { tag, format, path } => {
+                    rs_out.push(json!({
+                        "type": "local",
+                        "tag": tag,
+                        "format": format,
+                        "path": path,
+                    }));
+                }
+            }
+        }
+        route_obj.insert("rule_set".into(), Value::Array(rs_out));
+    }
+
+    route_obj.insert(
+        "final".into(),
+        Value::String(cfg.route.final_outbound.clone()),
+    );
+    root.insert("route".into(), Value::Object(route_obj));
+
+    Value::Object(root)
+}
+
+/// Serialize a `CoreConfig` as pretty-printed `sing-box` JSON.
+pub fn to_singbox_json_pretty(cfg: &CoreConfig) -> Result<String> {
+    serde_json::to_string_pretty(&to_singbox_json(cfg)).context("serializing sing-box JSON config")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ProxyLink;
 
     #[test]
     fn parses_singbox_tun_and_ruleset_json() {
@@ -683,18 +1770,172 @@ mod tests {
         assert_eq!(cfg.route.rules.len(), 3);
         assert_eq!(cfg.dns.local_domains, vec!["sub.example.com"]);
         match &cfg.inbounds[0] {
-            InboundConfig::Tun { address, prefix, .. } => {
+            InboundConfig::Tun {
+                address, prefix, ..
+            } => {
                 assert_eq!(*address, Ipv4Addr::new(172, 18, 0, 1));
                 assert_eq!(*prefix, 30);
             }
             _ => panic!("expected tun inbound"),
         }
         match &cfg.route.rule_sets[0] {
-            RuleSetConfig::Remote { tag, download_detour, .. } => {
+            RuleSetConfig::Remote {
+                tag,
+                download_detour,
+                ..
+            } => {
                 assert_eq!(tag, "geoip-local");
                 assert_eq!(download_detour.as_deref(), Some("proxy-out"));
             }
             _ => panic!("expected remote rule_set"),
+        }
+    }
+
+    #[test]
+    fn gen_config_vless_reality_tun_is_valid_singbox_and_roundtrips() {
+        let link = ProxyLink::parse(
+            "vless://00000000-0000-4000-8000-000000000001@proxy.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=firefox&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1234abcd&type=tcp#Demo",
+        )
+        .unwrap();
+        let cfg = CoreConfig::from_proxy_link(
+            &link,
+            Some("127.0.0.1:1080".parse().unwrap()),
+            Some("127.0.0.1:8080".parse().unwrap()),
+            None,
+            true,
+            "rcore0".into(),
+            true,
+        )
+        .unwrap();
+
+        let text = to_singbox_json_pretty(&cfg).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+
+        // Check sing-box schema compliance
+        assert_eq!(v["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(v["inbounds"][0]["listen_port"], 1080);
+        assert_eq!(v["inbounds"][2]["type"], "tun");
+        assert_eq!(v["inbounds"][2]["address"][0], "172.19.0.1/30");
+        assert!(v["inbounds"][2].get("prefix").is_none());
+        assert_eq!(v["outbounds"][0]["server_port"], 443);
+        assert!(v["outbounds"][0].get("port").is_none());
+        assert!(v["outbounds"][0].get("transport").is_none());
+        assert_eq!(v["outbounds"][0]["tls"]["enabled"], true);
+        assert_eq!(v["outbounds"][0]["tls"]["server_name"], "www.example.com");
+        assert_eq!(v["outbounds"][0]["tls"]["utls"]["enabled"], true);
+        assert_eq!(v["outbounds"][0]["tls"]["utls"]["fingerprint"], "firefox");
+        assert_eq!(v["outbounds"][0]["tls"]["reality"]["enabled"], true);
+        assert_eq!(v["outbounds"].as_array().unwrap().len(), 2); // proxy + direct (no block)
+        assert_eq!(v["route"]["auto_detect_interface"], true);
+        assert_eq!(v["route"]["default_domain_resolver"], "local-dns");
+        assert!(v["route"].get("bypass_lan").is_none());
+
+        // Must parse back cleanly via strict sing-box parser
+        let reparsed = parse_json_config(&text).unwrap();
+        assert_eq!(reparsed.inbounds.len(), 3);
+        match &reparsed.outbounds[0] {
+            OutboundConfig::Vless {
+                server,
+                port,
+                flow,
+                tls:
+                    SecurityConfig::Reality {
+                        sni,
+                        short_id,
+                        fingerprint,
+                        ..
+                    },
+                transport: TransportConfig::Tcp,
+                ..
+            } => {
+                assert_eq!(server, "proxy.example.com");
+                assert_eq!(*port, 443);
+                assert_eq!(flow, "xtls-rprx-vision");
+                assert_eq!(sni, "www.example.com");
+                assert_eq!(short_id, "1234abcd");
+                assert_eq!(fingerprint, "firefox");
+            }
+            other => panic!("unexpected outbound: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gen_config_ws_and_grpc_transports_match_singbox_schema() {
+        let ws_link = ProxyLink::parse(
+            "vless://00000000-0000-4000-8000-000000000001@cdn.example.com:443?security=tls&sni=ws.example.com&type=ws&host=ws.example.com&path=%2Fvless#WS",
+        )
+        .unwrap();
+        let cfg = CoreConfig::from_proxy_link(
+            &ws_link,
+            Some("127.0.0.1:1080".parse().unwrap()),
+            None,
+            None,
+            false,
+            "rcore0".into(),
+            true,
+        )
+        .unwrap();
+
+        let text = to_singbox_json_pretty(&cfg).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["outbounds"][0]["transport"]["type"], "ws");
+        assert_eq!(v["outbounds"][0]["transport"]["path"], "/vless");
+        assert_eq!(
+            v["outbounds"][0]["transport"]["headers"]["Host"],
+            "ws.example.com"
+        );
+        assert!(v["outbounds"][0]["transport"].get("host").is_none());
+        assert!(v.get("dns").is_none());
+
+        let reparsed = parse_json_config(&text).unwrap();
+        match &reparsed.outbounds[0] {
+            OutboundConfig::Vless {
+                transport: TransportConfig::Ws { host, path },
+                ..
+            } => {
+                assert_eq!(host, "ws.example.com");
+                assert_eq!(path, "/vless");
+            }
+            other => panic!("expected ws transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_non_singbox_native_json_configs() {
+        let cases = [
+            // listen with port instead of listen + listen_port
+            r#"{"inbounds":[{"type":"socks","listen":"127.0.0.1:1080"}],"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            // inbound auth instead of users
+            r#"{"inbounds":[{"type":"socks","listen":"127.0.0.1","listen_port":1080,"auth":{"username":"u","password":"p"}}],"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            // outbound port instead of server_port
+            r#"{"outbounds":[{"type":"vless","tag":"proxy","server":"proxy.example.com","port":443,"uuid":"00000000-0000-4000-8000-000000000001"}]}"#,
+            // rcore native tls.type / sni
+            r#"{"outbounds":[{"type":"vless","tag":"proxy","server":"proxy.example.com","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001","tls":{"type":"tls","sni":"proxy.example.com"}}]}"#,
+            // transport type "tcp" (invalid in sing-box)
+            r#"{"outbounds":[{"type":"vless","tag":"proxy","server":"proxy.example.com","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001","transport":{"type":"tcp"}}]}"#,
+            // ws transport with top-level "host" instead of headers.Host
+            r#"{"outbounds":[{"type":"vless","tag":"proxy","server":"proxy.example.com","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001","transport":{"type":"ws","host":"ws.example.com","path":"/ws"}}]}"#,
+            // rcore native tun fields
+            r#"{"inbounds":[{"type":"tun","address":"172.19.0.1","prefix":30}],"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            // tun bare IP without CIDR prefix
+            r#"{"inbounds":[{"type":"tun","address":["172.19.0.1"]}],"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            // rcore native route.bypass_lan / rule_sets
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"bypass_lan":true,"final":"direct"}}"#,
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rule_sets":[],"final":"direct"}}"#,
+            // rcore native dns.local_domains
+            r#"{"dns":{"local_domains":["example.com"]},"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            // rcore native log.format / log.level = "off"
+            r#"{"log":{"format":"json"},"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            r#"{"log":{"level":"off"},"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+            // unknown top-level key
+            r#"{"not_a_singbox_key":123,"outbounds":[{"type":"direct","tag":"direct"}]}"#,
+        ];
+
+        for (i, case) in cases.iter().enumerate() {
+            assert!(
+                parse_json_config(case).is_err(),
+                "expected non-sing-box case #{i} to be rejected: {case}"
+            );
         }
     }
 }

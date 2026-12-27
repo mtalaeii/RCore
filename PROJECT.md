@@ -16,8 +16,8 @@ src/
   log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & OS errno diagnostics)
   common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)
   config/
-    mod.rs                   CoreConfig (sing-box-style JSON config + builder from share links)
-    singbox.rs               Full sing-box (1.11/1.12+) JSON parser & translator (files AND inline JSON strings)
+    mod.rs                   CoreConfig (internal model + builder from share links)
+    singbox.rs               Strict sing-box (1.11/1.12+) JSON parser & serializer (gen-config output + file/inline input)
     share_link.rs            Unified `vless://` + `vmess://` share-link parser
     vmess_link.rs            `vmess://` v2rayN JSON parser
   transport/
@@ -75,7 +75,7 @@ src/
 - [x] Native VLESS TCP + UDP + XTLS-RPRX-Vision
 - [x] Shared pure-Rust transports: TCP, WebSocket, HTTPUpgrade, gRPC (Gun), TLS, and XTLS REALITY TLS 1.3
 - [x] Pure-Rust dual-stack IPv4 + IPv6 Linux TUN + `smoltcp` + `rtnetlink` + anti-poisoning DNS-over-TCP hijack
-- [x] Full `sing-box` 1.11/1.12+ JSON config support (files AND inline JSON strings `-c '{ ... }'`)
+- [x] Strict `sing-box` 1.11/1.12+ JSON config support (files, inline JSON strings `-c '{ ... }'`, and `gen-config` output)
 - [x] Pure-Rust GeoIP / GeoSite `.srs` binary rule-set engine (`geoip-ir`, `geosite-ir`, remote detour download + cache + TUN reverse-DNS matching)
 - [x] Full Windows CLI + Wintun TUN + IP Helper API routing + UAC auto-elevation + native ICMP ping (`IcmpSendEcho`)
 - [x] Linux TUN auto-elevation (`sudo` password, falling back to `su` root password when sudo is unavailable)

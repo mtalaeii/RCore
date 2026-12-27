@@ -1,4 +1,4 @@
-//! Core JSON configuration (sing-box / xray style) and share-link helpers.
+//! Core internal configuration model + strict `sing-box` JSON I/O and share-link helpers.
 
 pub mod share_link;
 pub mod singbox;
@@ -10,7 +10,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 pub use share_link::ProxyLink;
-pub use singbox::parse_json_config;
+pub use singbox::{parse_json_config, to_singbox_json_pretty};
 use crate::log::LogConfig;
 use crate::router::ruleset::RuleSetConfig;
 use crate::transport::{SecurityConfig, TransportConfig};

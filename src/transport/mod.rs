@@ -62,6 +62,8 @@ pub enum SecurityConfig {
         short_id: String,
         #[serde(default)]
         alpn: Vec<String>,
+        #[serde(default)]
+        fingerprint: String,
     },
 }
 
@@ -114,6 +116,7 @@ pub async fn dial_transport(
             public_key,
             short_id,
             alpn,
+            ..
         } => {
             let sni_host = if sni.is_empty() { server_host } else { sni.as_str() };
             let rcfg = RealityConfig::parse(sni_host, public_key, short_id, default_alpn(alpn))?;
@@ -255,6 +258,7 @@ pub async fn dial_vision_transport(
             public_key,
             short_id,
             alpn,
+            ..
         } => {
             let sni_host = if sni.is_empty() { server_host } else { sni.as_str() };
             let rcfg = RealityConfig::parse(sni_host, public_key, short_id, alpn.clone())?;

@@ -132,6 +132,7 @@ impl VlessConfig {
                     public_key: self.public_key.clone(),
                     short_id: self.short_id.clone(),
                     alpn: self.alpn.clone(),
+                    fingerprint: self.fingerprint.clone(),
                 })
             }
             other => bail!("unsupported VLESS security '{other}'"),
@@ -363,10 +364,16 @@ impl ProxyLink {
                         ("grpc".into(), String::new(), String::new(), service_name.clone())
                     }
                 };
-                let (sec, sni, alpn, pbk, sid, insecure) = match tls {
-                    SecurityConfig::None => {
-                        ("none".into(), String::new(), vec![], String::new(), String::new(), false)
-                    }
+                let (sec, sni, alpn, fp, pbk, sid, insecure) = match tls {
+                    SecurityConfig::None => (
+                        "none".into(),
+                        String::new(),
+                        vec![],
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                    ),
                     SecurityConfig::Tls {
                         sni,
                         alpn,
@@ -377,6 +384,7 @@ impl ProxyLink {
                         alpn.clone(),
                         String::new(),
                         String::new(),
+                        String::new(),
                         *allow_insecure,
                     ),
                     SecurityConfig::Reality {
@@ -384,10 +392,12 @@ impl ProxyLink {
                         public_key,
                         short_id,
                         alpn,
+                        fingerprint,
                     } => (
                         "reality".into(),
                         sni.clone(),
                         alpn.clone(),
+                        fingerprint.clone(),
                         public_key.clone(),
                         short_id.clone(),
                         false,
@@ -407,7 +417,7 @@ impl ProxyLink {
                     security: sec,
                     sni,
                     alpn,
-                    fingerprint: String::new(),
+                    fingerprint: fp,
                     public_key: pbk,
                     short_id: sid,
                     allow_insecure: insecure,
