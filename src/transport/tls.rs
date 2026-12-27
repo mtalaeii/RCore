@@ -181,8 +181,7 @@ impl TlsVisionReader {
         {
             let mut c = self.conn.lock().unwrap();
             match c.reader().read(dst) {
-                Ok(n) if n > 0 => return Ok(n),
-                Ok(0) => return Ok(0),
+                Ok(n) => return Ok(n),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
                 Err(e) => return Err(e.into()),
