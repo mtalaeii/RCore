@@ -16,7 +16,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use config::{CoreConfig, ProxyLink};
+use config::{
+    fetch_subscription, is_subscription_url, CoreConfig, ProxyLink, SubscriptionOptions,
+};
 use log::{format_error_chain, LogConfig, LogFormat, LogLevel};
 use net::Ctx;
 use probes::{icmp, real_delay, tcping, websocket, Stats};
@@ -25,10 +27,11 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Linux TUN) and diagnostics"
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, TUN, sing-box JSON, subscriptions) and diagnostics",
+    after_help = "Subscription examples:\n  rcore sub        -c \"https://sub.example.com/token\"\n  rcore run        -c \"https://sub.example.com/token\" --tun\n  rcore run        -c \"https://sub.example.com/token\" --sub-header sing-box --tun\n  rcore run        -c \"https://sub.example.com/token\" -H \"User-Agent: CustomClient/1.0\" -H \"X-Token: secret\"\n  rcore gen-config -c \"https://sub.example.com/token\" --sub-header xray --sub-node 2 > config.json"
 )]
 struct Cli {
-    /// Config source: a `vless://` or `vmess://` link, an inline sing-box JSON string, a `.txt` links file, or a sing-box `.json` config file [env: RCORE_LINK]
+    /// Config source: `vless://` or `vmess://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
     #[arg(
         short = 'c',
         long = "config",
@@ -39,6 +42,19 @@ struct Cli {
         hide_env_values = true
     )]
     config: Option<String>,
+
+    /// Subscription HTTP header or User-Agent preset: `xray` (default), `sing-box`, custom User-Agent, or `Name: Value` (repeatable)
+    #[arg(
+        short = 'H',
+        long = "sub-header",
+        value_name = "HEADER",
+        global = true
+    )]
+    sub_headers: Vec<String>,
+
+    /// Select a node from a multi-node subscription by 1-based index or name/tag substring
+    #[arg(long = "sub-node", value_name = "INDEX_OR_NAME", global = true)]
+    sub_node: Option<String>,
 
     /// Number of probes for diagnostic subcommands
     #[arg(short = 'n', long, global = true)]
@@ -111,7 +127,9 @@ enum Cmd {
         #[arg(long, default_value = "rcore0")]
         tun_name: String,
     },
-    /// Decode and show a `vless://` or `vmess://` config
+    /// Fetch a subscription URL (`http://`/`https://`) and list its metadata and available nodes
+    Sub,
+    /// Decode and show a `vless://` or `vmess://` config (supports subscription URLs via `-c`)
     Info,
     /// TCP handshake latency to the server
     Tcping,
@@ -149,35 +167,42 @@ fn first_link_in_text(text: &str) -> Option<String> {
         .map(String::from)
 }
 
-fn load_proxy_link(arg: Option<String>) -> Result<ProxyLink> {
+async fn load_proxy_link(
+    arg: Option<String>,
+    sub_opts: &SubscriptionOptions,
+) -> Result<ProxyLink> {
     let raw = arg.context(
-        "no config given: use -c \"vless://...\", -c \"vmess://...\", -c '{...}', -c links.txt, -c config.json, or RCORE_LINK",
+        "no config given: use -c \"vless://...\", -c \"vmess://...\", -c \"https://sub...\", -c '{...}', -c links.txt, -c config.json, or RCORE_LINK",
     )?;
     let trimmed = raw.trim();
     if ProxyLink::is_share_link(trimmed) {
         return ProxyLink::parse(trimmed);
     }
+    if is_subscription_url(trimmed) {
+        let sub = fetch_subscription(trimmed, sub_opts).await?;
+        return sub.select_link(sub_opts.node.as_deref());
+    }
     if trimmed.starts_with('{') {
-        let core = config::parse_json_config(trimmed).context("parsing inline JSON config")?;
+        let core = config::parse_json_config(trimmed).context("parsing inline sing-box JSON config")?;
         for ob in &core.outbounds {
             if let Some(link) = ProxyLink::from_outbound_config(ob)? {
                 return Ok(link);
             }
         }
-        anyhow::bail!("no vless or vmess outbound found in inline JSON config");
+        anyhow::bail!("no vless or vmess outbound found in inline sing-box JSON config");
     }
     let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let text = std::fs::read_to_string(path_str)
-        .with_context(|| format!("reading {path_str} (or pass a vless:// / vmess:// link or JSON string)"))?;
+        .with_context(|| format!("reading {path_str} (or pass a vless:// / vmess:// link, subscription URL, or sing-box JSON)"))?;
     if text.trim_start().starts_with('{') {
         let core = config::parse_json_config(&text)
-            .with_context(|| format!("parsing JSON config {path_str}"))?;
+            .with_context(|| format!("parsing sing-box JSON config {path_str}"))?;
         for ob in &core.outbounds {
             if let Some(link) = ProxyLink::from_outbound_config(ob)? {
                 return Ok(link);
             }
         }
-        anyhow::bail!("no vless or vmess outbound found in JSON config {path_str}");
+        anyhow::bail!("no vless or vmess outbound found in sing-box JSON config {path_str}");
     }
     let link = first_link_in_text(&text)
         .with_context(|| format!("no vless:// or vmess:// link found in {path_str}"))?;
@@ -257,8 +282,9 @@ fn apply_cli_inbound_overrides(
     }
 }
 
-fn load_core_config(
+async fn load_core_config(
     source: Option<String>,
+    sub_opts: &SubscriptionOptions,
     mut socks: Option<SocketAddr>,
     mut http: Option<SocketAddr>,
     mixed: Option<SocketAddr>,
@@ -267,7 +293,7 @@ fn load_core_config(
     auto_route: bool,
 ) -> Result<CoreConfig> {
     let source = source.context(
-        "no config given: use `-c \"vless://...\"`, `-c \"vmess://...\"`, `-c '{...}'`, `-c links.txt`, or `-c config.json`",
+        "no config given: use `-c \"vless://...\"`, `-c \"vmess://...\"`, `-c \"https://sub...\"`, `-c '{...}'`, `-c links.txt`, or `-c config.json`",
     )?;
     let trimmed = source.trim();
 
@@ -285,7 +311,25 @@ fn load_core_config(
         return CoreConfig::from_proxy_link(&link, socks, http, mixed, tun, tun_name, auto_route);
     }
 
-    // 2. Inline raw `sing-box` JSON string
+    // 2. Remote subscription URL (`http://...` or `https://...`)
+    if is_subscription_url(trimmed) {
+        let sub = fetch_subscription(trimmed, sub_opts).await?;
+        let (mut cfg, apply_overrides) = sub.into_core_config(
+            sub_opts.node.as_deref(),
+            socks,
+            http,
+            mixed,
+            tun,
+            tun_name.clone(),
+            auto_route,
+        )?;
+        if apply_overrides {
+            apply_cli_inbound_overrides(&mut cfg, socks, http, mixed, tun, tun_name, auto_route);
+        }
+        return Ok(cfg);
+    }
+
+    // 3. Inline raw `sing-box` JSON string
     if trimmed.starts_with('{') {
         let mut cfg =
             config::parse_json_config(trimmed).context("parsing inline sing-box JSON config")?;
@@ -293,7 +337,7 @@ fn load_core_config(
         return Ok(cfg);
     }
 
-    // 3. File path (`sing-box` JSON config OR plain-text links file)
+    // 4. File path (`sing-box` JSON config OR plain-text links file)
     let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let path = Path::new(path_str);
     let text = std::fs::read_to_string(path)
@@ -306,7 +350,7 @@ fn load_core_config(
     }
 
     let raw_link = first_link_in_text(&text)
-        .with_context(|| format!("no vless://, vmess://, or JSON config found in '{}'", path.display()))?;
+        .with_context(|| format!("no vless://, vmess://, or sing-box JSON config found in '{}'", path.display()))?;
     default_inbounds(&mut socks, &mut http);
     let link = ProxyLink::parse(&raw_link)?;
     CoreConfig::from_proxy_link(&link, socks, http, mixed, tun, tun_name, auto_route)
@@ -349,6 +393,12 @@ async fn run_main() -> Result<()> {
     }
     log::init(&base_log)?;
 
+    let sub_opts = SubscriptionOptions {
+        headers: cli.sub_headers,
+        node: cli.sub_node,
+        timeout: Duration::from_secs_f64(cli.timeout.max(5.0)),
+    };
+
     match cli.cmd {
         Cmd::Run {
             socks,
@@ -360,13 +410,15 @@ async fn run_main() -> Result<()> {
         } => {
             let mut core_cfg = load_core_config(
                 cli.config,
+                &sub_opts,
                 socks,
                 http,
                 mixed,
                 tun,
                 tun_name,
                 !no_auto_route,
-            )?;
+            )
+            .await?;
             // CLI log flags override JSON config log settings when explicitly provided.
             if let Some(ref lvl) = cli.log_level {
                 core_cfg.log.level = LogLevel::parse(lvl)?;
@@ -401,7 +453,7 @@ async fn run_main() -> Result<()> {
             tun,
             tun_name,
         } => {
-            let link = load_proxy_link(cli.config)?;
+            let link = load_proxy_link(cli.config, &sub_opts).await?;
             let cfg = CoreConfig::from_proxy_link(
                 &link,
                 Some(socks),
@@ -414,8 +466,21 @@ async fn run_main() -> Result<()> {
             println!("{}", config::to_singbox_json_pretty(&cfg)?);
             Ok(())
         }
+        Cmd::Sub => {
+            let url = cli.config.context(
+                "no subscription URL given: use `rcore sub -c \"https://sub.example.com/...\"`",
+            )?;
+            if !is_subscription_url(&url) {
+                anyhow::bail!(
+                    "`rcore sub` expects an http:// or https:// subscription URL (got '{url}')"
+                );
+            }
+            let sub = fetch_subscription(&url, &sub_opts).await?;
+            sub.print_summary()?;
+            Ok(())
+        }
         cmd => {
-            let link = load_proxy_link(cli.config)?;
+            let link = load_proxy_link(cli.config, &sub_opts).await?;
             if let Cmd::Info = cmd {
                 link.print_info();
                 return Ok(());
@@ -498,7 +563,7 @@ async fn run_main() -> Result<()> {
                     let verdict = if real.received() > 0 { "WORKING" } else { "NOT WORKING" };
                     println!("  Proxy status   {verdict}");
                 }
-                Cmd::Run { .. } | Cmd::GenConfig { .. } | Cmd::Info => unreachable!(),
+                Cmd::Run { .. } | Cmd::GenConfig { .. } | Cmd::Sub | Cmd::Info => unreachable!(),
             }
             Ok(())
         }
@@ -512,11 +577,13 @@ mod tests {
     const VMESS_SAMPLE: &str = "vmess://eyJhZGQiOiJwcm94eS5leGFtcGxlLmNvbSIsImFpZCI6IjAiLCJhbHBuIjoiIiwiZnAiOiIiLCJob3N0IjoiIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJuZXQiOiJ0Y3AiLCJwYXRoIjoiIiwicG9ydCI6IjQ0MyIsInBzIjoiRXhhbXBsZSBWTWVzcyBOb2RlIiwic2N5IjoiYWVzLTEyOC1nY20iLCJzbmkiOiIiLCJ0bHMiOiIiLCJ0eXBlIjoibm9uZSIsInYiOiIyIn0=";
     const VLESS_SAMPLE: &str = "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=reality&sni=www.microsoft.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&flow=xtls-rprx-vision&type=tcp#VisionTest";
 
-    #[test]
-    fn run_c_accepts_direct_vmess_and_vless_links() {
+    #[tokio::test]
+    async fn run_c_accepts_direct_vmess_and_vless_links() {
+        let sub_opts = SubscriptionOptions::default();
         for link in [VMESS_SAMPLE, VLESS_SAMPLE] {
             let cfg = load_core_config(
                 Some(link.into()),
+                &sub_opts,
                 None,
                 None,
                 None,
@@ -524,6 +591,7 @@ mod tests {
                 "rcore0".into(),
                 true,
             )
+            .await
             .unwrap();
             assert_eq!(cfg.inbounds.len(), 2);
             assert_eq!(cfg.outbounds.len(), 3);
@@ -538,14 +606,45 @@ mod tests {
 
     #[test]
     fn cli_accepts_c_on_every_subcommand() {
-        for sub in ["run", "gen-config", "info", "tcping", "ping", "real-delay", "ws", "loss", "all"] {
+        for sub in [
+            "run",
+            "gen-config",
+            "sub",
+            "info",
+            "tcping",
+            "ping",
+            "real-delay",
+            "ws",
+            "loss",
+            "all",
+        ] {
             let parsed = Cli::try_parse_from(["rcore", sub, "-c", VLESS_SAMPLE]);
             assert!(parsed.is_ok(), "`rcore {sub} -c ...` failed: {:?}", parsed.err());
         }
     }
 
     #[test]
-    fn inline_singbox_json_string_works_for_run_and_probes() {
+    fn cli_accepts_subscription_header_presets_and_custom_headers() {
+        let parsed = Cli::try_parse_from([
+            "rcore",
+            "run",
+            "-c",
+            "https://sub.example.com/token",
+            "--sub-header",
+            "sing-box",
+            "-H",
+            "X-Custom: abc",
+            "--sub-node",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(parsed.sub_headers, vec!["sing-box", "X-Custom: abc"]);
+        assert_eq!(parsed.sub_node.as_deref(), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn inline_singbox_json_string_works_for_run_and_probes() {
+        let sub_opts = SubscriptionOptions::default();
         let sb_json = r#"{
             "log": { "level": "error" },
             "inbounds": [
@@ -576,6 +675,7 @@ mod tests {
         // Works for `rcore run -c '{...}'` (even if --tun is also passed, doesn't duplicate TUN)
         let cfg = load_core_config(
             Some(sb_json.into()),
+            &sub_opts,
             None,
             None,
             None,
@@ -583,12 +683,13 @@ mod tests {
             "rcore0".into(),
             true,
         )
+        .await
         .unwrap();
         assert_eq!(cfg.inbounds.len(), 1);
         assert_eq!(cfg.route.rule_sets.len(), 2);
 
         // Works for probes (`rcore info -c '{...}'`, `rcore real-delay -c '{...}'`)
-        let link = load_proxy_link(Some(sb_json.into())).unwrap();
+        let link = load_proxy_link(Some(sb_json.into()), &sub_opts).await.unwrap();
         assert_eq!(link.address(), "proxy.example.com");
         assert_eq!(link.port(), 443);
     }

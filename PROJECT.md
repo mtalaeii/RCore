@@ -11,7 +11,7 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 ## Architecture
 ```
 src/
-  main.rs                    CLI: run | gen-config | info | tcping | ping | real-delay | ws | loss | all + global -c/-L/--log-format/--log-file
+  main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/-L/--log-format/--log-file
   elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (UAC ShellExecuteExW runas)
   log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & OS errno diagnostics)
   common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)
@@ -19,6 +19,7 @@ src/
     mod.rs                   CoreConfig (internal model + builder from share links)
     singbox.rs               Strict sing-box (1.11/1.12+) JSON parser & serializer (gen-config output + file/inline input)
     share_link.rs            Unified `vless://` + `vmess://` share-link parser
+    subscription.rs          Pure-Rust HTTP(S) subscription fetcher & parser (base64/plain links + sing-box JSON, `xray`/`sing-box`/custom headers)
     vmess_link.rs            `vmess://` v2rayN JSON parser
   transport/
     mod.rs                   Shared transport stack: none | tls | reality + tcp | ws | httpupgrade | grpc
@@ -79,6 +80,7 @@ src/
 - [x] Pure-Rust GeoIP / GeoSite `.srs` binary rule-set engine (`geoip-ir`, `geosite-ir`, remote detour download + cache + TUN reverse-DNS matching)
 - [x] Full Windows CLI + Wintun TUN + IP Helper API routing + UAC auto-elevation + native ICMP ping (`IcmpSendEcho`)
 - [x] Linux TUN auto-elevation (`sudo` password, falling back to `su` root password when sudo is unavailable)
+- [x] Pure-Rust subscription URL support (`-c "https://..."`, `rcore sub`, `--sub-header xray|sing-box|<custom>`, `--sub-node`)
 - [ ] More protocols: Trojan, Shadowsocks, WireGuard, Hysteria2
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output

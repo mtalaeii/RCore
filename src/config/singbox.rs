@@ -15,6 +15,7 @@ use crate::config::{
     AuthConfig, CoreConfig, DnsConfig, InboundConfig, OutboundConfig, RouteConfig, RouteRule,
 };
 use crate::log::{LogConfig, LogLevel};
+use crate::log_warn;
 use crate::router::ruleset::RuleSetConfig;
 use crate::transport::{SecurityConfig, TransportConfig};
 
@@ -257,6 +258,66 @@ const ALLOWED_TLS_KEYS: &[&str] = &[
     "utls",
     "reality",
 ];
+
+const ALLOWED_SELECTOR_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "outbounds",
+    "default",
+    "interrupt_exist_connections",
+];
+
+const ALLOWED_URLTEST_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "outbounds",
+    "url",
+    "interval",
+    "tolerance",
+    "idle_timeout",
+    "interrupt_exist_connections",
+];
+
+const KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS: &[&str] = &[
+    "shadowsocks",
+    "trojan",
+    "wireguard",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "socks",
+    "http",
+    "ssh",
+    "shadowtls",
+    "anytls",
+    "tor",
+];
+
+fn resolve_group_tag(
+    tag: &str,
+    groups: &HashMap<String, (Option<String>, Vec<String>)>,
+    real_tags: &HashSet<String>,
+    visited: &mut HashSet<String>,
+) -> Option<String> {
+    if real_tags.contains(tag) {
+        return Some(tag.to_string());
+    }
+    if !visited.insert(tag.to_string()) {
+        return None;
+    }
+    let (default_member, members) = groups.get(tag)?;
+    if let Some(def) = default_member {
+        if let Some(found) = resolve_group_tag(def, groups, real_tags, visited) {
+            return Some(found);
+        }
+    }
+    for m in members {
+        if let Some(found) = resolve_group_tag(m, groups, real_tags, visited) {
+            return Some(found);
+        }
+    }
+    None
+}
 
 fn expect_object<'a>(val: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>> {
     val.as_object()
@@ -737,6 +798,11 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
 
     // 4. Outbounds
     let mut outbounds = Vec::new();
+    let mut group_outbounds: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
+    let mut dns_outbound_tags: HashSet<String> = HashSet::new();
+    let mut first_declared_tag: Option<String> = None;
+    let mut skipped_singbox_outbounds: Vec<String> = Vec::new();
+
     let ob_arr = root
         .get("outbounds")
         .and_then(|v| v.as_array())
@@ -753,6 +819,9 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
             .and_then(|v| v.as_str())
             .unwrap_or(&ty)
             .to_string();
+        if first_declared_tag.is_none() {
+            first_declared_tag = Some(tag.clone());
+        }
 
         match ty.as_str() {
             "vmess" => {
@@ -859,10 +928,50 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 reject_unknown_keys(ob, &["type", "tag"], &format!("block outbound '{tag}'"))?;
                 outbounds.push(OutboundConfig::Block { tag });
             }
+            "selector" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_SELECTOR_OUTBOUND_KEYS,
+                    &format!("selector outbound '{tag}'"),
+                )?;
+                let members = str_or_vec(ob.get("outbounds"));
+                let default_member = ob
+                    .get("default")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                group_outbounds.insert(tag, (default_member, members));
+            }
+            "urltest" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_URLTEST_OUTBOUND_KEYS,
+                    &format!("urltest outbound '{tag}'"),
+                )?;
+                let members = str_or_vec(ob.get("outbounds"));
+                group_outbounds.insert(tag, (None, members));
+            }
+            "dns" => {
+                reject_unknown_keys(ob, &["type", "tag"], &format!("dns outbound '{tag}'"))?;
+                dns_outbound_tags.insert(tag);
+            }
+            other if KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS.contains(&other) => {
+                log_warn!(
+                    "config/singbox",
+                    "skipping sing-box outbound '{tag}' of currently unsupported type '{other}'"
+                );
+                skipped_singbox_outbounds.push(format!("{tag} ({other})"));
+            }
             other => bail!(
-                "unsupported outbound type '{other}' (currently supported: vmess, vless, direct, block)"
+                "unsupported outbound type '{other}' (currently supported: vmess, vless, direct, block, selector, urltest)"
             ),
         }
+    }
+
+    if outbounds.is_empty() && !skipped_singbox_outbounds.is_empty() {
+        bail!(
+            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, direct)",
+            skipped_singbox_outbounds.join(", ")
+        );
     }
 
     // Ensure internal direct and block outbounds exist for router LAN bypass & `action: "reject"`.
@@ -885,14 +994,25 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
         });
     }
 
+    let real_tags: HashSet<String> = outbounds.iter().map(|o| o.tag().to_string()).collect();
+    let resolve_outbound = |tag: &str| -> String {
+        let mut visited = HashSet::new();
+        resolve_group_tag(tag, &group_outbounds, &real_tags, &mut visited)
+            .unwrap_or_else(|| tag.to_string())
+    };
+
     // 5. Route + Rule-Sets
+    let default_final_outbound = first_declared_tag
+        .as_deref()
+        .map(&resolve_outbound)
+        .filter(|t| real_tags.contains(t))
+        .or_else(|| outbounds.first().map(|o| o.tag().to_string()))
+        .unwrap_or_else(|| "proxy".into());
+
     let mut route = RouteConfig {
         rules: Vec::new(),
         rule_sets: Vec::new(),
-        final_outbound: outbounds
-            .first()
-            .map(|o| o.tag().to_string())
-            .unwrap_or_else(|| "proxy".into()),
+        final_outbound: default_final_outbound,
         bypass_lan: true,
     };
     let mut hijack_dns_from_route = false;
@@ -913,14 +1033,14 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
             let fin = fin_val
                 .as_str()
                 .ok_or_else(|| anyhow!("route.final must be a string"))?;
-            route.final_outbound = fin.to_string();
+            route.final_outbound = resolve_outbound(fin);
         }
 
         let default_detour = rt
             .get("default_http_client")
             .and_then(|v| v.as_str())
             .and_then(|c| http_client_detours.get(c))
-            .cloned();
+            .map(|d| resolve_outbound(d));
 
         if let Some(rs_val) = rt.get("rule_set") {
             let rs_arr = rs_val
@@ -971,7 +1091,7 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         let download_detour = rs
                             .get("download_detour")
                             .and_then(|v| v.as_str())
-                            .map(String::from)
+                            .map(&resolve_outbound)
                             .or_else(|| default_detour.clone());
                         route.rule_sets.push(RuleSetConfig::Remote {
                             tag,
@@ -1034,6 +1154,14 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         let Some(outbound) = r.get("outbound").and_then(|v| v.as_str()) else {
                             continue;
                         };
+                        if dns_outbound_tags.contains(outbound) {
+                            hijack_dns_from_route = true;
+                            continue;
+                        }
+                        let resolved_ob = resolve_outbound(outbound);
+                        if !real_tags.contains(&resolved_ob) {
+                            continue;
+                        }
                         route.rules.push(RouteRule {
                             domain: str_or_vec(r.get("domain")),
                             domain_suffix: str_or_vec(r.get("domain_suffix")),
@@ -1045,7 +1173,7 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                                 .unwrap_or(false),
                             port: u16_or_vec(r.get("port")),
                             rule_set: str_or_vec(r.get("rule_set")),
-                            outbound: outbound.to_string(),
+                            outbound: resolved_ob,
                         });
                     }
                     other => bail!(
@@ -1937,5 +2065,54 @@ mod tests {
                 "expected non-sing-box case #{i} to be rejected: {case}"
             );
         }
+    }
+
+    #[test]
+    fn resolves_singbox_selector_urltest_and_dns_outbounds() {
+        let json = r#"{
+            "outbounds": [
+                {
+                    "type": "selector",
+                    "tag": "proxy",
+                    "outbounds": ["auto", "node-1", "node-2"],
+                    "default": "node-2"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "auto",
+                    "outbounds": ["node-1", "node-2"],
+                    "url": "https://www.gstatic.com/generate_204",
+                    "interval": "3m"
+                },
+                {
+                    "type": "vless",
+                    "tag": "node-1",
+                    "server": "n1.example.com",
+                    "server_port": 443,
+                    "uuid": "00000000-0000-4000-8000-000000000001"
+                },
+                {
+                    "type": "vless",
+                    "tag": "node-2",
+                    "server": "n2.example.com",
+                    "server_port": 443,
+                    "uuid": "00000000-0000-4000-8000-000000000002"
+                },
+                { "type": "direct", "tag": "direct" },
+                { "type": "dns", "tag": "dns-out" }
+            ],
+            "route": {
+                "rules": [
+                    { "protocol": "dns", "outbound": "dns-out" },
+                    { "domain_suffix": ["example.org"], "outbound": "auto" }
+                ],
+                "final": "proxy"
+            }
+        }"#;
+
+        let cfg = parse_json_config(json).unwrap();
+        assert_eq!(cfg.route.final_outbound, "node-2");
+        assert_eq!(cfg.route.rules.len(), 1);
+        assert_eq!(cfg.route.rules[0].outbound, "node-1");
     }
 }

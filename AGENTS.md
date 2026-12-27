@@ -14,7 +14,7 @@ Read `PROJECT.md` at the start of a task for the current module map and roadmap.
 ## Pure-Rust Core Invariants
 - **100% Pure Rust, zero external proxy/network helpers**: Never wrap `xray`, `sing-box`, `ip`, `iptables`, `netsh`, `route.exe`, `ping`, or C `lwip`. (Only sanctioned OS privilege elevation — Linux `sudo`/`su`, Windows UAC `ShellExecuteExW` — and WireGuard's official signed `wintun.dll` loaded dynamically on Windows.)
 - **Unified abstractions**: Every outbound implements `outbound::Outbound` (`connect_tcp -> BoxStream`, `connect_udp -> BoxPacketConn`). Shared transports live in `src/transport/`. All inbounds (`socks5`, `http`, `mixed`, `tun`) route through `router::Router`.
-- **Global CLI `-c`/`--config`** (alias `-l`/`--link`): Works across every subcommand and accepts `vless://` / `vmess://` links, `.txt` link files, `.json` files, and **inline raw JSON strings** (strictly `sing-box` 1.11/1.12+ JSON; `gen-config` also emits `sing-box`-compatible JSON).
+- **Global CLI `-c`/`--config`** (alias `-l`/`--link`): Works across every subcommand and accepts `vless://` / `vmess://` links, HTTP(S) subscription URLs (`--sub-header xray|sing-box|<custom>`, `--sub-node`), `.txt` link files, `.json` files, and **inline raw JSON strings** (strictly `sing-box` 1.11/1.12+ JSON; `gen-config` also emits `sing-box`-compatible JSON).
 
 ## Hard-Won Protocol, TUN & Memory Guardrails
 - **XTLS REALITY (`src/transport/reality.rs`)**: Always offer post-quantum `X25519MLKEM768` (`0x11ec`) before `X25519` (`0x001d`) in `ClientHello`; verify `HMAC-SHA512(auth_key, ed25519_pub)` + Ed25519 `CertificateVerify` + `Finished`.

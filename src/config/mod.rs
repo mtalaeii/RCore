@@ -2,6 +2,7 @@
 
 pub mod share_link;
 pub mod singbox;
+pub mod subscription;
 pub mod vmess_link;
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use share_link::ProxyLink;
 pub use singbox::{parse_json_config, to_singbox_json_pretty};
+pub use subscription::{fetch_subscription, is_subscription_url, SubscriptionOptions};
 use crate::log::LogConfig;
 use crate::router::ruleset::RuleSetConfig;
 use crate::transport::{SecurityConfig, TransportConfig};
