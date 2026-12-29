@@ -3,7 +3,7 @@
 A **100% pure-Rust** proxy core & ultra-lightweight desktop GUI workspace — split into **two independently installable packages** in one repository:
 
 1. **`rcore` (CLI Core)** — Headless, zero GUI dependencies, zero external proxy/network helpers (`xray`, `sing-box`, `ip`, `ping`, `curl`) and zero C TCP/IP bindings.
-2. **`rcore-gui` (Desktop GUI)** — Lightweight **Rust + Iced (`tiny-skia`)** desktop app inspired by **Throne + v2rayN + NekoRay**, with selectable core backend (**`rcore` [Always Recommended]**, `sing-box`, or `xray`), **System TUN**, and **System Proxy with selectable HTTP / SOCKS5 / Both**.
+2. **`rcore-gui` (Desktop GUI)** — Lightweight **Rust + Iced** desktop app inspired by **Throne + v2rayN + NekoRay**, featuring a **live Download/Upload speed graph**, one-click **GitHub Releases core auto-downloader** & native **Browse...** picker (**`rcore` [Always Recommended]**, `sing-box`, or `xray`), **System TUN**, and **System Proxy with selectable HTTP / SOCKS5 / Both**.
 
 ---
 
@@ -30,13 +30,17 @@ A **100% pure-Rust** proxy core & ultra-lightweight desktop GUI workspace — sp
   - Diagnostics: `info`, `sub`, `tcping`, `ping`, `real-delay --url <SITE>`, `ws`, `loss`, `all`, and structured logging (`-L`, `--log-format`, `--log-file`)
 
 ### Desktop GUI (`rcore-gui`)
-- **Tiny RAM Footprint**: Built with **Rust + Iced (`tiny-skia` software renderer)** — no Electron, no WebView, bounded log ring buffer.
-- **Throne + v2rayN + NekoRay Workflow**:
-  - Top control bar with one-click **Connect/Disconnect**, uptime timer, **Core selector**, **Routing preset**, **System TUN**, and **System Proxy** (`HTTP Proxy`, `SOCKS5 Proxy`, or `HTTP + SOCKS5`).
-  - **Profiles** tab: Group filter tabs, search, bulk link/JSON import, saved subscriptions, and per-node / batch latency testing (`real-delay` via `rcore` with TCP fallback).
-  - **Routing & Inbound** tab: Presets (`Bypass Iran (geoip-ir + geosite-ir)`, `Bypass LAN`, `Global`, `Direct`), custom direct/proxy/block domain lists, SOCKS5/HTTP port configuration, Allow LAN, and log level.
-  - **Core Manager** tab: Choose between **`rcore` (Always Recommended)**, **`sing-box`**, or **`xray`**, with auto-detection next to `rcore-gui` or on `PATH` plus custom path override & version check.
-  - **Logs** tab + always-visible compact bottom status/log strip with level filtering.
+- **Tiny RAM Footprint**: Built with **Rust + Iced 0.13** (native GPU `wgpu` with automatic `tiny-skia` software fallback) — no Electron, no WebView, single clean window, bounded log ring buffer.
+- **First-Run Core Wizard & Core Manager**:
+  - Pick **`rcore` (Always Recommended)**, **`sing-box`**, or **`xray`**.
+  - Click **⬇ Download** to automatically fetch and extract the latest official GitHub Release binary into the managed `cores/` folder (`~/.config/rcore-gui/cores/` or `%APPDATA%\rcore-gui\cores\`).
+  - Click **Browse...** to pick any custom local executable via the native OS file picker, or let `rcore-gui` auto-detect cores next to the GUI binary / on `PATH`.
+- **Throne + v2rayN + NekoRay Desktop Layout**:
+  - **Left Sidebar**: Navigation (`Dashboard & Nodes`, `Subscriptions`, `Routing & Ports`, `Core Manager`, `Full Logs`), live session traffic telemetry card (`↓` / `↑` speed & totals), local SOCKS5/HTTP summary, and theme switcher (`Tokyo Night`, `Dark`, `Light`).
+  - **Top Control Bar**: One-click **Connect/Disconnect**, uptime timer, **Core selector**, **Routing preset**, **System TUN**, **System Proxy** with selectable **Proxy Side** (`HTTP Proxy`, `SOCKS5 Proxy`, or `HTTP + SOCKS5`), and live throughput counters.
+  - **Split Dashboard**: Top zebra-striped server table with colored protocol chips (`VLESS`, `VMess`, `Trojan`, `SS`, `WireGuard`, `Hysteria2`), group tabs, search filter, **Import File...** native dialog (`.json`/`.txt`), paste bar, and per-node / **Test All** latency probes; bottom split with a **Real-Time Download/Upload Speed Graph** (`iced::widget::canvas`) alongside a color-coded **Dark Terminal Log Console**.
+  - **Subscriptions Tab**: Add subscription URLs with selectable header (`xray`, `sing-box`, or custom UA) and click **↻ Update Now** to fetch Base64/plain share links or multi-node `sing-box` JSON configs directly over HTTPS.
+  - **Routing & Ports Tab**: Presets (`Bypass Iran (geoip-ir + geosite-ir)`, `Bypass LAN`, `Global`, `Direct`), custom direct/proxy/block domain lists, SOCKS5/HTTP ports, Allow LAN, and log level.
 
 ---
 
@@ -70,7 +74,8 @@ On **Linux (Ubuntu/Debian)**, install windowing/font dev libraries first:
 sudo apt-get update
 sudo apt-get install -y \
   libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev \
-  libxkbcommon-dev libwayland-dev libfontconfig-dev libfreetype6-dev
+  libxkbcommon-dev libwayland-dev libfontconfig-dev libfreetype6-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libvulkan1
 ```
 *(No extra libraries are required on Windows.)*
 
@@ -135,22 +140,26 @@ Zero manual setup required:
 
 ## Configuring & Using the GUI (`rcore-gui`)
 
-1. **Launch `rcore-gui`** (place `rcore` in the same directory or on `PATH`).
-2. **Choose your Core** (optional — defaults to **`rcore (Recommended)`**):
-   - Open **Core Manager** to verify `rcore`, or point to `sing-box` / `xray` binaries and switch cores anytime.
-3. **Import Profiles**:
-   - In **Profiles**, paste one or more share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`), a Base64 link list, or a `sing-box` JSON config and click **+ Import**.
+1. **Launch `rcore-gui`** — on first launch, the **Core Setup Wizard** opens:
+   - Choose **`rcore (Recommended)`**, **`sing-box`**, or **`xray`**.
+   - Click **⬇ Download** to install the latest release directly from GitHub, or click **Browse...** to select an existing binary on disk.
+   - Click **Continue** to enter the main dashboard (you can switch, download, or browse cores anytime in **Core Manager**).
+2. **Import Profiles or Subscriptions**:
+   - In **Dashboard & Nodes**, paste one or more share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`), a Base64 link list, or a `sing-box` JSON config — or click **Import File...** to pick a `.json`/`.txt` file from disk.
+   - Or open **Subscriptions**, add your subscription URL (with `xray` or `sing-box` header), and click **+ Add & Fetch** / **↻ Update Now**.
    - Click **Test** (or **Test All**) to measure latency (`real-delay` via `rcore`, with TCP fallback).
-4. **Configure System Mode**:
+3. **Configure System Mode**:
    - **System TUN**: Toggle ON for full system-wide tunneling (uses Polkit `pkexec` on Linux or UAC on Windows; supported with `rcore` and `sing-box`).
    - **System Proxy**: Toggle ON and pick the exact **Proxy Side**:
      - **HTTP Proxy** (`127.0.0.1:8080`)
      - **SOCKS5 Proxy** (`127.0.0.1:1080`)
      - **HTTP + SOCKS5** (enables both in OS proxy settings simultaneously)
    - On disconnect or closing `rcore-gui`, the running core is stopped and OS System Proxy is cleanly disabled automatically.
+4. **Monitor Traffic & Logs**:
+   - Watch live **Download / Upload** throughput on the split-pane **Real-Time Speed Graph** and sidebar session counters alongside the color-coded **Core Logs** console.
 5. **Routing & Custom Rules**:
-   - Open **Routing & Inbound** to pick a preset (`Bypass Iran (GeoIP+GeoSite)`, `Bypass LAN`, `Global`, `Direct`), edit SOCKS5/HTTP ports, toggle Allow LAN, or add comma-separated direct/proxy/block domain suffixes.
-   - Settings and profiles are saved automatically in `~/.config/rcore-gui/state.json` (Linux) or `%APPDATA%\rcore-gui\state.json` (Windows).
+   - Open **Routing & Ports** to pick a preset (`Bypass Iran (GeoIP+GeoSite)`, `Bypass LAN`, `Global`, `Direct`), edit SOCKS5/HTTP ports, toggle Allow LAN, or add comma-separated direct/proxy/block domain suffixes.
+   - Settings, downloaded cores, and profiles are saved in `~/.config/rcore-gui/` (Linux) or `%APPDATA%\rcore-gui\` (Windows).
 
 ---
 

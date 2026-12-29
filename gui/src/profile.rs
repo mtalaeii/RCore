@@ -513,10 +513,84 @@ fn extract_first_outbound_meta(v: &Value) -> Option<(String, String, u16, String
     None
 }
 
-/// Parse multi-line text (or base64-encoded subscription text) into a list of profiles.
+/// Parse multi-line text, base64-encoded subscription text, or single/multi-node `sing-box` JSON
+/// into a list of profiles.
 pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Profile> {
     let trimmed = text.trim();
     if trimmed.starts_with('{') {
+        if let Ok(root) = serde_json::from_str::<Value>(trimmed) {
+            let proxy_nodes = extract_all_proxy_outbounds(&root);
+            if proxy_nodes.len() > 1 {
+                let mut out = Vec::with_capacity(proxy_nodes.len());
+                for (is_endpoint, ob) in proxy_nodes {
+                    let ty = ob.get("type").and_then(|x| x.as_str()).unwrap_or("proxy");
+                    let server = ob
+                        .get("server")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| {
+                            ob.get("peers")
+                                .and_then(|p| p.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|p| p.get("address"))
+                                .and_then(|x| x.as_str())
+                        })
+                        .unwrap_or("custom")
+                        .to_string();
+                    let port = ob
+                        .get("server_port")
+                        .and_then(|x| x.as_u64())
+                        .or_else(|| {
+                            ob.get("peers")
+                                .and_then(|p| p.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|p| p.get("port"))
+                                .and_then(|x| x.as_u64())
+                        })
+                        .unwrap_or(0) as u16;
+                    let tag = ob
+                        .get("tag")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(ty)
+                        .to_string();
+
+                    let mut single_ob = ob.clone();
+                    if let Some(m) = single_ob.as_object_mut() {
+                        m.insert("tag".into(), json!("proxy"));
+                    }
+                    let single_cfg = if is_endpoint {
+                        json!({
+                            "endpoints": [single_ob],
+                            "outbounds": [{ "type": "direct", "tag": "direct" }],
+                            "route": { "final": "proxy" }
+                        })
+                    } else {
+                        json!({
+                            "outbounds": [single_ob, { "type": "direct", "tag": "direct" }],
+                            "route": { "final": "proxy" }
+                        })
+                    };
+                    if let Ok(raw_json) = serde_json::to_string(&single_cfg) {
+                        let id = *next_id;
+                        *next_id += 1;
+                        out.push(Profile {
+                            id,
+                            name: tag,
+                            group: group.into(),
+                            protocol: ty.to_uppercase(),
+                            address: server,
+                            port,
+                            raw: raw_json,
+                            latency_ms: None,
+                        });
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+
         let id = *next_id;
         if let Ok(p) = parse_profile_input(trimmed, group, id) {
             *next_id += 1;
@@ -531,6 +605,28 @@ pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Pr
         }
     }
     out
+}
+
+fn extract_all_proxy_outbounds(root: &Value) -> Vec<(bool, Value)> {
+    let mut nodes = Vec::new();
+    if let Some(arr) = root.get("outbounds").and_then(|x| x.as_array()) {
+        for ob in arr {
+            let ty = ob.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if !ty.is_empty() && !matches!(ty, "direct" | "block" | "dns" | "selector" | "urltest")
+            {
+                nodes.push((false, ob.clone()));
+            }
+        }
+    }
+    if let Some(arr) = root.get("endpoints").and_then(|x| x.as_array()) {
+        for ep in arr {
+            let ty = ep.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if !ty.is_empty() {
+                nodes.push((true, ep.clone()));
+            }
+        }
+    }
+    nodes
 }
 
 fn extract_profiles_from_lines(text: &str, group: &str, next_id: &mut u64) -> Vec<Profile> {
@@ -850,11 +946,26 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
     if profile.raw.trim().starts_with('{') {
         let mut root: Value = serde_json::from_str(profile.raw.trim())?;
         if let Some(obj) = root.as_object_mut() {
-            if settings.system_tun {
-                let inbounds = obj
-                    .entry("inbounds")
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if let Some(arr) = inbounds.as_array_mut() {
+            let listen = settings.listen_host();
+            let inbounds = obj
+                .entry("inbounds")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = inbounds.as_array_mut() {
+                if arr.is_empty() {
+                    arr.push(json!({
+                        "type": "socks",
+                        "tag": "socks-in",
+                        "listen": listen,
+                        "listen_port": settings.socks_port,
+                    }));
+                    arr.push(json!({
+                        "type": "http",
+                        "tag": "http-in",
+                        "listen": listen,
+                        "listen_port": settings.http_port,
+                    }));
+                }
+                if settings.system_tun {
                     let has_tun = arr
                         .iter()
                         .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tun"));
@@ -1226,5 +1337,28 @@ mod tests {
         let xray_json = generate_runtime_config(&prof, &settings).unwrap();
         assert!(xray_json.contains("\"protocol\": \"vless\""));
         assert!(xray_json.contains("\"geoip:ir\""));
+    }
+
+    #[test]
+    fn parses_multi_node_singbox_json_subscription() {
+        let sub_json = r#"{
+            "outbounds": [
+                { "type": "selector", "tag": "proxy", "outbounds": ["node-1", "node-2"] },
+                { "type": "vless", "tag": "node-1", "server": "a.example.com", "server_port": 443, "uuid": "00000000-0000-4000-8000-000000000001" },
+                { "type": "trojan", "tag": "node-2", "server": "b.example.com", "server_port": 8443, "password": "secret" },
+                { "type": "direct", "tag": "direct" }
+            ]
+        }"#;
+        let mut next_id = 1;
+        let nodes = parse_bulk_profiles(sub_json, "SubA", &mut next_id);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "node-1");
+        assert_eq!(nodes[0].protocol, "VLESS");
+        assert_eq!(nodes[1].name, "node-2");
+        assert_eq!(nodes[1].protocol, "TROJAN");
+
+        let cfg = generate_runtime_config(&nodes[0], &GuiSettings::default()).unwrap();
+        assert!(cfg.contains("\"type\": \"socks\""));
+        assert!(cfg.contains("\"type\": \"http\""));
     }
 }

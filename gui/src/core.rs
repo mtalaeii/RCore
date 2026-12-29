@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::downloader::managed_cores_dir;
 use crate::profile::{runtime_config_path, CoreEngine, GuiSettings, Profile};
 
 const MAX_LOG_LINES: usize = 1000;
@@ -47,8 +48,9 @@ impl LogLevelTag {
 
 /// Resolve the binary path for a chosen `CoreEngine`:
 /// 1. User-specified custom path (if set)
-/// 2. Sibling next to the `rcore-gui` executable (ideal for desktop bundles!)
-/// 3. System `PATH`
+/// 2. Managed downloaded core inside `~/.config/rcore-gui/cores/` (or `%APPDATA%\rcore-gui\cores\`)
+/// 3. Sibling next to the `rcore-gui` executable
+/// 4. System `PATH`
 pub fn resolve_core_binary(engine: CoreEngine, custom_path: &str) -> Option<PathBuf> {
     let custom = custom_path.trim();
     if !custom.is_empty() {
@@ -64,6 +66,12 @@ pub fn resolve_core_binary(engine: CoreEngine, custom_path: &str) -> Option<Path
     } else {
         base_name.to_string()
     };
+
+    // Check managed downloaded cores directory
+    let managed = managed_cores_dir().join(&exe_name);
+    if managed.is_file() {
+        return Some(managed);
+    }
 
     // Check next to `rcore-gui` executable
     if let Ok(self_exe) = std::env::current_exe() {
@@ -87,10 +95,20 @@ pub fn resolve_core_binary(engine: CoreEngine, custom_path: &str) -> Option<Path
     None
 }
 
+#[cfg(windows)]
+fn apply_no_window(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn apply_no_window(_cmd: &mut Command) {}
+
 /// Shared state between the Iced UI thread and background core process monitor tasks.
 pub struct CoreRuntime {
     pub running: Arc<AtomicBool>,
     pub logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    child_pid: Arc<Mutex<Option<u32>>>,
     kill_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     pub started_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -100,9 +118,14 @@ impl CoreRuntime {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+            child_pid: Arc::new(Mutex::new(None)),
             kill_tx: Arc::new(Mutex::new(None)),
             started_at: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn core_pid(&self) -> Option<u32> {
+        self.child_pid.lock().ok().and_then(|g| *g)
     }
 
     pub fn push_log(&self, level: LogLevelTag, text: impl Into<String>) {
@@ -162,11 +185,15 @@ impl CoreRuntime {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning core '{}' ({})", engine, bin.display()))?;
+        let pid = child.id();
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
         self.running.store(true, Ordering::Release);
+        if let Ok(mut g) = self.child_pid.lock() {
+            *g = pid;
+        }
         if let Ok(mut g) = self.started_at.lock() {
             *g = Some(Instant::now());
         }
@@ -200,6 +227,7 @@ impl CoreRuntime {
 
         let running_flag = self.running.clone();
         let logs_exit = self.logs.clone();
+        let pid_arc = self.child_pid.clone();
         let started_arc = self.started_at.clone();
         let engine_label = engine.short_label().to_string();
 
@@ -219,6 +247,9 @@ impl CoreRuntime {
                 }
             }
             running_flag.store(false, Ordering::Release);
+            if let Ok(mut g) = pid_arc.lock() {
+                *g = None;
+            }
             if let Ok(mut g) = started_arc.lock() {
                 *g = None;
             }
@@ -292,6 +323,7 @@ fn build_core_command(
     } else {
         let mut cmd = Command::new(bin);
         cmd.args(args.drain(..));
+        apply_no_window(&mut cmd);
         cmd
     }
 }
@@ -330,6 +362,7 @@ pub async fn probe_profile_latency(
     if let Some(rcore_bin) = resolve_core_binary(CoreEngine::Rcore, &rcore_custom_path) {
         let mut cmd = Command::new(&rcore_bin);
         cmd.args(["real-delay", "-c", &profile.raw, "-n", "1", "-t", "5", "--no-color"]);
+        apply_no_window(&mut cmd);
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(7), cmd.output()).await {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(ms) = parse_real_delay_ms(&text) {
@@ -388,12 +421,10 @@ pub async fn check_core_version(engine: CoreEngine, custom_path: String) -> (Cor
         CoreEngine::SingBox => "version",
         CoreEngine::Xray => "version",
     };
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new(&bin).arg(ver_arg).output(),
-    )
-    .await
-    {
+    let mut cmd = Command::new(&bin);
+    cmd.arg(ver_arg);
+    apply_no_window(&mut cmd);
+    match tokio::time::timeout(Duration::from_secs(3), cmd.output()).await {
         Ok(Ok(out)) => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()

@@ -101,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Linux GUI dev libraries (Iced / winit / tiny-skia)
+      - name: Install Linux GUI dev libraries (Iced / winit / wgpu / tiny-skia)
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -113,7 +113,10 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libfontconfig-dev \
-            libfreetype6-dev
+            libfreetype6-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libvulkan1
       - run: cargo test -p rcore-gui
       - run: cargo build --release -p rcore-gui
       - name: Package GUI Linux x86_64
