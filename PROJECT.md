@@ -63,6 +63,7 @@ src/
 
 ## Key Design Decisions
 - **Pure Rust, zero helpers**: No `xray-core`, no `sing-box`, no `lwip` C bindings, no shelling out to `ping` or `ip`.
+- **1-repo, 2-package CLI + GUI**: Cargo workspace separating the headless `rcore` CLI package (zero GUI deps) from `rcore-gui` (**Rust + Iced**, tiny NekoRay/Throne-class RAM footprint). `rcore-gui` supports user-selectable external cores: **`rcore` (default, always recommended)**, **`sing-box`**, and **`xray`**.
 - **Unified stream/packet traits**: Every outbound implements `Outbound` (`connect_tcp -> BoxStream`, `connect_udp -> BoxPacketConn`), so adding VLESS/Trojan/Shadowsocks immediately works with SOCKS5, HTTP, Mixed, and TUN.
 - **Crash-safe TUN auto-route**: Uses Linux split default routes (`0.0.0.0/1` + `128.0.0.0/1` -> `rcore0`) plus `/32` proxy-server bypass via the original gateway and `SO_BINDTODEVICE`. Restores cleanly on Ctrl-C, and even if `SIGKILL`ed the kernel removes `rcore0` routes automatically without deleting the host's `/0` default route.
 
@@ -84,6 +85,7 @@ src/
 - [ ] More protocols: Trojan, Shadowsocks, WireGuard, Hysteria2
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output
+- [ ] Desktop GUI package (`rcore-gui` in Rust + Iced, tiny RAM, selectable `rcore` [recommended] / `sing-box` / `xray` cores)
 
 ## Usage
 ```bash

@@ -12,7 +12,10 @@ Read `PROJECT.md` at the start of a task for the current module map and roadmap.
 - Keep changes clean, carefully type-checked by inspection when local builds are disabled, and update `PROJECT.md` / `README.md` when adding features.
 
 ## Pure-Rust Core Invariants
-- **100% Pure Rust, zero external proxy/network helpers**: Never wrap `xray`, `sing-box`, `ip`, `iptables`, `netsh`, `route.exe`, `ping`, or C `lwip`. (Only sanctioned OS privilege elevation — Linux `sudo`/`su`, Windows UAC `ShellExecuteExW` — and WireGuard's official signed `wintun.dll` loaded dynamically on Windows.)
+- **100% Pure Rust, zero external proxy/network helpers**: Never wrap `xray`, `sing-box`, `ip`, `iptables`, `netsh`, `route.exe`, `ping`, or C `lwip` inside the `rcore` core engine. (Only sanctioned OS privilege elevation — Linux `sudo`/`su`, Windows UAC `ShellExecuteExW` — and WireGuard's official signed `wintun.dll` loaded dynamically on Windows.)
+- **1-Repo, 2-Package Workspace (CLI + GUI)**: Keep both CLI (`rcore`) and desktop GUI (`rcore-gui`) in this single Cargo workspace repository as **two independently installable packages**. The `rcore` CLI package must remain 100% headless with zero GUI dependencies.
+- **GUI Stack & Tiny RAM Footprint**: Build `rcore-gui` in **Rust + Iced** (inspired by Throne / NekoRay / v2rayNG), targeting ultra-low RAM usage (prefer `tiny-skia` software renderer, daemon close-to-tray, and bounded log buffers).
+- **GUI Multi-Core Selection**: Unlike the headless `rcore` core (which stays 100% standalone pure Rust), `rcore-gui` manages proxy cores as external child processes and lets the user choose between **`rcore` (default, always recommended)**, **`sing-box`**, and **`xray`**.
 - **Unified abstractions**: Every outbound implements `outbound::Outbound` (`connect_tcp -> BoxStream`, `connect_udp -> BoxPacketConn`). Shared transports live in `src/transport/`. All inbounds (`socks5`, `http`, `mixed`, `tun`) route through `router::Router`.
 - **Global CLI `-c`/`--config`** (alias `-l`/`--link`): Works across every subcommand and accepts `vless://` / `vmess://` links, HTTP(S) subscription URLs (`--sub-header xray|sing-box|<custom>`, `--sub-node`), `.txt` link files, `.json` files, and **inline raw JSON strings** (strictly `sing-box` 1.11/1.12+ JSON; `gen-config` also emits `sing-box`-compatible JSON).
 
