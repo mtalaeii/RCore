@@ -730,7 +730,7 @@ impl App {
                 if let Some(p) = self.state.profiles.iter().find(|x| x.id == id) {
                     let raw = p.raw.clone();
                     self.status_note = format!("Copied '{}' to clipboard", p.name);
-                    return clipboard::write(raw).discard();
+                    return clipboard::write(raw);
                 }
                 Task::none()
             }

@@ -493,6 +493,9 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
         port,
         raw: trimmed.to_string(),
         latency_ms: None,
+        test_result: None,
+        tx_bytes: 0,
+        rx_bytes: 0,
     })
 }
 
