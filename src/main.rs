@@ -1,5 +1,4 @@
 mod common;
-mod completions;
 mod config;
 mod elevate;
 mod inbound;
@@ -15,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser, Subcommand, ValueHint};
+use clap::{Parser, Subcommand};
 
 use config::{
     fetch_subscription, is_subscription_url, CoreConfig, ProxyLink, SubscriptionOptions,
@@ -30,20 +29,7 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
     version,
     about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
     after_help = "\
-Subcommand-specific options (run `rcore <COMMAND> --help` for full details):
-  run         --socks <ADDR>  --http <ADDR>  --mixed <ADDR>  --tun  --tun-name <NAME>  --no-auto-route
-  gen-config  --socks <ADDR>  --http <ADDR>  --tun  --tun-name <NAME>
-  completions [SHELL]  --install
-  real-delay  --url <URL>
-  ws          --url <URL>
-  loss        --url <URL>
-  all         --url <URL>  --ws-url <URL>
-
 Examples:
-  # Enable shell Tab auto-completion (Bash, Zsh, Fish, PowerShell)
-  rcore completions --install
-  rcore completions bash --install
-
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
   rcore run        -c \"vless://...\"
   rcore run        -c \"vless://...\" --tun
@@ -74,10 +60,33 @@ struct Cli {
         visible_alias = "link",
         env = "RCORE_LINK",
         global = true,
-        hide_env_values = true,
-        value_hint = ValueHint::FilePath
+        hide_env_values = true
     )]
     config: Option<String>,
+
+    /// Listen address for SOCKS5 proxy (e.g. 127.0.0.1:1080) [run/gen-config]
+    #[arg(long, global = true)]
+    socks: Option<SocketAddr>,
+
+    /// Listen address for HTTP/HTTPS proxy (e.g. 127.0.0.1:8080) [run/gen-config]
+    #[arg(long, global = true)]
+    http: Option<SocketAddr>,
+
+    /// Listen address for Mixed SOCKS5+HTTP proxy on one port (e.g. 127.0.0.1:10808) [run/gen-config]
+    #[arg(long, global = true)]
+    mixed: Option<SocketAddr>,
+
+    /// Enable complete system tunnel (Linux TUN / Windows Wintun + pure-Rust smoltcp stack + DNS hijack) [run/gen-config]
+    #[arg(long, global = true)]
+    tun: bool,
+
+    /// TUN interface name [run/gen-config]
+    #[arg(long, default_value = "rcore0", global = true)]
+    tun_name: String,
+
+    /// Disable automatic route installation when --tun is enabled [run/gen-config]
+    #[arg(long, global = true)]
+    no_auto_route: bool,
 
     /// Subscription HTTP header or User-Agent preset: `xray` (default), `sing-box`, custom User-Agent, or `Name: Value` (repeatable)
     #[arg(
@@ -113,7 +122,7 @@ struct Cli {
     log_format: Option<String>,
 
     /// Also write plain logs to a file
-    #[arg(long = "log-file", global = true, value_hint = ValueHint::FilePath)]
+    #[arg(long = "log-file", global = true)]
     log_file: Option<String>,
 
     /// Disable ANSI colors in log output
@@ -136,31 +145,7 @@ Examples:
   rcore run -c config.json --mixed 127.0.0.1:10808
   rcore run -c \"https://sub.example.com/token\" --sub-header sing-box --sub-node 1 --tun"
     )]
-    Run {
-        /// Listen address for SOCKS5 proxy (e.g. 127.0.0.1:1080)
-        #[arg(long)]
-        socks: Option<SocketAddr>,
-
-        /// Listen address for HTTP/HTTPS proxy (e.g. 127.0.0.1:8080)
-        #[arg(long)]
-        http: Option<SocketAddr>,
-
-        /// Listen address for Mixed SOCKS5+HTTP proxy on one port (e.g. 127.0.0.1:10808)
-        #[arg(long)]
-        mixed: Option<SocketAddr>,
-
-        /// Enable complete system tunnel (Linux TUN / Windows Wintun + pure-Rust smoltcp stack + DNS hijack)
-        #[arg(long)]
-        tun: bool,
-
-        /// TUN interface name
-        #[arg(long, default_value = "rcore0")]
-        tun_name: String,
-
-        /// Disable automatic route installation when --tun is enabled
-        #[arg(long)]
-        no_auto_route: bool,
-    },
+    Run,
     /// Generate a `sing-box`-compatible JSON config from `-c` and print to stdout
     #[command(
         after_help = "\
@@ -169,20 +154,7 @@ Examples:
   rcore gen-config -c \"vless://...\" --tun > config.json
   rcore gen-config -c \"https://sub.example.com/token\" --sub-node 2 --tun > config.json"
     )]
-    GenConfig {
-        /// SOCKS5 inbound listen address in generated config
-        #[arg(long, default_value = "127.0.0.1:1080")]
-        socks: SocketAddr,
-        /// HTTP inbound listen address in generated config
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        http: SocketAddr,
-        /// Include a dual-stack TUN inbound (auto_route + DNS hijack) in generated config
-        #[arg(long)]
-        tun: bool,
-        /// TUN interface name in generated config (used with --tun)
-        #[arg(long, default_value = "rcore0")]
-        tun_name: String,
-    },
+    GenConfig,
     /// Fetch a subscription URL (`http://`/`https://`) and list its metadata and available nodes
     #[command(
         after_help = "\
@@ -212,49 +184,29 @@ Examples:
     /// HTTP(S) request through the proxy
     RealDelay {
         /// Target HTTP(S) URL to fetch through the proxy
-        #[arg(long, default_value = real_delay::DEFAULT_URL, value_hint = ValueHint::Url)]
+        #[arg(long, default_value = real_delay::DEFAULT_URL)]
         url: String,
     },
     /// WebSocket echo through the proxy
     Ws {
         /// Target ws:// or wss:// echo URL to test through the proxy
-        #[arg(long, default_value = websocket::DEFAULT_URL, value_hint = ValueHint::Url)]
+        #[arg(long, default_value = websocket::DEFAULT_URL)]
         url: String,
     },
     /// Packet-loss focused run (ICMP + TCP + proxy requests)
     Loss {
         /// Target HTTP(S) URL for proxy request loss check
-        #[arg(long, default_value = real_delay::DEFAULT_URL, value_hint = ValueHint::Url)]
+        #[arg(long, default_value = real_delay::DEFAULT_URL)]
         url: String,
     },
     /// Run every diagnostic probe and print a summary
     All {
         /// Target HTTP(S) URL for real-delay and loss probes
-        #[arg(long, default_value = real_delay::DEFAULT_URL, value_hint = ValueHint::Url)]
+        #[arg(long, default_value = real_delay::DEFAULT_URL)]
         url: String,
         /// Target ws:// or wss:// URL for WebSocket echo probe
-        #[arg(long, default_value = websocket::DEFAULT_URL, value_hint = ValueHint::Url)]
+        #[arg(long, default_value = websocket::DEFAULT_URL)]
         ws_url: String,
-    },
-    /// Generate or install shell Tab auto-completion (bash, zsh, fish, powershell, elvish)
-    #[command(
-        after_help = "\
-Examples:
-  rcore completions --install
-  rcore completions bash --install
-  rcore completions zsh --install
-  rcore completions fish --install
-  rcore completions powershell --install
-  rcore completions bash > ~/.local/share/bash-completion/completions/rcore"
-    )]
-    Completions {
-        /// Target shell (auto-detected when --install is passed)
-        #[arg(value_enum)]
-        shell: Option<clap_complete::Shell>,
-
-        /// Install completions automatically for the shell
-        #[arg(long)]
-        install: bool,
     },
 }
 
@@ -499,23 +451,16 @@ async fn run_main() -> Result<()> {
     };
 
     match cli.cmd {
-        Cmd::Run {
-            socks,
-            http,
-            mixed,
-            tun,
-            tun_name,
-            no_auto_route,
-        } => {
+        Cmd::Run => {
             let mut core_cfg = load_core_config(
                 cli.config,
                 &sub_opts,
-                socks,
-                http,
-                mixed,
-                tun,
-                tun_name,
-                !no_auto_route,
+                cli.socks,
+                cli.http,
+                cli.mixed,
+                cli.tun,
+                cli.tun_name,
+                !cli.no_auto_route,
             )
             .await?;
             // CLI log flags override JSON config log settings when explicitly provided.
@@ -546,21 +491,22 @@ async fn run_main() -> Result<()> {
 
             inbound::run_core(core_cfg).await
         }
-        Cmd::GenConfig {
-            socks,
-            http,
-            tun,
-            tun_name,
-        } => {
+        Cmd::GenConfig => {
             let link = load_proxy_link(cli.config, &sub_opts).await?;
+            let socks = cli
+                .socks
+                .or_else(|| cli.mixed.is_none().then(|| "127.0.0.1:1080".parse().unwrap()));
+            let http = cli
+                .http
+                .or_else(|| cli.mixed.is_none().then(|| "127.0.0.1:8080".parse().unwrap()));
             let cfg = CoreConfig::from_proxy_link(
                 &link,
-                Some(socks),
-                Some(http),
-                None,
-                tun,
-                tun_name,
-                true,
+                socks,
+                http,
+                cli.mixed,
+                cli.tun,
+                cli.tun_name,
+                !cli.no_auto_route,
             )?;
             println!("{}", config::to_singbox_json_pretty(&cfg)?);
             Ok(())
@@ -576,26 +522,6 @@ async fn run_main() -> Result<()> {
             }
             let sub = fetch_subscription(&url, &sub_opts).await?;
             sub.print_summary()?;
-            Ok(())
-        }
-        Cmd::Completions { shell, install } => {
-            let target_shell = match shell {
-                Some(s) => s,
-                None if install => completions::detect_shell().context(
-                    "could not auto-detect your shell; pass one explicitly, e.g. `rcore completions bash --install` (bash, zsh, fish, powershell, elvish)",
-                )?,
-                None => anyhow::bail!(
-                    "specify a shell (`bash`, `zsh`, `fish`, `powershell`, `elvish`) or pass `--install` to auto-detect (e.g. `rcore completions --install`)"
-                ),
-            };
-            let mut cmd = Cli::command();
-            if install {
-                completions::install(target_shell, &mut cmd)?;
-            } else {
-                use std::io::Write;
-                let script = completions::generate_script(target_shell, &mut cmd);
-                std::io::stdout().write_all(&script)?;
-            }
             Ok(())
         }
         cmd => {
@@ -682,11 +608,7 @@ async fn run_main() -> Result<()> {
                     let verdict = if real.received() > 0 { "WORKING" } else { "NOT WORKING" };
                     println!("  Proxy status   {verdict}");
                 }
-                Cmd::Run { .. }
-                | Cmd::GenConfig { .. }
-                | Cmd::Sub
-                | Cmd::Info
-                | Cmd::Completions { .. } => unreachable!(),
+                Cmd::Run | Cmd::GenConfig | Cmd::Sub | Cmd::Info => unreachable!(),
             }
             Ok(())
         }
@@ -818,7 +740,8 @@ mod tests {
     }
 
     #[test]
-    fn help_output_includes_subcommand_flags_and_info_examples() {
+    fn help_output_includes_tun_and_inbound_options() {
+        use clap::CommandFactory;
         let help = Cli::command().render_help().to_string();
         for needle in [
             "--tun",
@@ -829,31 +752,14 @@ mod tests {
             "--no-auto-route",
             "rcore info",
             "rcore sub",
-            "completions",
             "--sub-node",
         ] {
             assert!(help.contains(needle), "top-level --help missing '{needle}':\n{help}");
         }
-    }
-
-    #[test]
-    fn completions_subcommand_parses_and_generates_for_all_shells() {
-        assert!(Cli::try_parse_from(["rcore", "completions", "--install"]).is_ok());
-        assert!(Cli::try_parse_from(["rcore", "completions", "bash"]).is_ok());
-        assert!(Cli::try_parse_from(["rcore", "completions", "powershell", "--install"]).is_ok());
-
-        for shell in [
-            clap_complete::Shell::Bash,
-            clap_complete::Shell::Zsh,
-            clap_complete::Shell::Fish,
-            clap_complete::Shell::PowerShell,
-            clap_complete::Shell::Elvish,
-        ] {
-            let mut cmd = Cli::command();
-            let script = String::from_utf8(completions::generate_script(shell, &mut cmd)).unwrap();
-            assert!(!script.is_empty(), "empty completion script for {shell}");
-            assert!(script.contains("sub"), "missing 'sub' subcommand in {shell} script");
-            assert!(script.contains("tun"), "missing 'tun' flag in {shell} script");
-        }
+        // Verify --tun works both before and after `run`
+        let p1 = Cli::try_parse_from(["rcore", "run", "-c", VLESS_SAMPLE, "--tun"]).unwrap();
+        assert!(p1.tun);
+        let p2 = Cli::try_parse_from(["rcore", "--tun", "run", "-c", VLESS_SAMPLE]).unwrap();
+        assert!(p2.tun);
     }
 }
