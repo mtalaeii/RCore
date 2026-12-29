@@ -119,7 +119,7 @@ impl AppTheme {
 impl fmt::Display for AppTheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TokyoNight => f.write_str("Tokyo Night"),
+            Self::TokyoNight => f.write_str("Throne Dark"),
             Self::Dark => f.write_str("Dark"),
             Self::Light => f.write_str("Light"),
         }
@@ -139,6 +139,12 @@ pub struct Profile {
     pub raw: String,
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub test_result: Option<String>,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +193,10 @@ pub struct GuiSettings {
     pub custom_block_domains: String,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    #[serde(default = "default_diag_url")]
+    pub diag_url: String,
+    #[serde(default = "default_ws_url")]
+    pub ws_url: String,
     #[serde(default)]
     pub theme: AppTheme,
 }
@@ -199,6 +209,12 @@ fn default_http_port() -> u16 {
 }
 fn default_log_level() -> String {
     "info".into()
+}
+fn default_diag_url() -> String {
+    "https://www.gstatic.com/generate_204".into()
+}
+fn default_ws_url() -> String {
+    "wss://echo.websocket.events".into()
 }
 
 impl Default for GuiSettings {
@@ -220,6 +236,8 @@ impl Default for GuiSettings {
             custom_proxy_domains: String::new(),
             custom_block_domains: String::new(),
             log_level: default_log_level(),
+            diag_url: default_diag_url(),
+            ws_url: default_ws_url(),
             theme: AppTheme::TokyoNight,
         }
     }
@@ -366,6 +384,9 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             port,
             raw: trimmed.to_string(),
             latency_ms: None,
+            test_result: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
         });
     }
 
@@ -395,6 +416,9 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             port,
             raw: trimmed.to_string(),
             latency_ms: None,
+            test_result: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
         });
     }
 
@@ -425,6 +449,9 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             port,
             raw: trimmed.to_string(),
             latency_ms: None,
+            test_result: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
         });
     }
 
@@ -582,6 +609,9 @@ pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Pr
                             port,
                             raw: raw_json,
                             latency_ms: None,
+                            test_result: None,
+                            tx_bytes: 0,
+                            rx_bytes: 0,
                         });
                     }
                 }

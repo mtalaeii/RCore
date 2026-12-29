@@ -30,17 +30,22 @@ A **100% pure-Rust** proxy core & ultra-lightweight desktop GUI workspace — sp
   - Diagnostics: `info`, `sub`, `tcping`, `ping`, `real-delay --url <SITE>`, `ws`, `loss`, `all`, and structured logging (`-L`, `--log-format`, `--log-file`)
 
 ### Desktop GUI (`rcore-gui`)
-- **Tiny RAM Footprint**: Built with **Rust + Iced 0.13** (native GPU `wgpu` with automatic `tiny-skia` software fallback) — no Electron, no WebView, single clean window, bounded log ring buffer.
-- **First-Run Core Wizard & Core Manager**:
-  - Pick **`rcore` (Always Recommended)**, **`sing-box`**, or **`xray`**.
-  - Click **⬇ Download** to automatically fetch and extract the latest official GitHub Release binary into the managed `cores/` folder (`~/.config/rcore-gui/cores/` or `%APPDATA%\rcore-gui\cores\`).
-  - Click **Browse...** to pick any custom local executable via the native OS file picker, or let `rcore-gui` auto-detect cores next to the GUI binary / on `PATH`.
-- **Throne + v2rayN + NekoRay Desktop Layout**:
-  - **Left Sidebar**: Navigation (`Dashboard & Nodes`, `Subscriptions`, `Routing & Ports`, `Core Manager`, `Full Logs`), live session traffic telemetry card (`↓` / `↑` speed & totals), local SOCKS5/HTTP summary, and theme switcher (`Tokyo Night`, `Dark`, `Light`).
-  - **Top Control Bar**: One-click **Connect/Disconnect**, uptime timer, **Core selector**, **Routing preset**, **System TUN**, **System Proxy** with selectable **Proxy Side** (`HTTP Proxy`, `SOCKS5 Proxy`, or `HTTP + SOCKS5`), and live throughput counters.
-  - **Split Dashboard**: Top zebra-striped server table with colored protocol chips (`VLESS`, `VMess`, `Trojan`, `SS`, `WireGuard`, `Hysteria2`), group tabs, search filter, **Import File...** native dialog (`.json`/`.txt`), paste bar, and per-node / **Test All** latency probes; bottom split with a **Real-Time Download/Upload Speed Graph** (`iced::widget::canvas`) alongside a color-coded **Dark Terminal Log Console**.
-  - **Subscriptions Tab**: Add subscription URLs with selectable header (`xray`, `sing-box`, or custom UA) and click **↻ Update Now** to fetch Base64/plain share links or multi-node `sing-box` JSON configs directly over HTTPS.
-  - **Routing & Ports Tab**: Presets (`Bypass Iran (geoip-ir + geosite-ir)`, `Bypass LAN`, `Global`, `Direct`), custom direct/proxy/block domain lists, SOCKS5/HTTP ports, Allow LAN, and log level.
+- **Tiny RAM Footprint & Single Clean Window**: Built with **Rust + Iced 0.14** (reactive rendering, native GPU `wgpu` with automatic `tiny-skia` software fallback, proper Linux `application_id`) — no Electron, no WebView, no ghost `"winit window"`.
+- **Throne-Faithful Desktop Layout**:
+  - **Top Toolbar**: Raised **`Program ▾`**, **`Settings ▾`**, **`Groups ▾`**, **`Routing ▾`**, and **`Tools ▾`** dropdown menus, circular green **Start** / red **Stop** button, **`Tun Mode`** checkbox, and **`System Proxy`** checkbox with inline **HTTP Proxy / SOCKS5 Proxy / HTTP + SOCKS5** selector.
+  - **Group Tabs & Server Table**: Flat group/subscription tabs (`Default`, custom groups, `+`), toggleable filter bar (`⏷`), and crisp `# | Type | Address | Name | Test Result | Traffic` table tracking per-profile cumulative traffic (`↑ / ↓`).
+  - **Fast Mouse & Keyboard Workflow**:
+    - Press **`Ctrl+V`** anywhere inside the window to immediately paste & import share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`), Base64 link lists, or `sing-box` JSON into the current group (`Ctrl+O` imports from file, `Ctrl+N` opens New Profile, `Ctrl+U` updates subscription, `Enter` connects, `Delete` removes, `F5` Real-Delay, `F6` WS Test).
+    - **Left-click** any row to select it and access the one-click action strip (**Start/Stop**, **Real-Delay**, **WS Test**, **TCPing**, **Ping**, **Loss**, **All**, **Info**, **Copy**, **Menu ▾**).
+    - **Double left-click** any row to connect immediately.
+    - **Right-click** any row (or click **Menu ▾**) for the floating context menu.
+  - **Bottom Tabbed Panel**:
+    - **Traffic Graph**: Throne-style chart with `1m / 2m / 5m / 10m` range buttons, Y-axis speed ticks, X-axis timestamps, solid `↓ Down` + dashed `↑ Up` curves, and diagonal hatched `Stopped` overlay when disconnected.
+    - **Diagnostics**: Run `rcore` built-in **`Real-Delay`** (with custom HTTP URL), **`WS Test`** (with custom WS echo URL), **`TCPing`**, **`ICMP Ping`**, **`Packet Loss`**, **`All`**, and **`Info`** right inside the GUI without starting the full tunnel.
+    - **Logs**: Filterable (`All | Info | Warn | Error | Debug`) dark monospace log console.
+- **First-Run Core Setup & Core Manager**:
+  - Choose **`rcore` (Always Recommended)**, **`sing-box`**, or **`xray`**.
+  - Click **⬇ Download** to fetch & extract the latest official GitHub Release binary into `~/.config/rcore-gui/cores/` (`%APPDATA%\rcore-gui\cores\`), or click **Browse...** to select any local executable.
 
 ---
 

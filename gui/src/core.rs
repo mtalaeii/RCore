@@ -353,62 +353,260 @@ fn has_pkexec() -> bool {
     false
 }
 
-/// Probe a single profile's latency:
-/// uses `rcore real-delay -n 1` when `rcore` is available, falling back to pure TCP connect latency.
-pub async fn probe_profile_latency(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    RealDelay,
+    Ws,
+    Tcping,
+    Ping,
+    Loss,
+    All,
+    Info,
+}
+
+impl DiagnosticKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RealDelay => "Real-Delay",
+            Self::Ws => "WebSocket (WS)",
+            Self::Tcping => "TCPing",
+            Self::Ping => "ICMP Ping",
+            Self::Loss => "Packet Loss",
+            Self::All => "Full Diagnostics",
+            Self::Info => "Profile Info",
+        }
+    }
+}
+
+/// Run any built-in `rcore` CLI diagnostic (`real-delay`, `ws`, `tcping`, `ping`, `loss`, `all`, `info`)
+/// against a single profile without starting the full tunnel.
+/// Returns `(profile_id, kind, short_table_badge, parsed_ms, full_cli_output)`.
+pub async fn run_rcore_diagnostic(
     rcore_custom_path: String,
     profile: Profile,
-) -> (u64, Option<u32>, String) {
+    kind: DiagnosticKind,
+    diag_url: String,
+    ws_url: String,
+) -> (u64, DiagnosticKind, Option<String>, Option<u32>, String) {
     if let Some(rcore_bin) = resolve_core_binary(CoreEngine::Rcore, &rcore_custom_path) {
         let mut cmd = Command::new(&rcore_bin);
-        cmd.args(["real-delay", "-c", &profile.raw, "-n", "1", "-t", "5", "--no-color"]);
+        let timeout_secs: u64 = match kind {
+            DiagnosticKind::RealDelay => {
+                cmd.args(["real-delay", "-c", &profile.raw, "-n", "2", "-t", "6", "--no-color"]);
+                if !diag_url.trim().is_empty() {
+                    cmd.args(["--url", diag_url.trim()]);
+                }
+                14
+            }
+            DiagnosticKind::Ws => {
+                cmd.args(["ws", "-c", &profile.raw, "-n", "3", "-t", "6", "--no-color"]);
+                if !ws_url.trim().is_empty() {
+                    cmd.args(["--ws-url", ws_url.trim()]);
+                }
+                20
+            }
+            DiagnosticKind::Tcping => {
+                cmd.args(["tcping", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
+                12
+            }
+            DiagnosticKind::Ping => {
+                cmd.args(["ping", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
+                12
+            }
+            DiagnosticKind::Loss => {
+                cmd.args(["loss", "-c", &profile.raw, "-n", "5", "-t", "5", "--no-color"]);
+                if !diag_url.trim().is_empty() {
+                    cmd.args(["--url", diag_url.trim()]);
+                }
+                28
+            }
+            DiagnosticKind::All => {
+                cmd.args(["all", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
+                if !diag_url.trim().is_empty() {
+                    cmd.args(["--url", diag_url.trim()]);
+                }
+                if !ws_url.trim().is_empty() {
+                    cmd.args(["--ws-url", ws_url.trim()]);
+                }
+                35
+            }
+            DiagnosticKind::Info => {
+                cmd.args(["info", "-c", &profile.raw, "--no-color"]);
+                8
+            }
+        };
         apply_no_window(&mut cmd);
-        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(7), cmd.output()).await {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(ms) = parse_real_delay_ms(&text) {
+
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let combined = if stderr.trim().is_empty() {
+                    stdout.to_string()
+                } else if stdout.trim().is_empty() {
+                    stderr.to_string()
+                } else {
+                    format!("{stdout}\n{stderr}")
+                };
+                let (badge, ms) = summarize_diagnostic_output(kind, &combined, out.status.success());
+                let header = format!(
+                    "=== {} :: {} ({}:{}) ===\n{}",
+                    kind.label(),
+                    profile.name,
+                    profile.address,
+                    profile.port,
+                    combined.trim()
+                );
+                return (profile.id, kind, badge, ms, header);
+            }
+            Ok(Err(e)) => {
                 return (
                     profile.id,
-                    Some(ms),
-                    format!("[probe] {} real-delay: {} ms", profile.name, ms),
+                    kind,
+                    Some("Error".into()),
+                    None,
+                    format!("[diag] failed running rcore {}: {e}", kind.label()),
+                );
+            }
+            Err(_) => {
+                return (
+                    profile.id,
+                    kind,
+                    Some("Timeout".into()),
+                    None,
+                    format!("[diag] {} timed out for {}", kind.label(), profile.name),
                 );
             }
         }
     }
 
-    // Fallback: direct TCP handshake latency
-    let start = Instant::now();
-    let target = format!("{}:{}", profile.address, profile.port);
-    match tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(&target)).await {
-        Ok(Ok(_)) => {
-            let ms = start.elapsed().as_millis().max(1) as u32;
-            (
+    // Fallback when `rcore` binary is not installed yet: direct TCP handshake for RealDelay/Tcping
+    if matches!(kind, DiagnosticKind::RealDelay | DiagnosticKind::Tcping) {
+        let start = Instant::now();
+        let target = format!("{}:{}", profile.address, profile.port);
+        return match tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::net::TcpStream::connect(&target),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                let ms = start.elapsed().as_millis().max(1) as u32;
+                (
+                    profile.id,
+                    kind,
+                    Some(format!("TCP {ms} ms")),
+                    Some(ms),
+                    format!(
+                        "[diag] {} TCP connect: {ms} ms (download `rcore` in Core Manager for full real-delay / WS / loss / ICMP diagnostics)",
+                        profile.name
+                    ),
+                )
+            }
+            _ => (
                 profile.id,
-                Some(ms),
-                format!("[probe] {} tcping: {} ms", profile.name, ms),
-            )
-        }
-        _ => (
-            profile.id,
-            None,
-            format!("[probe] {} timed out / unreachable", profile.name),
-        ),
+                kind,
+                Some("Timeout".into()),
+                None,
+                format!("[diag] {} TCP connect timed out", profile.name),
+            ),
+        };
     }
+
+    (
+        profile.id,
+        kind,
+        Some("Needs rcore".into()),
+        None,
+        format!(
+            "[diag] '{}' requires the `rcore` core binary. Open Settings -> Core Manager and click ⬇ Download next to rcore.",
+            kind.label()
+        ),
+    )
 }
 
-fn parse_real_delay_ms(stdout: &str) -> Option<u32> {
-    // Matches lines like: `  #1     312.4 ms  (HTTP 204)`
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#1") {
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+fn summarize_diagnostic_output(
+    kind: DiagnosticKind,
+    text: &str,
+    ok: bool,
+) -> (Option<String>, Option<u32>) {
+    if kind == DiagnosticKind::Info {
+        return (None, None);
+    }
+
+    // Look for `avg=` or `min/avg/max` or `#1   123.4 ms`
+    let mut parsed_ms: Option<u32> = None;
+    let mut parsed_loss: Option<String> = None;
+
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(pos) = l.find("avg=") {
+            let rest = &l[pos + 4..];
+            let num: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                parsed_ms = Some(v.round().max(1.0) as u32);
+            }
+        }
+        if parsed_ms.is_none() && l.starts_with('#') {
+            let parts: Vec<&str> = l.split_whitespace().collect();
             if parts.len() >= 3 && parts[2] == "ms" {
                 if let Ok(v) = parts[1].parse::<f64>() {
-                    return Some(v.round().max(1.0) as u32);
+                    parsed_ms = Some(v.round().max(1.0) as u32);
+                }
+            }
+        }
+        if let Some(pos) = l.find("loss=") {
+            let rest = &l[pos + 5..];
+            let tok: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')')
+                .collect();
+            if !tok.is_empty() {
+                parsed_loss = Some(tok);
+            }
+        } else if l.contains("% loss") {
+            for tok in l.split_whitespace() {
+                if tok.ends_with('%') {
+                    parsed_loss = Some(tok.to_string());
+                    break;
                 }
             }
         }
     }
-    None
+
+    let badge = match (kind, parsed_ms, parsed_loss) {
+        (DiagnosticKind::RealDelay, Some(ms), _) => Some(format!("{ms} ms")),
+        (DiagnosticKind::Ws, Some(ms), _) => Some(format!("WS {ms} ms")),
+        (DiagnosticKind::Tcping, Some(ms), _) => Some(format!("TCP {ms} ms")),
+        (DiagnosticKind::Ping, Some(ms), _) => Some(format!("ICMP {ms} ms")),
+        (DiagnosticKind::Loss, Some(ms), Some(loss)) => Some(format!("{loss} | {ms}ms")),
+        (DiagnosticKind::Loss, None, Some(loss)) => Some(format!("Loss {loss}")),
+        (DiagnosticKind::All, Some(ms), Some(loss)) => Some(format!("{ms}ms ({loss})")),
+        (DiagnosticKind::All, Some(ms), None) => Some(format!("{ms} ms")),
+        (_, None, _) if ok => Some("OK".into()),
+        _ => Some("Fail".into()),
+    };
+    (badge, parsed_ms)
+}
+
+/// Probe a single profile's latency (shortcut for Real-Delay).
+pub async fn probe_profile_latency(
+    rcore_custom_path: String,
+    profile: Profile,
+    diag_url: String,
+) -> (u64, Option<u32>, Option<String>, String) {
+    let (id, _, badge, ms, out) = run_rcore_diagnostic(
+        rcore_custom_path,
+        profile,
+        DiagnosticKind::RealDelay,
+        diag_url,
+        String::new(),
+    )
+    .await;
+    (id, ms, badge, out)
 }
 
 /// Inspect a core binary's version string.

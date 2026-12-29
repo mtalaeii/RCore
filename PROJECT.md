@@ -45,15 +45,15 @@ src/
     protocol.rs              Pure-Rust QUIC varints, Salamander BLAKE2b-256 obfuscation, H3 `/auth` QPACK+Huffman, TCP `0x401`, UDP fragmentation
     mod.rs                   Native QUIC (`quinn` + `rustls`) Hysteria2 TCP & UDP outbound with Salamander `AsyncUdpSocket` & TUN loop pinning
 
-gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.13 + wgpu/tiny-skia fallback + canvas, zero GUI deps in `rcore` CLI)
+gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + wgpu/tiny-skia fallback + canvas, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest
   src/
-    main.rs                  Throne + v2rayN + NekoRay desktop UI (First-Run Core Setup, Sidebar + Traffic Card, Split Dashboard + Speed Graph + Log Console, Subscriptions, Routing/Ports, Core Manager)
+    main.rs                  Throne 1.4.1-faithful desktop UI (Program/Settings/Groups/Routing/Tools dropdowns, Start/Stop circle, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with left/double/right click & global Ctrl+V paste, bottom Logs/Diagnostics/Traffic Graph tabs, floating modals)
     downloader.rs            Pure-Rust GitHub Releases auto-downloader (`rcore`, `sing-box`, `xray`) + live HTTP(S) subscription fetcher
-    graph.rs                 Real-time OS throughput sampler (`/proc/net/dev` Linux, `GetProcessIoCounters` Windows) + `iced::widget::canvas` dual-line Download/Upload speed graph
-    theme.rs                 Custom obsidian/light desktop styling (sidebar, panels, zebra table rows, colored protocol chips, dark log terminal)
-    profile.rs               Persistent state, share-link & multi-node sing-box JSON parser (all 6 protocols), sing-box JSON & Xray JSON generators
-    core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), Windows `CREATE_NO_WINDOW`, live log ring buffer, real-delay/tcping probes
+    graph.rs                 Real-time OS throughput sampler (`/proc/net/dev` Linux, `GetProcessIoCounters` Windows) + Throne-style `iced::widget::canvas` Traffic Graph (`1m/2m/5m/10m`, solid Down / dashed Up, hatched `Stopped` overlay)
+    theme.rs                 Throne / KDE Breeze Dark & Light charcoal styling (`#1B1E20`, `#232629`, `#151719`, toolbar buttons, flat tabs, floating dropdown/context menus)
+    profile.rs               Persistent state, share-link & multi-node sing-box JSON parser (all 6 protocols), per-profile traffic counters, sing-box JSON & Xray JSON generators
+    core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), Windows `CREATE_NO_WINDOW`, live log ring buffer, full `rcore` CLI diagnostics (`real-delay`, `ws`, `tcping`, `ping`, `loss`, `all`, `info`)
     sysproxy.rs              Cross-platform OS System Proxy (Windows WinINet Registry + Linux GNOME/KDE) with selectable HTTP / SOCKS5 / Both modes
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
@@ -107,7 +107,7 @@ gui/                         Separate Cargo workspace package (`rcore-gui`, Iced
 - [x] Native Hysteria2 outbound (pure-Rust `quinn` QUIC + HTTP/3 `/auth` status `233` + Salamander BLAKE2b-256 obfs + TCP `0x401` + fragmented UDP datagrams + `hy2://`/`hysteria2://` + `sing-box` JSON)
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output
-- [x] Desktop GUI package (`rcore-gui` in Rust + Iced 0.13, Throne+v2rayN+NekoRay UI, live Download/Upload speed graph, GitHub Releases core auto-downloader + native `Browse...` picker, live subscriptions, System TUN + selectable HTTP/SOCKS5/Both System Proxy, selectable `rcore` [recommended] / `sing-box` / `xray` cores)
+- [x] Desktop GUI package (`rcore-gui` in Rust + Iced 0.14, Throne 1.4.1-faithful toolbar/table/menus/Traffic Graph, left/double/right-click + global `Ctrl+V` clipboard paste, full `rcore` diagnostics [`real-delay`/`ws`/`tcping`/`ping`/`loss`/`all`/`info`], GitHub Releases core auto-downloader + native `Browse...`, System TUN + selectable HTTP/SOCKS5/Both System Proxy, selectable `rcore` [recommended] / `sing-box` / `xray` cores)
 
 ## Usage
 ```bash

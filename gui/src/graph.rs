@@ -1,18 +1,62 @@
-//! Real-time traffic speed tracker and `iced::widget::canvas` dual-line area graph
-//! (Download in emerald green, Upload in sky blue — Throne / v2rayN / NekoRay style).
+//! Throne-faithful real-time Traffic Graph (`iced::widget::canvas`) with
+//! selectable `1m | 2m | 5m | 10m` windows, Y-axis speed ticks (`KiB/s` / `MiB/s`),
+//! X-axis wall-clock timestamps, solid blue `↓ Down` + dashed sky `↑ Up` series,
+//! and Throne's diagonal hatched `Stopped` overlay when disconnected.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Path, Program, Stroke};
+use iced::widget::canvas::{self, Frame, LineDash, Path, Program, Stroke};
 use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
 
-const GRAPH_POINTS: usize = 60;
+const MAX_HISTORY_SECS: usize = 600; // 10 minutes at 1 sample/sec
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphWindow {
+    OneMin,
+    TwoMin,
+    FiveMin,
+    TenMin,
+}
+
+impl GraphWindow {
+    pub const ALL: [GraphWindow; 4] = [
+        GraphWindow::OneMin,
+        GraphWindow::TwoMin,
+        GraphWindow::FiveMin,
+        GraphWindow::TenMin,
+    ];
+
+    pub fn seconds(self) -> usize {
+        match self {
+            Self::OneMin => 60,
+            Self::TwoMin => 120,
+            Self::FiveMin => 300,
+            Self::TenMin => 600,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneMin => "1m",
+            Self::TwoMin => "2m",
+            Self::FiveMin => "5m",
+            Self::TenMin => "10m",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TrafficPoint {
+    pub down_bps: f64,
+    pub up_bps: f64,
+    pub running: bool,
+    pub epoch_secs: u64,
+}
 
 pub struct TrafficTracker {
-    pub down_history: VecDeque<f64>,
-    pub up_history: VecDeque<f64>,
+    pub history: VecDeque<TrafficPoint>,
     pub current_down_bps: f64,
     pub current_up_bps: f64,
     pub total_down: u64,
@@ -20,17 +64,27 @@ pub struct TrafficTracker {
     last_sample: Option<(u64, u64, Instant)>,
 }
 
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl TrafficTracker {
     pub fn new() -> Self {
-        let mut down_history = VecDeque::with_capacity(GRAPH_POINTS);
-        let mut up_history = VecDeque::with_capacity(GRAPH_POINTS);
-        for _ in 0..GRAPH_POINTS {
-            down_history.push_back(0.0);
-            up_history.push_back(0.0);
+        let now = now_epoch_secs();
+        let mut history = VecDeque::with_capacity(MAX_HISTORY_SECS);
+        for i in (0..MAX_HISTORY_SECS).rev() {
+            history.push_back(TrafficPoint {
+                down_bps: 0.0,
+                up_bps: 0.0,
+                running: false,
+                epoch_secs: now.saturating_sub(i as u64),
+            });
         }
         Self {
-            down_history,
-            up_history,
+            history,
             current_down_bps: 0.0,
             current_up_bps: 0.0,
             total_down: 0,
@@ -45,28 +99,23 @@ impl TrafficTracker {
         self.current_down_bps = 0.0;
         self.current_up_bps = 0.0;
         self.last_sample = None;
-        for v in &mut self.down_history {
-            *v = 0.0;
-        }
-        for v in &mut self.up_history {
-            *v = 0.0;
-        }
     }
 
-    /// Sample live OS network bytes (every ~1s) while the proxy core is running.
-    pub fn sample(&mut self, running: bool, tun_active: bool, core_pid: Option<u32>) {
+    /// Sample live OS network bytes (every ~1s) and return delta `(d_down, d_up)`.
+    pub fn sample(&mut self, running: bool, tun_active: bool, core_pid: Option<u32>) -> (u64, u64) {
+        let epoch = now_epoch_secs();
         if !running {
             self.last_sample = None;
             self.current_down_bps = 0.0;
             self.current_up_bps = 0.0;
-            self.push_point(0.0, 0.0);
-            return;
+            self.push_point(0.0, 0.0, false, epoch);
+            return (0, 0);
         }
 
         let now = Instant::now();
         let Some((rx_bytes, tx_bytes)) = read_os_net_bytes(tun_active, core_pid) else {
-            self.push_point(0.0, 0.0);
-            return;
+            self.push_point(0.0, 0.0, true, epoch);
+            return (0, 0);
         };
 
         if let Some((prev_rx, prev_tx, prev_t)) = self.last_sample {
@@ -78,42 +127,55 @@ impl TrafficTracker {
                 self.total_up = self.total_up.saturating_add(d_tx);
                 self.current_down_bps = (d_rx as f64) / dt;
                 self.current_up_bps = (d_tx as f64) / dt;
-                self.push_point(self.current_down_bps, self.current_up_bps);
+                self.push_point(self.current_down_bps, self.current_up_bps, true, epoch);
                 self.last_sample = Some((rx_bytes, tx_bytes, now));
+                return (d_rx, d_tx);
             }
         } else {
             self.last_sample = Some((rx_bytes, tx_bytes, now));
-            self.push_point(0.0, 0.0);
+            self.push_point(0.0, 0.0, true, epoch);
         }
+        (0, 0)
     }
 
-    fn push_point(&mut self, down: f64, up: f64) {
-        if self.down_history.len() >= GRAPH_POINTS {
-            self.down_history.pop_front();
+    fn push_point(&mut self, down_bps: f64, up_bps: f64, running: bool, epoch_secs: u64) {
+        if self.history.len() >= MAX_HISTORY_SECS {
+            self.history.pop_front();
         }
-        if self.up_history.len() >= GRAPH_POINTS {
-            self.up_history.pop_front();
-        }
-        self.down_history.push_back(down);
-        self.up_history.push_back(up);
-    }
-
-    pub fn peak_bps(&self) -> f64 {
-        let mut peak = 16.0 * 1024.0; // minimum 16 KB/s visual scale
-        for &v in self.down_history.iter().chain(self.up_history.iter()) {
-            if v > peak {
-                peak = v;
-            }
-        }
-        peak * 1.15
+        self.history.push_back(TrafficPoint {
+            down_bps,
+            up_bps,
+            running,
+            epoch_secs,
+        });
     }
 }
 
 pub fn format_speed(bps: f64) -> String {
     if bps >= 1024.0 * 1024.0 {
-        format!("{:.2} MB/s", bps / (1024.0 * 1024.0))
+        format!("{:.2} MiB/s", bps / (1024.0 * 1024.0))
     } else if bps >= 1024.0 {
-        format!("{:.1} KB/s", bps / 1024.0)
+        format!("{:.2} KiB/s", bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+fn format_axis_speed(bps: f64) -> String {
+    if bps >= 1024.0 * 1024.0 {
+        let v = bps / (1024.0 * 1024.0);
+        if (v - v.round()).abs() < 0.05 {
+            format!("{:.0} MiB/s", v)
+        } else {
+            format!("{:.2} MiB/s", v)
+        }
+    } else if bps >= 1024.0 {
+        let v = bps / 1024.0;
+        if (v - v.round()).abs() < 0.05 {
+            format!("{:.0} KiB/s", v)
+        } else {
+            format!("{:.2} KiB/s", v)
+        }
     } else {
         format!("{:.0} B/s", bps)
     }
@@ -122,14 +184,22 @@ pub fn format_speed(bps: f64) -> String {
 pub fn format_total_bytes(b: u64) -> String {
     let f = b as f64;
     if f >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.2} GB", f / (1024.0 * 1024.0 * 1024.0))
+        format!("{:.2} GiB", f / (1024.0 * 1024.0 * 1024.0))
     } else if f >= 1024.0 * 1024.0 {
-        format!("{:.2} MB", f / (1024.0 * 1024.0))
+        format!("{:.2} MiB", f / (1024.0 * 1024.0))
     } else if f >= 1024.0 {
-        format!("{:.1} KB", f / 1024.0)
+        format!("{:.1} KiB", f / 1024.0)
     } else {
         format!("{b} B")
     }
+}
+
+fn format_hms(epoch_secs: u64) -> String {
+    let secs_day = epoch_secs % 86_400;
+    let h = secs_day / 3600;
+    let m = (secs_day % 3600) / 60;
+    let s = secs_day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 #[cfg(target_os = "linux")]
@@ -160,8 +230,6 @@ fn read_os_net_bytes(tun_active: bool, _core_pid: Option<u32>) -> Option<(u64, u
 
     if tun_active {
         if let Some((rx, tx)) = tun_totals {
-            // For a TUN device, packets written to TUN (tx from kernel POV) are inbound downloads,
-            // and packets read from TUN (rx from kernel POV) are outbound uploads.
             return Some((tx, rx));
         }
     }
@@ -185,7 +253,6 @@ fn read_os_net_bytes(_tun_active: bool, core_pid: Option<u32>) -> Option<(u64, u
         let ok = GetProcessIoCounters(h, &mut counters);
         CloseHandle(h);
         if ok != 0 {
-            // Core proxies traffic bidirectionally; divide by 2 to approximate single-leg throughput.
             Some((counters.ReadTransferCount / 2, counters.WriteTransferCount / 2))
         } else {
             None
@@ -198,11 +265,10 @@ fn read_os_net_bytes(_tun_active: bool, _core_pid: Option<u32>) -> Option<(u64, 
     None
 }
 
-/// Iced `Canvas` program rendering the dual-series live Download/Upload speed graph.
+/// Throne-style Traffic Graph canvas program.
 pub struct SpeedGraph<'a> {
-    pub down: &'a VecDeque<f64>,
-    pub up: &'a VecDeque<f64>,
-    pub peak_bps: f64,
+    pub history: &'a VecDeque<TrafficPoint>,
+    pub window: GraphWindow,
     pub is_light: bool,
 }
 
@@ -220,122 +286,251 @@ impl<'a, Message> Program<Message> for SpeedGraph<'a> {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        if w < 20.0 || h < 20.0 {
+        if w < 40.0 || h < 40.0 {
             return vec![frame.into_geometry()];
         }
 
         // Background
         let bg = if self.is_light {
-            Color::from_rgb(0.95, 0.96, 0.98)
+            Color::from_rgb(0.97, 0.975, 0.985)
         } else {
-            Color::from_rgb(0.055, 0.070, 0.100)
+            Color::from_rgb(0.082, 0.090, 0.098) // #151719
         };
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), bg);
 
-        let pad_top = 18.0f32;
-        let pad_bottom = 8.0f32;
-        let pad_x = 6.0f32;
-        let plot_w = (w - pad_x * 2.0).max(1.0);
+        let pad_top = 12.0f32;
+        let pad_bottom = 24.0f32;
+        let pad_left = 10.0f32;
+        let pad_right = 12.0f32;
+        let plot_w = (w - pad_left - pad_right).max(1.0);
         let plot_h = (h - pad_top - pad_bottom).max(1.0);
         let bottom_y = pad_top + plot_h;
 
-        // Horizontal subtle gridlines (0%, 33%, 66%, 100%)
-        let grid_color = if self.is_light {
-            Color::from_rgba(0.15, 0.20, 0.30, 0.12)
-        } else {
-            Color::from_rgba(0.50, 0.60, 0.80, 0.13)
-        };
-        for step in 0..=3 {
-            let y = pad_top + plot_h * (step as f32 / 3.0);
-            let line = Path::line(Point::new(pad_x, y), Point::new(w - pad_x, y));
-            frame.stroke(&line, Stroke::default().with_color(grid_color).with_width(1.0));
-        }
+        let count = self.window.seconds().min(self.history.len()).max(2);
+        let start_idx = self.history.len().saturating_sub(count);
+        let slice: Vec<TrafficPoint> = self.history.iter().skip(start_idx).copied().collect();
 
-        // Vertical subtle gridlines
-        for step in 1..6 {
-            let x = pad_x + plot_w * (step as f32 / 6.0);
-            let line = Path::line(Point::new(x, pad_top), Point::new(x, bottom_y));
-            frame.stroke(&line, Stroke::default().with_color(grid_color).with_width(1.0));
-        }
-
-        // Draw series helper
-        let draw_series = |frame: &mut Frame,
-                           data: &VecDeque<f64>,
-                           stroke_color: Color,
-                           fill_color: Color,
-                           line_w: f32| {
-            let n = data.len();
-            if n < 2 {
-                return;
+        // Peak scale (minimum 1 KiB/s like Throne's `1 KiB/s`, `0.75 KiB/s`, `0.5 KiB/s`, `0.25 KiB/s`)
+        let mut peak = 1024.0f64;
+        for pt in &slice {
+            if pt.down_bps > peak {
+                peak = pt.down_bps;
             }
-            let peak = self.peak_bps.max(1.0);
-            let pts: Vec<Point> = data
-                .iter()
-                .enumerate()
-                .map(|(i, &val)| {
-                    let x = pad_x + plot_w * (i as f32 / (n - 1) as f32);
-                    let ratio = (val / peak).clamp(0.0, 1.0) as f32;
-                    let y = bottom_y - ratio * plot_h;
-                    Point::new(x, y)
-                })
-                .collect();
+            if pt.up_bps > peak {
+                peak = pt.up_bps;
+            }
+        }
+        if peak > 1024.0 {
+            peak *= 1.15;
+        }
 
-            let area = Path::new(|b| {
-                b.move_to(Point::new(pts[0].x, bottom_y));
-                for p in &pts {
-                    b.line_to(*p);
-                }
-                b.line_to(Point::new(pts[pts.len() - 1].x, bottom_y));
-                b.close();
-            });
-            frame.fill(&area, fill_color);
+        let grid_color = if self.is_light {
+            Color::from_rgba(0.15, 0.18, 0.24, 0.12)
+        } else {
+            Color::from_rgba(0.60, 0.64, 0.70, 0.14)
+        };
+        let axis_text = if self.is_light {
+            Color::from_rgb(0.35, 0.39, 0.45)
+        } else {
+            Color::from_rgb(0.56, 0.60, 0.65)
+        };
 
-            let line = Path::new(|b| {
-                b.move_to(pts[0]);
-                for p in &pts[1..] {
-                    b.line_to(*p);
-                }
-            });
+        // Horizontal gridlines & Y-axis labels (100%, 75%, 50%, 25%, 0%)
+        for step in 0..=4 {
+            let frac = step as f32 / 4.0;
+            let y = pad_top + plot_h * frac;
+            let line = Path::line(Point::new(pad_left, y), Point::new(w - pad_right, y));
             frame.stroke(
                 &line,
-                Stroke::default().with_color(stroke_color).with_width(line_w),
+                Stroke::default().with_color(grid_color).with_width(1.0),
             );
-
-            // Glow dot at latest sample
-            if let Some(&last) = pts.last() {
-                frame.fill(&Path::circle(last, 3.0), stroke_color);
+            if step < 4 {
+                let speed_val = peak * (1.0 - frac as f64);
+                frame.fill_text(canvas::Text {
+                    content: format_axis_speed(speed_val),
+                    position: Point::new(pad_left + 4.0, y + 2.0),
+                    color: axis_text,
+                    size: Pixels(10.5),
+                    ..canvas::Text::default()
+                });
             }
-        };
+        }
 
-        // Upload (sky blue) behind Download (emerald green)
-        draw_series(
-            &mut frame,
-            self.up,
-            Color::from_rgb(0.38, 0.65, 0.98),
-            Color::from_rgba(0.38, 0.65, 0.98, 0.16),
-            1.7,
-        );
-        draw_series(
-            &mut frame,
-            self.down,
-            Color::from_rgb(0.20, 0.83, 0.60),
-            Color::from_rgba(0.20, 0.83, 0.60, 0.22),
-            2.1,
-        );
+        // X-axis timestamp ticks (3 evenly spaced timestamps like Throne: 00:05:00, 00:05:30, 00:06:00)
+        for tick in 1..=3 {
+            let ratio = tick as f32 / 4.0;
+            let x = pad_left + plot_w * ratio;
+            let idx = ((slice.len() - 1) as f32 * ratio).round() as usize;
+            let ts = slice.get(idx).map(|p| p.epoch_secs).unwrap_or(0);
+            let tick_line = Path::line(Point::new(x, bottom_y), Point::new(x, bottom_y + 4.0));
+            frame.stroke(
+                &tick_line,
+                Stroke::default().with_color(grid_color).with_width(1.0),
+            );
+            frame.fill_text(canvas::Text {
+                content: format_hms(ts),
+                position: Point::new((x - 24.0).max(pad_left), bottom_y + 6.0),
+                color: axis_text,
+                size: Pixels(10.5),
+                ..canvas::Text::default()
+            });
+        }
 
-        // Peak scale label (top-left)
-        let label_color = if self.is_light {
-            Color::from_rgb(0.35, 0.40, 0.48)
+        // Detect contiguous "Stopped" spans (Throne diagonal hatched overlay!)
+        let mut i = 0usize;
+        let n = slice.len();
+        let hatch_color = if self.is_light {
+            Color::from_rgba(0.25, 0.28, 0.34, 0.14)
         } else {
-            Color::from_rgb(0.58, 0.66, 0.78)
+            Color::from_rgba(0.62, 0.66, 0.72, 0.18)
         };
-        frame.fill_text(canvas::Text {
-            content: format!("Peak {}", format_speed(self.peak_bps)),
-            position: Point::new(8.0, 3.0),
-            color: label_color,
-            size: Pixels(10.0),
-            ..canvas::Text::default()
-        });
+        let stopped_bg = if self.is_light {
+            Color::from_rgba(0.40, 0.44, 0.50, 0.06)
+        } else {
+            Color::from_rgba(0.05, 0.06, 0.07, 0.38)
+        };
+        while i < n {
+            if !slice[i].running {
+                let start = i;
+                while i < n && !slice[i].running {
+                    i += 1;
+                }
+                let end = i - 1;
+                let x0 = pad_left + plot_w * (start as f32 / (n - 1) as f32);
+                let x1 = pad_left + plot_w * (end as f32 / (n - 1) as f32);
+                let span_w = (x1 - x0).max(2.0);
+                frame.fill_rectangle(
+                    Point::new(x0, pad_top),
+                    Size::new(span_w, plot_h),
+                    stopped_bg,
+                );
+                // Diagonal 45-degree hatch lines clipped cleanly to [x0..x1, pad_top..bottom_y]
+                let step = 8.0f32;
+                let mut offset = -plot_h;
+                while offset < span_w {
+                    let p0_x = x0 + offset;
+                    let p0_y = bottom_y;
+                    let p1_x = x0 + offset + plot_h;
+                    let p1_y = pad_top;
+
+                    // Clip line (p0 -> p1, slope -1) to [x0, x1]
+                    let mut ax = p0_x;
+                    let mut ay = p0_y;
+                    let mut bx = p1_x;
+                    let mut by = p1_y;
+                    if ax < x0 {
+                        let d = x0 - ax;
+                        ax = x0;
+                        ay -= d;
+                    }
+                    if bx > x1 {
+                        let d = bx - x1;
+                        bx = x1;
+                        by += d;
+                    }
+                    if ax <= bx && ay >= pad_top && by <= bottom_y {
+                        let hatch = Path::line(Point::new(ax, ay), Point::new(bx, by));
+                        frame.stroke(
+                            &hatch,
+                            Stroke::default().with_color(hatch_color).with_width(1.0),
+                        );
+                    }
+                    offset += step;
+                }
+                if span_w > 70.0 {
+                    frame.fill_text(canvas::Text {
+                        content: "Stopped".into(),
+                        position: Point::new(x0 + span_w * 0.5 - 24.0, pad_top + plot_h * 0.5 - 7.0),
+                        color: if self.is_light {
+                            Color::from_rgb(0.32, 0.36, 0.42)
+                        } else {
+                            Color::from_rgb(0.76, 0.79, 0.84)
+                        },
+                        size: Pixels(12.0),
+                        ..canvas::Text::default()
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        // Draw live Download (solid Throne blue) and Upload (dashed sky blue) over running spans
+        let down_color = Color::from_rgb(0.24, 0.58, 0.94);
+        let down_fill = Color::from_rgba(0.24, 0.58, 0.94, 0.18);
+        let up_color = Color::from_rgb(0.55, 0.78, 0.98);
+
+        let mut seg_start = 0usize;
+        while seg_start < n {
+            if !slice[seg_start].running {
+                seg_start += 1;
+                continue;
+            }
+            let mut seg_end = seg_start;
+            while seg_end + 1 < n && slice[seg_end + 1].running {
+                seg_end += 1;
+            }
+            if seg_end > seg_start {
+                let down_pts: Vec<Point> = (seg_start..=seg_end)
+                    .map(|idx| {
+                        let x = pad_left + plot_w * (idx as f32 / (n - 1) as f32);
+                        let r = (slice[idx].down_bps / peak).clamp(0.0, 1.0) as f32;
+                        Point::new(x, bottom_y - r * plot_h)
+                    })
+                    .collect();
+                let up_pts: Vec<Point> = (seg_start..=seg_end)
+                    .map(|idx| {
+                        let x = pad_left + plot_w * (idx as f32 / (n - 1) as f32);
+                        let r = (slice[idx].up_bps / peak).clamp(0.0, 1.0) as f32;
+                        Point::new(x, bottom_y - r * plot_h)
+                    })
+                    .collect();
+
+                // Shaded area under Download
+                let area = Path::new(|b| {
+                    b.move_to(Point::new(down_pts[0].x, bottom_y));
+                    for p in &down_pts {
+                        b.line_to(*p);
+                    }
+                    b.line_to(Point::new(down_pts[down_pts.len() - 1].x, bottom_y));
+                    b.close();
+                });
+                frame.fill(&area, down_fill);
+
+                // Solid Download curve
+                let d_line = Path::new(|b| {
+                    b.move_to(down_pts[0]);
+                    for p in &down_pts[1..] {
+                        b.line_to(*p);
+                    }
+                });
+                frame.stroke(
+                    &d_line,
+                    Stroke::default().with_color(down_color).with_width(2.0),
+                );
+
+                // Dashed Upload curve (matching Throne's `-- ↑ Up` legend!)
+                let u_line = Path::new(|b| {
+                    b.move_to(up_pts[0]);
+                    for p in &up_pts[1..] {
+                        b.line_to(*p);
+                    }
+                });
+                frame.stroke(
+                    &u_line,
+                    Stroke {
+                        width: 1.7,
+                        style: canvas::stroke::Style::Solid(up_color),
+                        line_dash: LineDash {
+                            segments: &[5.0, 4.0],
+                            offset: 0,
+                        },
+                        ..Stroke::default()
+                    },
+                );
+            }
+            seg_start = seg_end + 1;
+        }
 
         vec![frame.into_geometry()]
     }

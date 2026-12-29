@@ -6,7 +6,7 @@ license = "MIT"
 description = "Lightweight pure-Rust desktop GUI (Iced) for rcore, sing-box, and xray — inspired by Throne, NekoRay, and v2rayN"
 
 [dependencies]
-iced = { version = "0.13", features = ["tokio", "canvas"] }
+iced = { version = "0.14", features = ["tokio", "canvas"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
