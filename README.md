@@ -80,6 +80,9 @@ Zero manual setup required:
 ./rcore real-delay -c "vless://..."
 ./rcore all -c links.txt
 ./rcore loss -c links.txt -n 30
+
+# 8. Enable shell Tab auto-completion (Bash, Zsh, Fish, PowerShell)
+./rcore completions --install
 ```
 
 ## Running Tests

@@ -11,7 +11,8 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 ## Architecture
 ```
 src/
-  main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/-L/--log-format/--log-file
+  main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all | completions + global -c/-H/--sub-node/-L/--log-format/--log-file
+  completions.rs             Pure-Rust shell Tab-completion generator & auto-installer (bash, zsh, fish, powershell, elvish)
   elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (UAC ShellExecuteExW runas)
   log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & OS errno diagnostics)
   common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)

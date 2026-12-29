@@ -1,4 +1,5 @@
 mod common;
+mod completions;
 mod config;
 mod elevate;
 mod inbound;
@@ -14,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueHint};
 
 use config::{
     fetch_subscription, is_subscription_url, CoreConfig, ProxyLink, SubscriptionOptions,
@@ -32,12 +33,17 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 Subcommand-specific options (run `rcore <COMMAND> --help` for full details):
   run         --socks <ADDR>  --http <ADDR>  --mixed <ADDR>  --tun  --tun-name <NAME>  --no-auto-route
   gen-config  --socks <ADDR>  --http <ADDR>  --tun  --tun-name <NAME>
+  completions [SHELL]  --install
   real-delay  --url <URL>
   ws          --url <URL>
   loss        --url <URL>
   all         --url <URL>  --ws-url <URL>
 
 Examples:
+  # Enable shell Tab auto-completion (Bash, Zsh, Fish, PowerShell)
+  rcore completions --install
+  rcore completions bash --install
+
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
   rcore run        -c \"vless://...\"
   rcore run        -c \"vless://...\" --tun
@@ -68,7 +74,8 @@ struct Cli {
         visible_alias = "link",
         env = "RCORE_LINK",
         global = true,
-        hide_env_values = true
+        hide_env_values = true,
+        value_hint = ValueHint::FilePath
     )]
     config: Option<String>,
 
@@ -106,7 +113,7 @@ struct Cli {
     log_format: Option<String>,
 
     /// Also write plain logs to a file
-    #[arg(long = "log-file", global = true)]
+    #[arg(long = "log-file", global = true, value_hint = ValueHint::FilePath)]
     log_file: Option<String>,
 
     /// Disable ANSI colors in log output
@@ -205,29 +212,49 @@ Examples:
     /// HTTP(S) request through the proxy
     RealDelay {
         /// Target HTTP(S) URL to fetch through the proxy
-        #[arg(long, default_value = real_delay::DEFAULT_URL)]
+        #[arg(long, default_value = real_delay::DEFAULT_URL, value_hint = ValueHint::Url)]
         url: String,
     },
     /// WebSocket echo through the proxy
     Ws {
         /// Target ws:// or wss:// echo URL to test through the proxy
-        #[arg(long, default_value = websocket::DEFAULT_URL)]
+        #[arg(long, default_value = websocket::DEFAULT_URL, value_hint = ValueHint::Url)]
         url: String,
     },
     /// Packet-loss focused run (ICMP + TCP + proxy requests)
     Loss {
         /// Target HTTP(S) URL for proxy request loss check
-        #[arg(long, default_value = real_delay::DEFAULT_URL)]
+        #[arg(long, default_value = real_delay::DEFAULT_URL, value_hint = ValueHint::Url)]
         url: String,
     },
     /// Run every diagnostic probe and print a summary
     All {
         /// Target HTTP(S) URL for real-delay and loss probes
-        #[arg(long, default_value = real_delay::DEFAULT_URL)]
+        #[arg(long, default_value = real_delay::DEFAULT_URL, value_hint = ValueHint::Url)]
         url: String,
         /// Target ws:// or wss:// URL for WebSocket echo probe
-        #[arg(long, default_value = websocket::DEFAULT_URL)]
+        #[arg(long, default_value = websocket::DEFAULT_URL, value_hint = ValueHint::Url)]
         ws_url: String,
+    },
+    /// Generate or install shell Tab auto-completion (bash, zsh, fish, powershell, elvish)
+    #[command(
+        after_help = "\
+Examples:
+  rcore completions --install
+  rcore completions bash --install
+  rcore completions zsh --install
+  rcore completions fish --install
+  rcore completions powershell --install
+  rcore completions bash > ~/.local/share/bash-completion/completions/rcore"
+    )]
+    Completions {
+        /// Target shell (auto-detected when --install is passed)
+        #[arg(value_enum)]
+        shell: Option<clap_complete::Shell>,
+
+        /// Install completions automatically for the shell
+        #[arg(long)]
+        install: bool,
     },
 }
 
@@ -551,6 +578,26 @@ async fn run_main() -> Result<()> {
             sub.print_summary()?;
             Ok(())
         }
+        Cmd::Completions { shell, install } => {
+            let target_shell = match shell {
+                Some(s) => s,
+                None if install => completions::detect_shell().context(
+                    "could not auto-detect your shell; pass one explicitly, e.g. `rcore completions bash --install` (bash, zsh, fish, powershell, elvish)",
+                )?,
+                None => anyhow::bail!(
+                    "specify a shell (`bash`, `zsh`, `fish`, `powershell`, `elvish`) or pass `--install` to auto-detect (e.g. `rcore completions --install`)"
+                ),
+            };
+            let mut cmd = Cli::command();
+            if install {
+                completions::install(target_shell, &mut cmd)?;
+            } else {
+                use std::io::Write;
+                let script = completions::generate_script(target_shell, &mut cmd);
+                std::io::stdout().write_all(&script)?;
+            }
+            Ok(())
+        }
         cmd => {
             let link = load_proxy_link(cli.config, &sub_opts).await?;
             if let Cmd::Info = cmd {
@@ -635,7 +682,11 @@ async fn run_main() -> Result<()> {
                     let verdict = if real.received() > 0 { "WORKING" } else { "NOT WORKING" };
                     println!("  Proxy status   {verdict}");
                 }
-                Cmd::Run { .. } | Cmd::GenConfig { .. } | Cmd::Sub | Cmd::Info => unreachable!(),
+                Cmd::Run { .. }
+                | Cmd::GenConfig { .. }
+                | Cmd::Sub
+                | Cmd::Info
+                | Cmd::Completions { .. } => unreachable!(),
             }
             Ok(())
         }
@@ -768,7 +819,6 @@ mod tests {
 
     #[test]
     fn help_output_includes_subcommand_flags_and_info_examples() {
-        use clap::CommandFactory;
         let help = Cli::command().render_help().to_string();
         for needle in [
             "--tun",
@@ -779,9 +829,31 @@ mod tests {
             "--no-auto-route",
             "rcore info",
             "rcore sub",
+            "completions",
             "--sub-node",
         ] {
             assert!(help.contains(needle), "top-level --help missing '{needle}':\n{help}");
+        }
+    }
+
+    #[test]
+    fn completions_subcommand_parses_and_generates_for_all_shells() {
+        assert!(Cli::try_parse_from(["rcore", "completions", "--install"]).is_ok());
+        assert!(Cli::try_parse_from(["rcore", "completions", "bash"]).is_ok());
+        assert!(Cli::try_parse_from(["rcore", "completions", "powershell", "--install"]).is_ok());
+
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::PowerShell,
+            clap_complete::Shell::Elvish,
+        ] {
+            let mut cmd = Cli::command();
+            let script = String::from_utf8(completions::generate_script(shell, &mut cmd)).unwrap();
+            assert!(!script.is_empty(), "empty completion script for {shell}");
+            assert!(script.contains("sub"), "missing 'sub' subcommand in {shell} script");
+            assert!(script.contains("tun"), "missing 'tun' flag in {shell} script");
         }
     }
 }
