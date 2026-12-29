@@ -27,7 +27,7 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
     after_help = "\
 Examples:
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
@@ -52,7 +52,7 @@ Examples:
   rcore all        -c \"https://sub.example.com/token\" --sub-node 1"
 )]
 struct Cli {
-    /// Config source: `vless://`, `vmess://`, `trojan://`, or `ss://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
+    /// Config source: `vless://`, `vmess://`, `trojan://`, `ss://`, or `wireguard://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
     #[arg(
         short = 'c',
         long = "config",

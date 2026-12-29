@@ -1,7 +1,7 @@
 //! 100% pure-Rust subscription URL fetcher & parser.
 //!
 //! Supports `http://` and `https://` subscription URLs returning either:
-//! - Base64-encoded or plain-text `vless://` / `vmess://` / `trojan://` / `ss://` share-link lists (typical `xray` header)
+//! - Base64-encoded or plain-text `vless://` / `vmess://` / `trojan://` / `ss://` / `wg://` share-link lists (typical `xray` header)
 //! - Full `sing-box` JSON configurations (typical `sing-box` header)
 //!
 //! Sends the `xray` `User-Agent` header by default, with optional `--sub-header`
@@ -39,8 +39,6 @@ const OTHER_PROXY_SCHEMES: &[&str] = &[
     "hysteria://",
     "hysteria2://",
     "tuic://",
-    "wg://",
-    "wireguard://",
     "socks://",
     "http://",
     "https://",
@@ -264,6 +262,14 @@ fn link_summary_parts(link: &ProxyLink) -> (&'static str, String, String, u16, S
             c.method.clone(),
             "tcp+udp".into(),
         ),
+        ProxyLink::WireGuard(c) => (
+            "wg",
+            c.name.clone(),
+            c.address.clone(),
+            c.port,
+            "noise".into(),
+            "udp".into(),
+        ),
     }
 }
 
@@ -342,12 +348,13 @@ impl SubscriptionResult {
                             OutboundConfig::Vless { tag, .. }
                             | OutboundConfig::Vmess { tag, .. }
                             | OutboundConfig::Trojan { tag, .. }
-                            | OutboundConfig::Shadowsocks { tag, .. } => Some(tag.clone()),
+                            | OutboundConfig::Shadowsocks { tag, .. }
+                            | OutboundConfig::WireGuard { tag, .. } => Some(tag.clone()),
                             _ => None,
                         })
                         .collect();
                     if proxy_tags.is_empty() {
-                        bail!("sing-box subscription contains no supported proxy outbounds (vless/vmess/trojan/shadowsocks)");
+                        bail!("sing-box subscription contains no supported proxy outbounds (vless/vmess/trojan/shadowsocks/wireguard)");
                     }
                     let chosen = if let Ok(idx) = sel.parse::<usize>() {
                         if idx >= 1 && idx <= proxy_tags.len() {

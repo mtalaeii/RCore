@@ -113,6 +113,8 @@ fn default_dns_servers() -> Vec<SocketAddr> {
 fn default_true() -> bool { true }
 fn default_final() -> String { "proxy".into() }
 fn default_security() -> String { "aes-128-gcm".into() }
+fn default_wg_mtu() -> u16 { 1408 }
+fn default_wg_keepalive() -> u64 { 25 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -160,6 +162,22 @@ pub enum OutboundConfig {
         method: String,
         password: String,
     },
+    WireGuard {
+        tag: String,
+        server: String,
+        port: u16,
+        private_key: String,
+        peer_public_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_shared_key: Option<String>,
+        #[serde(default)]
+        reserved: [u8; 3],
+        local_address: Vec<String>,
+        #[serde(default = "default_wg_mtu")]
+        mtu: u16,
+        #[serde(default = "default_wg_keepalive")]
+        keepalive: u64,
+    },
     Direct {
         tag: String,
     },
@@ -175,6 +193,7 @@ impl OutboundConfig {
             | Self::Vless { tag, .. }
             | Self::Trojan { tag, .. }
             | Self::Shadowsocks { tag, .. }
+            | Self::WireGuard { tag, .. }
             | Self::Direct { tag }
             | Self::Block { tag } => tag,
         }
@@ -229,7 +248,8 @@ pub struct RouteRule {
 
 impl CoreConfig {
     /// Build a complete `CoreConfig` from any supported share link
-    /// (`vmess://`, `vless://`, `trojan://`, or `ss://`) + CLI inbound choices.
+    /// (`vmess://`, `vless://`, `trojan://`, `ss://`, `wg://`, or `wireguard://`)
+    /// + CLI inbound choices.
     pub fn from_proxy_link(
         link: &ProxyLink,
         socks: Option<SocketAddr>,

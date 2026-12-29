@@ -1,5 +1,6 @@
 //! Unified share-link parser for `vmess://` (v2rayN JSON), `vless://`,
-//! `trojan://`, and `ss://` (SIP002, legacy Base64, and Shadowsocks 2022).
+//! `trojan://`, `ss://` (SIP002, legacy Base64, and Shadowsocks 2022), and
+//! `wg://` / `wireguard://`.
 
 use std::collections::HashMap;
 
@@ -507,11 +508,185 @@ impl ShadowsocksConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct WireGuardConfig {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub private_key: String,
+    pub peer_public_key: String,
+    pub pre_shared_key: Option<String>,
+    pub reserved: [u8; 3],
+    pub local_address: Vec<String>,
+    pub mtu: u16,
+    pub keepalive: u64,
+}
+
+pub fn parse_wg_reserved_str(s: &str) -> Result<[u8; 3]> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok([0, 0, 0]);
+    }
+    if t.contains(',') {
+        let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+        if parts.len() != 3 {
+            bail!("WireGuard reserved must have 3 comma-separated bytes (got '{t}')");
+        }
+        let mut out = [0u8; 3];
+        for (i, p) in parts.iter().enumerate() {
+            out[i] = p
+                .parse::<u8>()
+                .with_context(|| format!("invalid byte '{p}' in WireGuard reserved '{t}'"))?;
+        }
+        return Ok(out);
+    }
+    let bytes = STANDARD
+        .decode(t)
+        .or_else(|_| STANDARD_NO_PAD.decode(t))
+        .or_else(|_| URL_SAFE.decode(t))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(t))
+        .with_context(|| format!("invalid WireGuard reserved '{t}' (expected 3 comma bytes or 3-byte Base64)"))?;
+    if bytes.len() != 3 {
+        bail!("WireGuard reserved Base64 decoded to {} bytes (expected 3)", bytes.len());
+    }
+    Ok([bytes[0], bytes[1], bytes[2]])
+}
+
+impl WireGuardConfig {
+    pub fn parse(link: &str) -> Result<Self> {
+        let trimmed = link.trim();
+        let normalized = if let Some(rest) = trimmed.strip_prefix("wg://") {
+            format!("wireguard://{rest}")
+        } else if trimmed.starts_with("wireguard://") {
+            trimmed.to_string()
+        } else {
+            bail!("WireGuard link must start with wireguard:// or wg://");
+        };
+
+        let u = Url::parse(&normalized).context("invalid wireguard:// URI")?;
+        let private_key = percent_decode_str(u.username());
+        if private_key.is_empty() {
+            bail!("wireguard:// link missing private key in userinfo");
+        }
+        let address = u
+            .host_str()
+            .ok_or_else(|| anyhow!("wireguard:// link missing endpoint host"))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let port = u.port().unwrap_or(51820);
+        let name = u.fragment().map(percent_decode_str).unwrap_or_default();
+
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+        let peer_public_key = {
+            let pk = get("publickey");
+            if !pk.is_empty() {
+                pk
+            } else {
+                let pbk = get("pbk");
+                if !pbk.is_empty() { pbk } else { get("peer_public_key") }
+            }
+        };
+        if peer_public_key.is_empty() {
+            bail!("wireguard:// link missing `publickey` query parameter");
+        }
+
+        let pre_shared_key = {
+            let p1 = get("presharedkey");
+            let p = if !p1.is_empty() {
+                p1
+            } else {
+                let p2 = get("psk");
+                if !p2.is_empty() { p2 } else { get("pre_shared_key") }
+            };
+            (!p.is_empty()).then_some(p)
+        };
+
+        let addr_raw = {
+            let a = get("address");
+            if !a.is_empty() { a } else { get("local_address") }
+        };
+        let local_address: Vec<String> = addr_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let local_address = if local_address.is_empty() {
+            vec!["10.0.0.2/32".into()]
+        } else {
+            local_address
+        };
+
+        let reserved = parse_wg_reserved_str(&get("reserved"))?;
+        let mtu: u16 = {
+            let m = get("mtu");
+            if m.is_empty() {
+                1408
+            } else {
+                m.parse().with_context(|| format!("invalid WireGuard mtu '{m}'"))?
+            }
+        };
+        let keepalive: u64 = {
+            let k = get("keepalive");
+            if k.is_empty() {
+                25
+            } else {
+                k.parse().with_context(|| format!("invalid WireGuard keepalive '{k}'"))?
+            }
+        };
+
+        // Validate keys early
+        let _ = crate::outbound::wireguard::noise::decode_wg_key(&private_key, "private_key")?;
+        let _ = crate::outbound::wireguard::noise::decode_wg_key(&peer_public_key, "peer_public_key")?;
+        if let Some(ref psk) = pre_shared_key {
+            let _ = crate::outbound::wireguard::noise::decode_wg_key(psk, "pre_shared_key")?;
+        }
+        let _ = crate::outbound::wireguard::WgLocalAddrs::parse_list(&local_address)?;
+
+        Ok(Self {
+            name,
+            address,
+            port,
+            private_key,
+            peer_public_key,
+            pre_shared_key,
+            reserved,
+            local_address,
+            mtu,
+            keepalive,
+        })
+    }
+
+    pub fn print_info(&self) {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        println!("== Config ==");
+        println!("  Name       : {}", dash(&self.name));
+        println!("  Protocol   : wireguard");
+        println!("  Endpoint   : {}:{}", self.address, self.port);
+        println!("  Local Addr : {}", self.local_address.join(", "));
+        println!("  Peer PubKey: {}", self.peer_public_key);
+        println!(
+            "  PSK        : {}",
+            if self.pre_shared_key.is_some() { "configured" } else { "-" }
+        );
+        if self.reserved != [0, 0, 0] {
+            println!("  Reserved   : {:?}", self.reserved);
+        }
+        println!("  MTU        : {}", self.mtu);
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ProxyLink {
     Vmess(VmessConfig),
     Vless(VlessConfig),
     Trojan(TrojanConfig),
     Shadowsocks(ShadowsocksConfig),
+    WireGuard(WireGuardConfig),
 }
 
 impl ProxyLink {
@@ -525,8 +700,10 @@ impl ProxyLink {
             Ok(Self::Trojan(TrojanConfig::parse(trimmed)?))
         } else if trimmed.starts_with("ss://") {
             Ok(Self::Shadowsocks(ShadowsocksConfig::parse(trimmed)?))
+        } else if trimmed.starts_with("wireguard://") || trimmed.starts_with("wg://") {
+            Ok(Self::WireGuard(WireGuardConfig::parse(trimmed)?))
         } else {
-            bail!("unsupported share link (expected vmess://, vless://, trojan://, or ss://)")
+            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, or wireguard://)")
         }
     }
 
@@ -536,6 +713,8 @@ impl ProxyLink {
             || t.starts_with("vless://")
             || t.starts_with("trojan://")
             || t.starts_with("ss://")
+            || t.starts_with("wireguard://")
+            || t.starts_with("wg://")
     }
 
     pub fn name(&self) -> &str {
@@ -544,6 +723,7 @@ impl ProxyLink {
             Self::Vless(c) => &c.name,
             Self::Trojan(c) => &c.name,
             Self::Shadowsocks(c) => &c.name,
+            Self::WireGuard(c) => &c.name,
         }
     }
 
@@ -553,6 +733,7 @@ impl ProxyLink {
             Self::Vless(c) => &c.address,
             Self::Trojan(c) => &c.address,
             Self::Shadowsocks(c) => &c.address,
+            Self::WireGuard(c) => &c.address,
         }
     }
 
@@ -562,6 +743,7 @@ impl ProxyLink {
             Self::Vless(c) => c.port,
             Self::Trojan(c) => c.port,
             Self::Shadowsocks(c) => c.port,
+            Self::WireGuard(c) => c.port,
         }
     }
 
@@ -571,6 +753,7 @@ impl ProxyLink {
             Self::Vless(c) => c.print_info(),
             Self::Trojan(c) => c.print_info(),
             Self::Shadowsocks(c) => c.print_info(),
+            Self::WireGuard(c) => c.print_info(),
         }
     }
 
@@ -644,6 +827,18 @@ impl ProxyLink {
                 port: c.port,
                 method: c.method.clone(),
                 password: c.password.clone(),
+            }),
+            Self::WireGuard(c) => Ok(OutboundConfig::WireGuard {
+                tag: tag.into(),
+                server: c.address.clone(),
+                port: c.port,
+                private_key: c.private_key.clone(),
+                peer_public_key: c.peer_public_key.clone(),
+                pre_shared_key: c.pre_shared_key.clone(),
+                reserved: c.reserved,
+                local_address: c.local_address.clone(),
+                mtu: c.mtu,
+                keepalive: c.keepalive,
             }),
         }
     }
@@ -866,6 +1061,29 @@ impl ProxyLink {
                 method: method.clone(),
                 password: password.clone(),
             }))),
+            OutboundConfig::WireGuard {
+                tag,
+                server,
+                port,
+                private_key,
+                peer_public_key,
+                pre_shared_key,
+                reserved,
+                local_address,
+                mtu,
+                keepalive,
+            } => Ok(Some(Self::WireGuard(WireGuardConfig {
+                name: tag.clone(),
+                address: server.clone(),
+                port: *port,
+                private_key: private_key.clone(),
+                peer_public_key: peer_public_key.clone(),
+                pre_shared_key: pre_shared_key.clone(),
+                reserved: *reserved,
+                local_address: local_address.clone(),
+                mtu: *mtu,
+                keepalive: *keepalive,
+            }))),
             OutboundConfig::Direct { .. } | OutboundConfig::Block { .. } => Ok(None),
         }
     }
@@ -957,5 +1175,27 @@ mod tests {
         assert_eq!(s3.address, "2001:db8::1");
         assert_eq!(s3.port, 443);
         assert_eq!(s3.name, "SS2022");
+    }
+
+    #[test]
+    fn parses_wireguard_link_with_warp_reserved() {
+        let priv_b64 = STANDARD.encode([0x11u8; 32]);
+        let pub_b64 = STANDARD.encode([0x22u8; 32]);
+        let link = format!(
+            "wireguard://{}@wg.example.com:2408?publickey={}&address=172.16.0.2/32,fd00::2/128&reserved=1,2,3&mtu=1280#WARP%20WG",
+            priv_b64.replace('=', "%3D"),
+            pub_b64.replace('=', "%3D"),
+        );
+        let ProxyLink::WireGuard(w) = ProxyLink::parse(&link).unwrap() else {
+            panic!("expected wireguard");
+        };
+        assert_eq!(w.address, "wg.example.com");
+        assert_eq!(w.port, 2408);
+        assert_eq!(w.private_key, priv_b64);
+        assert_eq!(w.peer_public_key, pub_b64);
+        assert_eq!(w.reserved, [1, 2, 3]);
+        assert_eq!(w.mtu, 1280);
+        assert_eq!(w.local_address, vec!["172.16.0.2/32", "fd00::2/128"]);
+        assert_eq!(w.name, "WARP WG");
     }
 }

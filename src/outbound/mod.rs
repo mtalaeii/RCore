@@ -6,6 +6,7 @@ pub mod shadowsocks;
 pub mod trojan;
 pub mod vless;
 pub mod vmess;
+pub mod wireguard;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -139,6 +140,34 @@ pub async fn build_one(
                 bind_iface,
             )
             .with_context(|| format!("shadowsocks outbound '{tag}'"))?;
+            Ok(Arc::new(ob))
+        }
+        OutboundConfig::WireGuard {
+            tag,
+            server,
+            port,
+            private_key,
+            peer_public_key,
+            pre_shared_key,
+            reserved,
+            local_address,
+            mtu,
+            keepalive,
+        } => {
+            let addr = resolve_server(server, *port, bypass_ips).await?;
+            let ob = wireguard::WireGuardOutbound::new(
+                tag.clone(),
+                addr,
+                private_key,
+                peer_public_key,
+                pre_shared_key.as_deref(),
+                *reserved,
+                local_address,
+                *mtu,
+                *keepalive,
+                bind_iface,
+            )
+            .with_context(|| format!("wireguard outbound '{tag}'"))?;
             Ok(Arc::new(ob))
         }
     }

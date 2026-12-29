@@ -340,8 +340,76 @@ const ALLOWED_SHADOWSOCKS_OUTBOUND_KEYS: &[&str] = &[
     "fallback_network_type",
 ];
 
+const ALLOWED_WIREGUARD_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "system_interface",
+    "gso",
+    "interface_name",
+    "local_address",
+    "private_key",
+    "peers",
+    "server",
+    "server_port",
+    "peer_public_key",
+    "pre_shared_key",
+    "reserved",
+    "workers",
+    "mtu",
+    "network",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
+const ALLOWED_WIREGUARD_ENDPOINT_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "system",
+    "name",
+    "mtu",
+    "address",
+    "private_key",
+    "listen_port",
+    "peers",
+    "udp_timeout",
+    "workers",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
 const KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS: &[&str] = &[
-    "wireguard",
     "hysteria",
     "hysteria2",
     "tuic",
@@ -713,6 +781,142 @@ fn parse_singbox_transport(tr_val: Option<&Value>, tag: &str) -> Result<Transpor
     }
 }
 
+fn parse_wg_reserved_json(val: Option<&Value>, ctx: &str) -> Result<[u8; 3]> {
+    let Some(v) = val else {
+        return Ok([0, 0, 0]);
+    };
+    if let Some(arr) = v.as_array() {
+        if arr.is_empty() {
+            return Ok([0, 0, 0]);
+        }
+        if arr.len() != 3 {
+            bail!("{ctx}: 'reserved' array must have exactly 3 bytes (got {})", arr.len());
+        }
+        let mut out = [0u8; 3];
+        for (i, item) in arr.iter().enumerate() {
+            let b = item
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or_else(|| anyhow!("{ctx}: 'reserved[{i}]' must be an integer 0..=255"))?;
+            out[i] = b;
+        }
+        return Ok(out);
+    }
+    if let Some(s) = v.as_str() {
+        return crate::config::share_link::parse_wg_reserved_str(s)
+            .with_context(|| format!("{ctx}: invalid 'reserved'"));
+    }
+    bail!("{ctx}: 'reserved' must be a 3-byte integer array or Base64 string")
+}
+
+fn parse_singbox_wireguard(
+    ob: &Map<String, Value>,
+    tag: String,
+    is_endpoint: bool,
+) -> Result<OutboundConfig> {
+    let ctx = if is_endpoint {
+        format!("wireguard endpoint '{tag}'")
+    } else {
+        format!("wireguard outbound '{tag}'")
+    };
+
+    let private_key = ob
+        .get("private_key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("{ctx} missing string 'private_key'"))?
+        .to_string();
+
+    let mut local_address = str_or_vec(ob.get(if is_endpoint { "address" } else { "local_address" }));
+    if local_address.is_empty() {
+        local_address = str_or_vec(ob.get(if is_endpoint { "local_address" } else { "address" }));
+    }
+    if local_address.is_empty() {
+        bail!(
+            "{ctx} missing '{}' (at least one IPv4 or IPv6 CIDR required)",
+            if is_endpoint { "address" } else { "local_address" }
+        );
+    }
+
+    let mtu = ob
+        .get("mtu")
+        .and_then(|v| v.as_u64())
+        .and_then(|m| u16::try_from(m).ok())
+        .unwrap_or(1408);
+
+    // Extract peer parameters either from `peers[0]` (sing-box 1.11+ / multi-peer)
+    // or top-level `server` / `server_port` / `peer_public_key`.
+    let peer_obj = ob
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .map(|p| expect_object(p, &format!("{ctx}.peers[0]")))
+        .transpose()?;
+
+    let server = peer_obj
+        .and_then(|p| p.get("address").or_else(|| p.get("server")))
+        .or_else(|| ob.get("server"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("{ctx} missing peer endpoint 'server' / 'peers[0].address'"))?
+        .to_string();
+
+    let port = peer_obj
+        .and_then(|p| p.get("port").or_else(|| p.get("server_port")))
+        .or_else(|| ob.get("server_port"))
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| anyhow!("{ctx} missing valid integer 'server_port' / 'peers[0].port'"))?;
+
+    let peer_public_key = peer_obj
+        .and_then(|p| p.get("public_key").or_else(|| p.get("peer_public_key")))
+        .or_else(|| ob.get("peer_public_key"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("{ctx} missing string 'peer_public_key' / 'peers[0].public_key'"))?
+        .to_string();
+
+    let pre_shared_key = peer_obj
+        .and_then(|p| p.get("pre_shared_key"))
+        .or_else(|| ob.get("pre_shared_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let reserved_val = peer_obj
+        .and_then(|p| p.get("reserved"))
+        .or_else(|| ob.get("reserved"));
+    let reserved = parse_wg_reserved_json(reserved_val, &ctx)?;
+
+    let keepalive = peer_obj
+        .and_then(|p| p.get("persistent_keepalive_interval"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(25);
+
+    // Validate keys and local addresses early
+    let _ = crate::outbound::wireguard::noise::decode_wg_key(&private_key, "private_key")
+        .with_context(|| ctx.clone())?;
+    let _ = crate::outbound::wireguard::noise::decode_wg_key(&peer_public_key, "peer_public_key")
+        .with_context(|| ctx.clone())?;
+    if let Some(ref psk) = pre_shared_key {
+        let _ = crate::outbound::wireguard::noise::decode_wg_key(psk, "pre_shared_key")
+            .with_context(|| ctx.clone())?;
+    }
+    let _ = crate::outbound::wireguard::WgLocalAddrs::parse_list(&local_address)
+        .with_context(|| ctx.clone())?;
+
+    Ok(OutboundConfig::WireGuard {
+        tag,
+        server,
+        port,
+        private_key,
+        peer_public_key,
+        pre_shared_key,
+        reserved,
+        local_address,
+        mtu,
+        keepalive,
+    })
+}
+
 fn parse_dns_server_addr(s: &Map<String, Value>) -> Option<SocketAddr> {
     let stype = s.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if stype == "tcp" || stype == "udp" {
@@ -856,17 +1060,57 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
         }
     }
 
-    // 4. Outbounds
+    // 4. Outbounds (plus sing-box 1.11+ `endpoints` for WireGuard)
     let mut outbounds = Vec::new();
     let mut group_outbounds: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
     let mut dns_outbound_tags: HashSet<String> = HashSet::new();
     let mut first_declared_tag: Option<String> = None;
     let mut skipped_singbox_outbounds: Vec<String> = Vec::new();
 
-    let ob_arr = root
-        .get("outbounds")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("sing-box config missing 'outbounds' array"))?;
+    if let Some(ep_val) = root.get("endpoints") {
+        let ep_arr = ep_val
+            .as_array()
+            .ok_or_else(|| anyhow!("sing-box 'endpoints' must be an array"))?;
+        for (idx, ep_item) in ep_arr.iter().enumerate() {
+            let ep = expect_object(ep_item, &format!("endpoints[{idx}]"))?;
+            let ty = ep
+                .get("type")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("endpoints[{idx}] missing string 'type'"))?
+                .to_ascii_lowercase();
+            let tag = ep
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&ty)
+                .to_string();
+            if ty == "wireguard" {
+                reject_unknown_keys(
+                    ep,
+                    ALLOWED_WIREGUARD_ENDPOINT_KEYS,
+                    &format!("wireguard endpoint '{tag}'"),
+                )?;
+                if first_declared_tag.is_none() {
+                    first_declared_tag = Some(tag.clone());
+                }
+                outbounds.push(parse_singbox_wireguard(ep, tag, true)?);
+            } else {
+                log_warn!(
+                    "config/singbox",
+                    "skipping sing-box endpoint '{tag}' of currently unsupported type '{ty}'"
+                );
+                skipped_singbox_outbounds.push(format!("{tag} ({ty})"));
+            }
+        }
+    }
+
+    let empty_ob_arr = Vec::new();
+    let ob_arr = match root.get("outbounds") {
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| anyhow!("sing-box 'outbounds' must be an array"))?,
+        None if !outbounds.is_empty() => &empty_ob_arr,
+        None => bail!("sing-box config missing 'outbounds' array"),
+    };
     for (idx, ob_val) in ob_arr.iter().enumerate() {
         let ob = expect_object(ob_val, &format!("outbounds[{idx}]"))?;
         let ty = ob
@@ -1072,6 +1316,19 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     password,
                 });
             }
+            "wireguard" => {
+                if ob.contains_key("port") {
+                    bail!(
+                        "wireguard outbound '{tag}': field 'port' is not valid in sing-box (use 'server_port' or 'peers')"
+                    );
+                }
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_WIREGUARD_OUTBOUND_KEYS,
+                    &format!("wireguard outbound '{tag}'"),
+                )?;
+                outbounds.push(parse_singbox_wireguard(ob, tag, false)?);
+            }
             "direct" => {
                 reject_unknown_keys(
                     ob,
@@ -1118,14 +1375,14 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 skipped_singbox_outbounds.push(format!("{tag} ({other})"));
             }
             other => bail!(
-                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, direct, block, selector, urltest)"
+                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, wireguard, direct, block, selector, urltest)"
             ),
         }
     }
 
     if outbounds.is_empty() && !skipped_singbox_outbounds.is_empty() {
         bail!(
-            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, direct)",
+            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, wireguard, direct)",
             skipped_singbox_outbounds.join(", ")
         );
     }
@@ -1670,7 +1927,8 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
             OutboundConfig::Vless { tag, .. }
             | OutboundConfig::Vmess { tag, .. }
             | OutboundConfig::Trojan { tag, .. }
-            | OutboundConfig::Shadowsocks { tag, .. } => Some(tag.as_str()),
+            | OutboundConfig::Shadowsocks { tag, .. }
+            | OutboundConfig::WireGuard { tag, .. } => Some(tag.as_str()),
             _ => None,
         })
         .unwrap_or(cfg.route.final_outbound.as_str());
@@ -1892,6 +2150,38 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 obj.insert("server_port".into(), json!(port));
                 obj.insert("method".into(), Value::String(method.clone()));
                 obj.insert("password".into(), Value::String(password.clone()));
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::WireGuard {
+                tag,
+                server,
+                port,
+                private_key,
+                peer_public_key,
+                pre_shared_key,
+                reserved,
+                local_address,
+                mtu,
+                ..
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("wireguard".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("server".into(), Value::String(server.clone()));
+                obj.insert("server_port".into(), json!(port));
+                obj.insert("local_address".into(), json!(local_address));
+                obj.insert("private_key".into(), Value::String(private_key.clone()));
+                obj.insert(
+                    "peer_public_key".into(),
+                    Value::String(peer_public_key.clone()),
+                );
+                if let Some(psk) = pre_shared_key {
+                    obj.insert("pre_shared_key".into(), Value::String(psk.clone()));
+                }
+                if *reserved != [0, 0, 0] {
+                    obj.insert("reserved".into(), json!(reserved));
+                }
+                obj.insert("mtu".into(), json!(mtu));
                 outbounds_out.push(Value::Object(obj));
             }
             OutboundConfig::Direct { tag } => {
@@ -2355,6 +2645,76 @@ mod tests {
             &reparsed.outbounds[1],
             OutboundConfig::Shadowsocks { tag, server, port: 8388, method, .. }
             if tag == "ss-out" && server == "ss.example.com" && method == "2022-blake3-aes-128-gcm"
+        ));
+    }
+
+    #[test]
+    fn parses_wireguard_outbound_and_singbox_1_11_endpoint() {
+        let priv_b64 = "ERERERERERERERERERERERERERERERERERERERERERE=";
+        let pub_b64 = "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=";
+
+        // 1. Legacy/outbound format
+        let ob_json = format!(
+            r#"{{
+                "outbounds": [
+                    {{
+                        "type": "wireguard",
+                        "tag": "wg-out",
+                        "server": "wg.example.com",
+                        "server_port": 51820,
+                        "local_address": ["10.0.0.2/32", "fd00::2/128"],
+                        "private_key": "{priv_b64}",
+                        "peer_public_key": "{pub_b64}",
+                        "reserved": [1, 2, 3],
+                        "mtu": 1280
+                    }},
+                    {{ "type": "direct", "tag": "direct" }}
+                ],
+                "route": {{ "final": "wg-out" }}
+            }}"#
+        );
+        let cfg = parse_json_config(&ob_json).unwrap();
+        let emitted = to_singbox_json_pretty(&cfg).unwrap();
+        let reparsed = parse_json_config(&emitted).unwrap();
+        assert!(matches!(
+            &reparsed.outbounds[0],
+            OutboundConfig::WireGuard { tag, server, port: 51820, reserved: [1, 2, 3], mtu: 1280, .. }
+            if tag == "wg-out" && server == "wg.example.com"
+        ));
+
+        // 2. sing-box 1.11+ `endpoints` format
+        let ep_json = format!(
+            r#"{{
+                "endpoints": [
+                    {{
+                        "type": "wireguard",
+                        "tag": "wg-ep",
+                        "address": ["172.16.0.2/32"],
+                        "private_key": "{priv_b64}",
+                        "mtu": 1280,
+                        "peers": [
+                            {{
+                                "address": "warp.example.com",
+                                "port": 2408,
+                                "public_key": "{pub_b64}",
+                                "reserved": [9, 8, 7],
+                                "persistent_keepalive_interval": 25
+                            }}
+                        ]
+                    }}
+                ],
+                "outbounds": [
+                    {{ "type": "direct", "tag": "direct" }}
+                ],
+                "route": {{ "final": "wg-ep" }}
+            }}"#
+        );
+        let cfg2 = parse_json_config(&ep_json).unwrap();
+        assert_eq!(cfg2.route.final_outbound, "wg-ep");
+        assert!(matches!(
+            &cfg2.outbounds[0],
+            OutboundConfig::WireGuard { tag, server, port: 2408, reserved: [9, 8, 7], .. }
+            if tag == "wg-ep" && server == "warp.example.com"
         ));
     }
 }
