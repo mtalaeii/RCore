@@ -14,7 +14,7 @@ use base64::Engine;
 use blake2::digest::consts::U16;
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305, XNonce};
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use rand::Rng;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -34,7 +34,6 @@ pub const COOKIE_LIFETIME: Duration = Duration::from_secs(120);
 const REKEY_AFTER_MESSAGES: u64 = 1u64 << 60;
 const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1u64 << 13);
 
-type HmacBlake2s = Hmac<Blake2s256>;
 type Blake2sMac128 = Blake2sMac<U16>;
 
 pub fn decode_wg_key(s: &str, label: &str) -> Result<[u8; 32]> {
@@ -73,11 +72,31 @@ fn blake2s_mac16(key: &[u8], inputs: &[&[u8]]) -> [u8; 16] {
 }
 
 fn hmac_blake2s(key: &[u8], inputs: &[&[u8]]) -> [u8; 32] {
-    let mut m = <HmacBlake2s as Mac>::new_from_slice(key).expect("hmac accepts any key len");
-    for inp in inputs {
-        m.update(inp);
+    // RFC 2104 HMAC over BLAKE2s-256 (block size = 64 bytes, digest = 32 bytes).
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = blake2s_hash(&[key]);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
     }
-    m.finalize().into_bytes().into()
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Blake2s256::new();
+    inner.update(ipad);
+    for inp in inputs {
+        inner.update(inp);
+    }
+    let inner_hash: [u8; 32] = inner.finalize().into();
+
+    let mut outer = Blake2s256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 
 fn kdf1(key: &[u8; 32], input: &[u8]) -> [u8; 32] {
