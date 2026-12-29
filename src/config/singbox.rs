@@ -278,9 +278,69 @@ const ALLOWED_URLTEST_OUTBOUND_KEYS: &[&str] = &[
     "interrupt_exist_connections",
 ];
 
+const ALLOWED_TROJAN_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "password",
+    "network",
+    "tls",
+    "multiplex",
+    "transport",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
+const ALLOWED_SHADOWSOCKS_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "method",
+    "password",
+    "plugin",
+    "plugin_opts",
+    "network",
+    "udp_over_tcp",
+    "multiplex",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
 const KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS: &[&str] = &[
-    "shadowsocks",
-    "trojan",
     "wireguard",
     "hysteria",
     "hysteria2",
@@ -916,6 +976,102 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     transport,
                 });
             }
+            "trojan" => {
+                if ob.contains_key("port") {
+                    bail!(
+                        "trojan outbound '{tag}': field 'port' is not valid in sing-box (use 'server_port')"
+                    );
+                }
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_TROJAN_OUTBOUND_KEYS,
+                    &format!("trojan outbound '{tag}'"),
+                )?;
+                let server = ob
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("trojan outbound '{tag}' missing string 'server'"))?
+                    .to_string();
+                let port = ob
+                    .get("server_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .ok_or_else(|| {
+                        anyhow!("trojan outbound '{tag}' missing valid integer 'server_port'")
+                    })?;
+                let password = ob
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("trojan outbound '{tag}' missing string 'password'"))?
+                    .to_string();
+                let tls = parse_singbox_tls(ob.get("tls"), &tag)?;
+                let transport = parse_singbox_transport(ob.get("transport"), &tag)?;
+                outbounds.push(OutboundConfig::Trojan {
+                    tag,
+                    server,
+                    port,
+                    password,
+                    tls,
+                    transport,
+                });
+            }
+            "shadowsocks" => {
+                if ob.contains_key("port") {
+                    bail!(
+                        "shadowsocks outbound '{tag}': field 'port' is not valid in sing-box (use 'server_port')"
+                    );
+                }
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_SHADOWSOCKS_OUTBOUND_KEYS,
+                    &format!("shadowsocks outbound '{tag}'"),
+                )?;
+                let server = ob
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("shadowsocks outbound '{tag}' missing string 'server'"))?
+                    .to_string();
+                let port = ob
+                    .get("server_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .ok_or_else(|| {
+                        anyhow!("shadowsocks outbound '{tag}' missing valid integer 'server_port'")
+                    })?;
+                let method = ob
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("shadowsocks outbound '{tag}' missing string 'method'"))?
+                    .to_string();
+                let password = ob
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        anyhow!("shadowsocks outbound '{tag}' missing string 'password'")
+                    })?
+                    .to_string();
+                if let Some(plugin) = ob
+                    .get("plugin")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    bail!(
+                        "shadowsocks outbound '{tag}': SIP003 plugin '{plugin}' is not supported"
+                    );
+                }
+                // Validate method/key early so config errors surface immediately.
+                let parsed_method = crate::outbound::shadowsocks::SsMethod::parse(&method)
+                    .with_context(|| format!("shadowsocks outbound '{tag}'"))?;
+                let _ = crate::outbound::shadowsocks::SsKeys::derive(parsed_method, &password)
+                    .with_context(|| format!("shadowsocks outbound '{tag}'"))?;
+                outbounds.push(OutboundConfig::Shadowsocks {
+                    tag,
+                    server,
+                    port,
+                    method: parsed_method.canonical_name().to_string(),
+                    password,
+                });
+            }
             "direct" => {
                 reject_unknown_keys(
                     ob,
@@ -962,14 +1118,14 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 skipped_singbox_outbounds.push(format!("{tag} ({other})"));
             }
             other => bail!(
-                "unsupported outbound type '{other}' (currently supported: vmess, vless, direct, block, selector, urltest)"
+                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, direct, block, selector, urltest)"
             ),
         }
     }
 
     if outbounds.is_empty() && !skipped_singbox_outbounds.is_empty() {
         bail!(
-            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, direct)",
+            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, direct)",
             skipped_singbox_outbounds.join(", ")
         );
     }
@@ -1511,9 +1667,10 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
         .outbounds
         .iter()
         .find_map(|o| match o {
-            OutboundConfig::Vless { tag, .. } | OutboundConfig::Vmess { tag, .. } => {
-                Some(tag.as_str())
-            }
+            OutboundConfig::Vless { tag, .. }
+            | OutboundConfig::Vmess { tag, .. }
+            | OutboundConfig::Trojan { tag, .. }
+            | OutboundConfig::Shadowsocks { tag, .. } => Some(tag.as_str()),
             _ => None,
         })
         .unwrap_or(cfg.route.final_outbound.as_str());
@@ -1697,6 +1854,44 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 if let Some(tr) = to_singbox_transport(transport) {
                     obj.insert("transport".into(), tr);
                 }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Trojan {
+                tag,
+                server,
+                port,
+                password,
+                tls,
+                transport,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("trojan".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("server".into(), Value::String(server.clone()));
+                obj.insert("server_port".into(), json!(port));
+                obj.insert("password".into(), Value::String(password.clone()));
+                if let Some(t) = to_singbox_tls(tls) {
+                    obj.insert("tls".into(), t);
+                }
+                if let Some(tr) = to_singbox_transport(transport) {
+                    obj.insert("transport".into(), tr);
+                }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Shadowsocks {
+                tag,
+                server,
+                port,
+                method,
+                password,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("shadowsocks".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("server".into(), Value::String(server.clone()));
+                obj.insert("server_port".into(), json!(port));
+                obj.insert("method".into(), Value::String(method.clone()));
+                obj.insert("password".into(), Value::String(password.clone()));
                 outbounds_out.push(Value::Object(obj));
             }
             OutboundConfig::Direct { tag } => {
@@ -2114,5 +2309,52 @@ mod tests {
         assert_eq!(cfg.route.final_outbound, "node-2");
         assert_eq!(cfg.route.rules.len(), 1);
         assert_eq!(cfg.route.rules[0].outbound, "node-1");
+    }
+
+    #[test]
+    fn roundtrips_trojan_and_shadowsocks_singbox_json() {
+        let json = r#"{
+            "outbounds": [
+                {
+                    "type": "trojan",
+                    "tag": "tr-out",
+                    "server": "trojan.example.com",
+                    "server_port": 443,
+                    "password": "secret-password",
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "cdn.example.com"
+                    },
+                    "transport": {
+                        "type": "ws",
+                        "path": "/trojan"
+                    }
+                },
+                {
+                    "type": "shadowsocks",
+                    "tag": "ss-out",
+                    "server": "ss.example.com",
+                    "server_port": 8388,
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": "EREREREREREREREREREREQ=="
+                },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "tr-out" }
+        }"#;
+
+        let cfg = parse_json_config(json).unwrap();
+        let emitted = to_singbox_json_pretty(&cfg).unwrap();
+        let reparsed = parse_json_config(&emitted).unwrap();
+        assert!(matches!(
+            &reparsed.outbounds[0],
+            OutboundConfig::Trojan { tag, server, port: 443, password, .. }
+            if tag == "tr-out" && server == "trojan.example.com" && password == "secret-password"
+        ));
+        assert!(matches!(
+            &reparsed.outbounds[1],
+            OutboundConfig::Shadowsocks { tag, server, port: 8388, method, .. }
+            if tag == "ss-out" && server == "ss.example.com" && method == "2022-blake3-aes-128-gcm"
+        ));
     }
 }

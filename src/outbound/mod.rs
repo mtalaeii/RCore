@@ -2,6 +2,8 @@
 
 pub mod block;
 pub mod direct;
+pub mod shadowsocks;
+pub mod trojan;
 pub mod vless;
 pub mod vmess;
 
@@ -101,6 +103,43 @@ pub async fn build_one(
                 transport.clone(),
                 bind_iface,
             )))
+        }
+        OutboundConfig::Trojan {
+            tag,
+            server,
+            port,
+            password,
+            tls,
+            transport,
+        } => {
+            let addr = resolve_server(server, *port, bypass_ips).await?;
+            Ok(Arc::new(trojan::TrojanOutbound::new(
+                tag.clone(),
+                addr,
+                server.clone(),
+                password,
+                tls.clone(),
+                transport.clone(),
+                bind_iface,
+            )))
+        }
+        OutboundConfig::Shadowsocks {
+            tag,
+            server,
+            port,
+            method,
+            password,
+        } => {
+            let addr = resolve_server(server, *port, bypass_ips).await?;
+            let ob = shadowsocks::ShadowsocksOutbound::new(
+                tag.clone(),
+                addr,
+                method,
+                password,
+                bind_iface,
+            )
+            .with_context(|| format!("shadowsocks outbound '{tag}'"))?;
+            Ok(Arc::new(ob))
         }
     }
 }

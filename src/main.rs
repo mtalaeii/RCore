@@ -27,7 +27,7 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
     after_help = "\
 Examples:
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
@@ -52,7 +52,7 @@ Examples:
   rcore all        -c \"https://sub.example.com/token\" --sub-node 1"
 )]
 struct Cli {
-    /// Config source: `vless://` or `vmess://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
+    /// Config source: `vless://`, `vmess://`, `trojan://`, or `ss://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
     #[arg(
         short = 'c',
         long = "config",
@@ -223,7 +223,7 @@ async fn load_proxy_link(
     sub_opts: &SubscriptionOptions,
 ) -> Result<ProxyLink> {
     let raw = arg.context(
-        "no config given: use -c \"vless://...\", -c \"vmess://...\", -c \"https://sub...\", -c '{...}', -c links.txt, -c config.json, or RCORE_LINK",
+        "no config given: use -c \"vless://...\", -c \"vmess://...\", -c \"trojan://...\", -c \"ss://...\", -c \"https://sub...\", -c '{...}', -c links.txt, -c config.json, or RCORE_LINK",
     )?;
     let trimmed = raw.trim();
     if ProxyLink::is_share_link(trimmed) {
@@ -240,11 +240,11 @@ async fn load_proxy_link(
                 return Ok(link);
             }
         }
-        anyhow::bail!("no vless or vmess outbound found in inline sing-box JSON config");
+        anyhow::bail!("no supported proxy outbound (vless/vmess/trojan/shadowsocks) found in inline sing-box JSON config");
     }
     let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let text = std::fs::read_to_string(path_str)
-        .with_context(|| format!("reading {path_str} (or pass a vless:// / vmess:// link, subscription URL, or sing-box JSON)"))?;
+        .with_context(|| format!("reading {path_str} (or pass a vless:// / vmess:// / trojan:// / ss:// link, subscription URL, or sing-box JSON)"))?;
     if text.trim_start().starts_with('{') {
         let core = config::parse_json_config(&text)
             .with_context(|| format!("parsing sing-box JSON config {path_str}"))?;
@@ -253,10 +253,10 @@ async fn load_proxy_link(
                 return Ok(link);
             }
         }
-        anyhow::bail!("no vless or vmess outbound found in sing-box JSON config {path_str}");
+        anyhow::bail!("no supported proxy outbound (vless/vmess/trojan/shadowsocks) found in sing-box JSON config {path_str}");
     }
     let link = first_link_in_text(&text)
-        .with_context(|| format!("no vless:// or vmess:// link found in {path_str}"))?;
+        .with_context(|| format!("no supported share link (vless/vmess/trojan/ss) found in {path_str}"))?;
     ProxyLink::parse(&link)
 }
 
@@ -344,7 +344,7 @@ async fn load_core_config(
     auto_route: bool,
 ) -> Result<CoreConfig> {
     let source = source.context(
-        "no config given: use `-c \"vless://...\"`, `-c \"vmess://...\"`, `-c \"https://sub...\"`, `-c '{...}'`, `-c links.txt`, or `-c config.json`",
+        "no config given: use `-c \"vless://...\"`, `-c \"vmess://...\"`, `-c \"trojan://...\"`, `-c \"ss://...\"`, `-c \"https://sub...\"`, `-c '{...}'`, `-c links.txt`, or `-c config.json`",
     )?;
     let trimmed = source.trim();
 
@@ -401,7 +401,7 @@ async fn load_core_config(
     }
 
     let raw_link = first_link_in_text(&text)
-        .with_context(|| format!("no vless://, vmess://, or sing-box JSON config found in '{}'", path.display()))?;
+        .with_context(|| format!("no vless://, vmess://, trojan://, ss://, or sing-box JSON config found in '{}'", path.display()))?;
     default_inbounds(&mut socks, &mut http);
     let link = ProxyLink::parse(&raw_link)?;
     CoreConfig::from_proxy_link(&link, socks, http, mixed, tun, tun_name, auto_route)

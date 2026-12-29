@@ -1,7 +1,7 @@
 //! 100% pure-Rust subscription URL fetcher & parser.
 //!
 //! Supports `http://` and `https://` subscription URLs returning either:
-//! - Base64-encoded or plain-text `vless://` / `vmess://` share-link lists (typical `xray` header)
+//! - Base64-encoded or plain-text `vless://` / `vmess://` / `trojan://` / `ss://` share-link lists (typical `xray` header)
 //! - Full `sing-box` JSON configurations (typical `sing-box` header)
 //!
 //! Sends the `xray` `User-Agent` header by default, with optional `--sub-header`
@@ -34,8 +34,6 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 const OTHER_PROXY_SCHEMES: &[&str] = &[
-    "trojan://",
-    "ss://",
     "ssr://",
     "hy2://",
     "hysteria://",
@@ -250,6 +248,22 @@ fn link_summary_parts(link: &ProxyLink) -> (&'static str, String, String, u16, S
                 c.network.clone()
             },
         ),
+        ProxyLink::Trojan(c) => (
+            "trojan",
+            c.name.clone(),
+            c.address.clone(),
+            c.port,
+            c.security.clone(),
+            c.network.clone(),
+        ),
+        ProxyLink::Shadowsocks(c) => (
+            "ss",
+            c.name.clone(),
+            c.address.clone(),
+            c.port,
+            c.method.clone(),
+            "tcp+udp".into(),
+        ),
     }
 }
 
@@ -326,12 +340,14 @@ impl SubscriptionResult {
                         .iter()
                         .filter_map(|o| match o {
                             OutboundConfig::Vless { tag, .. }
-                            | OutboundConfig::Vmess { tag, .. } => Some(tag.clone()),
+                            | OutboundConfig::Vmess { tag, .. }
+                            | OutboundConfig::Trojan { tag, .. }
+                            | OutboundConfig::Shadowsocks { tag, .. } => Some(tag.clone()),
                             _ => None,
                         })
                         .collect();
                     if proxy_tags.is_empty() {
-                        bail!("sing-box subscription contains no vless/vmess outbounds");
+                        bail!("sing-box subscription contains no supported proxy outbounds (vless/vmess/trojan/shadowsocks)");
                     }
                     let chosen = if let Ok(idx) = sel.parse::<usize>() {
                         if idx >= 1 && idx <= proxy_tags.len() {
@@ -527,7 +543,7 @@ pub fn parse_subscription_body(body: &str) -> Result<(SubscriptionPayload, usize
             }
             if b64_skipped > 0 {
                 bail!(
-                    "subscription decoded {b64_skipped} link(s), but none are supported vless:// or vmess:// links (supported: vless, vmess, or sing-box JSON)"
+                    "subscription decoded {b64_skipped} link(s), but none are supported vless://, vmess://, trojan://, or ss:// links (or sing-box JSON)"
                 );
             }
         }
@@ -535,12 +551,12 @@ pub fn parse_subscription_body(body: &str) -> Result<(SubscriptionPayload, usize
 
     if plain_skipped > 0 {
         bail!(
-            "subscription returned {plain_skipped} link(s), but none are supported vless:// or vmess:// links (supported: vless, vmess, or sing-box JSON)"
+            "subscription returned {plain_skipped} link(s), but none are supported vless://, vmess://, trojan://, or ss:// links (or sing-box JSON)"
         );
     }
 
     bail!(
-        "subscription body is neither valid sing-box JSON nor a plain/base64 vless:// / vmess:// list (hint: try --sub-header xray or --sub-header sing-box)"
+        "subscription body is neither valid sing-box JSON nor a plain/base64 share-link list (hint: try --sub-header xray or --sub-header sing-box)"
     )
 }
 
@@ -856,7 +872,9 @@ mod tests {
 
     #[test]
     fn parses_base64_and_plain_subscription_bodies_and_selects_nodes() {
-        let plain = format!("{VLESS_A}\ntrojan://pass@t.example.com:443#Skipped\n{VLESS_B}\n");
+        let trojan = "trojan://pass@t.example.com:443?sni=t.example.com#TrojanNode";
+        let ss = "ss://2022-blake3-aes-128-gcm:EREREREREREREREREREREQ%3D%3D@s.example.com:8388#SSNode";
+        let plain = format!("{VLESS_A}\nhy2://pass@h.example.com:443#Skipped\n{VLESS_B}\n{trojan}\n{ss}\n");
         let encoded = STANDARD.encode(plain.as_bytes());
 
         let (payload, skipped) = parse_subscription_body(&encoded).unwrap();
@@ -876,6 +894,8 @@ mod tests {
         assert_eq!(res.select_link(None).unwrap().name(), "Germany");
         assert_eq!(res.select_link(Some("2")).unwrap().name(), "Finland");
         assert_eq!(res.select_link(Some("fin")).unwrap().name(), "Finland");
+        assert_eq!(res.select_link(Some("3")).unwrap().name(), "TrojanNode");
+        assert_eq!(res.select_link(Some("4")).unwrap().name(), "SSNode");
         assert!(res.select_link(Some("99")).is_err());
     }
 

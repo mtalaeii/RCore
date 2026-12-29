@@ -143,6 +143,23 @@ pub enum OutboundConfig {
         #[serde(default)]
         transport: TransportConfig,
     },
+    Trojan {
+        tag: String,
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default)]
+        tls: SecurityConfig,
+        #[serde(default)]
+        transport: TransportConfig,
+    },
+    Shadowsocks {
+        tag: String,
+        server: String,
+        port: u16,
+        method: String,
+        password: String,
+    },
     Direct {
         tag: String,
     },
@@ -156,6 +173,8 @@ impl OutboundConfig {
         match self {
             Self::Vmess { tag, .. }
             | Self::Vless { tag, .. }
+            | Self::Trojan { tag, .. }
+            | Self::Shadowsocks { tag, .. }
             | Self::Direct { tag }
             | Self::Block { tag } => tag,
         }
@@ -209,8 +228,8 @@ pub struct RouteRule {
 }
 
 impl CoreConfig {
-    /// Build a complete `CoreConfig` from any supported share link (`vmess://` or `vless://`)
-    /// + CLI inbound choices.
+    /// Build a complete `CoreConfig` from any supported share link
+    /// (`vmess://`, `vless://`, `trojan://`, or `ss://`) + CLI inbound choices.
     pub fn from_proxy_link(
         link: &ProxyLink,
         socks: Option<SocketAddr>,

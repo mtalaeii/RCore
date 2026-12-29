@@ -18,7 +18,7 @@ src/
   config/
     mod.rs                   CoreConfig (internal model + builder from share links)
     singbox.rs               Strict sing-box (1.11/1.12+) JSON parser & serializer (gen-config output + file/inline input)
-    share_link.rs            Unified `vless://` + `vmess://` share-link parser
+    share_link.rs            Unified `vless://` + `vmess://` + `trojan://` + `ss://` share-link parser
     subscription.rs          Pure-Rust HTTP(S) subscription fetcher & parser (base64/plain links + sing-box JSON, `xray`/`sing-box`/custom headers)
     vmess_link.rs            `vmess://` v2rayN JSON parser
   transport/
@@ -36,6 +36,8 @@ src/
     vless/vision.rs          Pure-Rust XTLS-RPRX-Vision padding/unpadding + direct copy
     vmess/mod.rs             Native VMess AEAD TCP (`0x01`) + UDP (`0x02`) outbound (uses shared transports!)
     vmess/kdf.rs             VMess nested-HMAC KDF
+    trojan.rs                Native Trojan TCP (`0x01`) + UDP (`0x03`) outbound (uses shared transports!)
+    shadowsocks.rs           Native Shadowsocks Classic AEAD + Shadowsocks 2022 (SIP022 BLAKE3 + EIH) TCP & UDP outbound
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache
@@ -82,7 +84,9 @@ src/
 - [x] Full Windows CLI + Wintun TUN + IP Helper API routing + UAC auto-elevation + native ICMP ping (`IcmpSendEcho`)
 - [x] Linux TUN auto-elevation (`sudo` password, falling back to `su` root password when sudo is unavailable)
 - [x] Pure-Rust subscription URL support (`-c "https://..."`, `rcore sub`, `--sub-header xray|sing-box|<custom>`, `--sub-node`)
-- [ ] More protocols: Trojan, Shadowsocks, WireGuard, Hysteria2
+- [x] Native Trojan TCP + UDP outbound (`trojan://` + `sing-box` JSON + shared TLS/REALITY/WS/HTTPUpgrade/gRPC transports)
+- [x] Native Shadowsocks Classic AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) + Shadowsocks 2022 (`2022-blake3-*` + EIH) TCP & UDP outbound (`ss://` SIP002/legacy/2022 + `sing-box` JSON)
+- [ ] More protocols: Hysteria2, WireGuard
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output
 - [ ] Desktop GUI package (`rcore-gui` in Rust + Iced, tiny RAM, selectable `rcore` [recommended] / `sing-box` / `xray` cores)
