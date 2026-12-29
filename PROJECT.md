@@ -41,9 +41,17 @@ src/
     wireguard/
       noise.rs               100% pure-Rust WireGuard Noise_IKpsk2 handshake, cookie reply, ChaCha20-Poly1305 transport & replay window
       mod.rs                 Userspace `smoltcp` L3/L4 TCP+UDP stack & anti-poisoning in-tunnel DNS over WireGuard (no root/kernel module needed)
-    hysteria2/
-      protocol.rs            Pure-Rust QUIC varints, Salamander BLAKE2b-256 obfuscation, H3 `/auth` QPACK+Huffman, TCP `0x401`, UDP fragmentation
-      mod.rs                 Native QUIC (`quinn` + `rustls`) Hysteria2 TCP & UDP outbound with Salamander `AsyncUdpSocket` & TUN loop pinning
+  hysteria2/
+    protocol.rs              Pure-Rust QUIC varints, Salamander BLAKE2b-256 obfuscation, H3 `/auth` QPACK+Huffman, TCP `0x401`, UDP fragmentation
+    mod.rs                   Native QUIC (`quinn` + `rustls`) Hysteria2 TCP & UDP outbound with Salamander `AsyncUdpSocket` & TUN loop pinning
+
+gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.13 + tiny-skia, zero GUI deps in `rcore` CLI)
+  Cargo.toml                 Independent `rcore-gui` package manifest
+  src/
+    main.rs                  Throne + v2rayN + NekoRay desktop UI (Profiles, Routing/Inbound, Core Manager, Logs, System TUN + System Proxy HTTP/SOCKS5/Both)
+    profile.rs               Persistent state, share-link parser (all 6 protocols), sing-box JSON & Xray JSON generators
+    core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), live log ring buffer, real-delay/tcping probes
+    sysproxy.rs              Cross-platform OS System Proxy (Windows WinINet Registry + Linux GNOME/KDE) with selectable HTTP / SOCKS5 / Both modes
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache
@@ -96,7 +104,7 @@ src/
 - [x] Native Hysteria2 outbound (pure-Rust `quinn` QUIC + HTTP/3 `/auth` status `233` + Salamander BLAKE2b-256 obfs + TCP `0x401` + fragmented UDP datagrams + `hy2://`/`hysteria2://` + `sing-box` JSON)
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output
-- [ ] Desktop GUI package (`rcore-gui` in Rust + Iced, tiny RAM, selectable `rcore` [recommended] / `sing-box` / `xray` cores)
+- [x] Desktop GUI package (`rcore-gui` in Rust + Iced `tiny-skia`, tiny RAM, Throne+v2rayN+NekoRay UI, System TUN + selectable HTTP/SOCKS5/Both System Proxy, selectable `rcore` [recommended] / `sing-box` / `xray` cores)
 
 ## Usage
 ```bash

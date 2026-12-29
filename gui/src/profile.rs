@@ -1,0 +1,1227 @@
+//! Persistent GUI state, profile/subscription models, share-link parsing,
+//! and multi-core config generators (`sing-box` JSON for `rcore` & `sing-box`,
+//! plus Xray JSON for `xray-core`).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CoreEngine {
+    #[default]
+    Rcore,
+    SingBox,
+    Xray,
+}
+
+impl CoreEngine {
+    pub const ALL: [CoreEngine; 3] = [CoreEngine::Rcore, CoreEngine::SingBox, CoreEngine::Xray];
+
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::Rcore => "rcore",
+            Self::SingBox => "sing-box",
+            Self::Xray => "xray",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Rcore => "rcore (Recommended)",
+            Self::SingBox => "sing-box",
+            Self::Xray => "xray",
+        }
+    }
+}
+
+impl fmt::Display for CoreEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.short_label())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RoutingMode {
+    #[default]
+    RuleBypassIran,
+    RuleBypassLan,
+    Global,
+    Direct,
+}
+
+impl RoutingMode {
+    pub const ALL: [RoutingMode; 4] = [
+        RoutingMode::RuleBypassIran,
+        RoutingMode::RuleBypassLan,
+        RoutingMode::Global,
+        RoutingMode::Direct,
+    ];
+}
+
+impl fmt::Display for RoutingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RuleBypassIran => f.write_str("Rule: Bypass Iran (GeoIP+GeoSite)"),
+            Self::RuleBypassLan => f.write_str("Rule: Bypass LAN only"),
+            Self::Global => f.write_str("Global Proxy"),
+            Self::Direct => f.write_str("Direct (Bypass All)"),
+        }
+    }
+}
+
+/// Selectable OS System Proxy mode: HTTP only, SOCKS5 only, or Both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SystemProxyMode {
+    #[default]
+    Http,
+    Socks5,
+    Both,
+}
+
+impl SystemProxyMode {
+    pub const ALL: [SystemProxyMode; 3] = [
+        SystemProxyMode::Http,
+        SystemProxyMode::Socks5,
+        SystemProxyMode::Both,
+    ];
+}
+
+impl fmt::Display for SystemProxyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http => f.write_str("HTTP Proxy"),
+            Self::Socks5 => f.write_str("SOCKS5 Proxy"),
+            Self::Both => f.write_str("HTTP + SOCKS5"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppTheme {
+    #[default]
+    TokyoNight,
+    Dark,
+    Light,
+}
+
+impl AppTheme {
+    pub const ALL: [AppTheme; 3] = [AppTheme::TokyoNight, AppTheme::Dark, AppTheme::Light];
+}
+
+impl fmt::Display for AppTheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TokyoNight => f.write_str("Tokyo Night"),
+            Self::Dark => f.write_str("Dark"),
+            Self::Light => f.write_str("Light"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: u64,
+    pub name: String,
+    pub group: String,
+    pub protocol: String,
+    pub address: String,
+    pub port: u16,
+    /// Raw share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`)
+    /// OR raw `sing-box` JSON object string.
+    pub raw: String,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubscriptionItem {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_sub_header")]
+    pub header: String,
+}
+
+fn default_sub_header() -> String {
+    "xray".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiSettings {
+    #[serde(default)]
+    pub core: CoreEngine,
+    #[serde(default)]
+    pub rcore_path: String,
+    #[serde(default)]
+    pub singbox_path: String,
+    #[serde(default)]
+    pub xray_path: String,
+    #[serde(default = "default_socks_port")]
+    pub socks_port: u16,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub system_tun: bool,
+    #[serde(default)]
+    pub system_proxy: bool,
+    #[serde(default)]
+    pub system_proxy_mode: SystemProxyMode,
+    #[serde(default)]
+    pub routing_mode: RoutingMode,
+    #[serde(default)]
+    pub custom_direct_domains: String,
+    #[serde(default)]
+    pub custom_proxy_domains: String,
+    #[serde(default)]
+    pub custom_block_domains: String,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default)]
+    pub theme: AppTheme,
+}
+
+fn default_socks_port() -> u16 {
+    1080
+}
+fn default_http_port() -> u16 {
+    8080
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+
+impl Default for GuiSettings {
+    fn default() -> Self {
+        Self {
+            core: CoreEngine::Rcore,
+            rcore_path: String::new(),
+            singbox_path: String::new(),
+            xray_path: String::new(),
+            socks_port: default_socks_port(),
+            http_port: default_http_port(),
+            allow_lan: false,
+            system_tun: false,
+            system_proxy: false,
+            system_proxy_mode: SystemProxyMode::Http,
+            routing_mode: RoutingMode::RuleBypassIran,
+            custom_direct_domains: String::new(),
+            custom_proxy_domains: String::new(),
+            custom_block_domains: String::new(),
+            log_level: default_log_level(),
+            theme: AppTheme::TokyoNight,
+        }
+    }
+}
+
+impl GuiSettings {
+    pub fn listen_host(&self) -> &'static str {
+        if self.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }
+    }
+
+    pub fn custom_path_for(&self, engine: CoreEngine) -> &str {
+        match engine {
+            CoreEngine::Rcore => &self.rcore_path,
+            CoreEngine::SingBox => &self.singbox_path,
+            CoreEngine::Xray => &self.xray_path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedState {
+    #[serde(default)]
+    pub settings: GuiSettings,
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionItem>,
+    #[serde(default)]
+    pub selected_profile_id: Option<u64>,
+    #[serde(default = "default_next_id")]
+    pub next_id: u64,
+}
+
+fn default_next_id() -> u64 {
+    1
+}
+
+pub fn app_config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("rcore-gui");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("rcore-gui");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config").join("rcore-gui");
+        }
+    }
+    std::env::temp_dir().join("rcore-gui")
+}
+
+pub fn state_file_path() -> PathBuf {
+    app_config_dir().join("state.json")
+}
+
+pub fn runtime_config_path(engine: CoreEngine) -> PathBuf {
+    app_config_dir().join(format!("runtime-{}.json", engine.binary_name()))
+}
+
+impl PersistedState {
+    pub fn load() -> Self {
+        let path = state_file_path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = app_config_dir();
+        fs::create_dir_all(&dir)?;
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(state_file_path(), json)?;
+        Ok(())
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn decode_b64_utf8(s: &str) -> Result<String> {
+    let compact: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .context("invalid Base64")?;
+    String::from_utf8(bytes).context("Base64 is not UTF-8")
+}
+
+/// Parse one share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`)
+/// OR a raw `sing-box` JSON object into a `Profile`.
+pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty profile input");
+    }
+
+    // Raw sing-box JSON config
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).context("invalid JSON config")?;
+        let (proto, addr, port, tag) = extract_first_outbound_meta(&v)
+            .unwrap_or_else(|| ("json".into(), "custom".into(), 0, "Custom JSON".into()));
+        return Ok(Profile {
+            id,
+            name: tag,
+            group: group.into(),
+            protocol: proto,
+            address: addr,
+            port,
+            raw: trimmed.to_string(),
+            latency_ms: None,
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("vmess://") {
+        let json_str = decode_b64_utf8(rest).context("decoding vmess:// base64")?;
+        let v: Value = serde_json::from_str(&json_str).context("parsing vmess:// JSON")?;
+        let addr = v.get("add").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let port = v
+            .get("port")
+            .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(443) as u16;
+        let name = v
+            .get("ps")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("{addr}:{port}"));
+        if addr.is_empty() {
+            bail!("vmess:// missing address");
+        }
+        return Ok(Profile {
+            id,
+            name,
+            group: group.into(),
+            protocol: "VMess".into(),
+            address: addr,
+            port,
+            raw: trimmed.to_string(),
+            latency_ms: None,
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("ss://") {
+        let (no_frag, frag) = match rest.split_once('#') {
+            Some((a, b)) => (a, Some(percent_decode(b))),
+            None => (rest, None),
+        };
+        let main_part = no_frag.split('?').next().unwrap_or(no_frag);
+        let host_port = if let Some((_, hp)) = main_part.rsplit_once('@') {
+            hp.trim_end_matches('/').to_string()
+        } else {
+            let dec = decode_b64_utf8(main_part.trim_end_matches('/'))?;
+            dec.rsplit_once('@')
+                .map(|(_, hp)| hp.to_string())
+                .ok_or_else(|| anyhow!("legacy ss:// missing '@'"))?
+        };
+        let (addr, port) = split_host_port(&host_port)?;
+        let name = frag
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{addr}:{port}"));
+        return Ok(Profile {
+            id,
+            name,
+            group: group.into(),
+            protocol: "SS".into(),
+            address: addr,
+            port,
+            raw: trimmed.to_string(),
+            latency_ms: None,
+        });
+    }
+
+    let (proto_label, norm_url, default_port) = if trimmed.starts_with("vless://") {
+        ("VLESS", trimmed.to_string(), 443u16)
+    } else if trimmed.starts_with("trojan://") {
+        ("Trojan", trimmed.to_string(), 443u16)
+    } else if let Some(rest) = trimmed.strip_prefix("wg://") {
+        ("WireGuard", format!("wireguard://{rest}"), 51820u16)
+    } else if trimmed.starts_with("wireguard://") {
+        ("WireGuard", trimmed.to_string(), 51820u16)
+    } else if let Some(rest) = trimmed.strip_prefix("hy2://") {
+        ("Hysteria2", format!("hysteria2://{rest}"), 443u16)
+    } else if trimmed.starts_with("hysteria2://") {
+        ("Hysteria2", trimmed.to_string(), 443u16)
+    } else {
+        bail!("unsupported link format (supported: vless://, vmess://, trojan://, ss://, wg://, hy2://, or sing-box JSON)");
+    };
+
+    let u = Url::parse(&norm_url).with_context(|| format!("invalid {proto_label} URI"))?;
+    let addr = u
+        .host_str()
+        .ok_or_else(|| anyhow!("{proto_label} URI missing host"))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string();
+    let port = u.port().unwrap_or(default_port);
+    let name = u
+        .fragment()
+        .map(percent_decode)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{addr}:{port}"));
+
+    Ok(Profile {
+        id,
+        name,
+        group: group.into(),
+        protocol: proto_label.into(),
+        address: addr,
+        port,
+        raw: trimmed.to_string(),
+        latency_ms: None,
+    })
+}
+
+fn split_host_port(authority: &str) -> Result<(String, u16)> {
+    let authority = authority.trim().trim_end_matches('/');
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("invalid IPv6 host"))?;
+        let p: u16 = tail
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("missing port"))?
+            .parse()?;
+        return Ok((h.to_string(), p));
+    }
+    let (h, p_str) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("missing host:port"))?;
+    Ok((h.to_string(), p_str.parse()?))
+}
+
+fn extract_first_outbound_meta(v: &Value) -> Option<(String, String, u16, String)> {
+    let list = v
+        .get("outbounds")
+        .and_then(|x| x.as_array())
+        .or_else(|| v.get("endpoints").and_then(|x| x.as_array()))?;
+    for ob in list {
+        let ty = ob.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(ty, "direct" | "block" | "dns" | "selector" | "urltest") {
+            continue;
+        }
+        let server = ob
+            .get("server")
+            .and_then(|x| x.as_str())
+            .unwrap_or("custom")
+            .to_string();
+        let port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+        let tag = ob
+            .get("tag")
+            .and_then(|x| x.as_str())
+            .unwrap_or(ty)
+            .to_string();
+        return Some((ty.to_uppercase(), server, port, tag));
+    }
+    None
+}
+
+/// Parse multi-line text (or base64-encoded subscription text) into a list of profiles.
+pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Profile> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        let id = *next_id;
+        if let Ok(p) = parse_profile_input(trimmed, group, id) {
+            *next_id += 1;
+            return vec![p];
+        }
+    }
+
+    let mut out = extract_profiles_from_lines(trimmed, group, next_id);
+    if out.is_empty() {
+        if let Ok(decoded) = decode_b64_utf8(trimmed) {
+            out = extract_profiles_from_lines(&decoded, group, next_id);
+        }
+    }
+    out
+}
+
+fn extract_profiles_from_lines(text: &str, group: &str, next_id: &mut u64) -> Vec<Profile> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Ok(p) = parse_profile_input(l, group, *next_id) {
+            *next_id += 1;
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn split_csv_lines(s: &str) -> Vec<String> {
+    s.split(|c| c == ',' || c == '\n' || c == ';')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Build a `sing-box` 1.11/1.12+ JSON outbound object from a share link (for both `rcore` and `sing-box`).
+pub fn share_link_to_singbox_outbound(raw: &str) -> Result<Value> {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("vmess://") {
+        let js = decode_b64_utf8(rest)?;
+        let v: Value = serde_json::from_str(&js)?;
+        let server = v.get("add").and_then(|x| x.as_str()).unwrap_or("");
+        let port = v
+            .get("port")
+            .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(443);
+        let uuid = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let security = v.get("scy").and_then(|x| x.as_str()).unwrap_or("auto");
+        let net = v.get("net").and_then(|x| x.as_str()).unwrap_or("tcp");
+        let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
+        let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let tls = v.get("tls").and_then(|x| x.as_str()).unwrap_or("");
+        let sni = v.get("sni").and_then(|x| x.as_str()).unwrap_or(host);
+
+        let mut obj = Map::new();
+        obj.insert("type".into(), json!("vmess"));
+        obj.insert("tag".into(), json!("proxy"));
+        obj.insert("server".into(), json!(server));
+        obj.insert("server_port".into(), json!(port));
+        obj.insert("uuid".into(), json!(uuid));
+        obj.insert("security".into(), json!(if security == "auto" { "aes-128-gcm" } else { security }));
+        obj.insert("alter_id".into(), json!(0));
+        if tls == "tls" {
+            let mut tmap = Map::new();
+            tmap.insert("enabled".into(), json!(true));
+            if !sni.is_empty() {
+                tmap.insert("server_name".into(), json!(sni));
+            }
+            obj.insert("tls".into(), Value::Object(tmap));
+        }
+        if let Some(tr) = build_singbox_transport(net, host, path, path) {
+            obj.insert("transport".into(), tr);
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    if let Some(rest) = t.strip_prefix("ss://") {
+        let no_frag = rest.split('#').next().unwrap_or(rest);
+        let main_part = no_frag.split('?').next().unwrap_or(no_frag);
+        let (method, password, server, port) = if let Some((ui, hp)) = main_part.rsplit_once('@') {
+            let (m, p) = if let Some((l, r)) = ui.split_once(':') {
+                if l.contains("gcm") || l.contains("poly1305") {
+                    (l.to_string(), percent_decode(r))
+                } else {
+                    let dec = decode_b64_utf8(&percent_decode(ui))?;
+                    let (dm, dp) = dec.split_once(':').ok_or_else(|| anyhow!("bad ss userinfo"))?;
+                    (dm.to_string(), dp.to_string())
+                }
+            } else {
+                let dec = decode_b64_utf8(&percent_decode(ui))?;
+                let (dm, dp) = dec.split_once(':').ok_or_else(|| anyhow!("bad ss userinfo"))?;
+                (dm.to_string(), dp.to_string())
+            };
+            let (h, pt) = split_host_port(hp)?;
+            (m, p, h, pt)
+        } else {
+            let dec = decode_b64_utf8(main_part.trim_end_matches('/'))?;
+            let (ui, hp) = dec.rsplit_once('@').ok_or_else(|| anyhow!("bad legacy ss"))?;
+            let (m, p) = ui.split_once(':').ok_or_else(|| anyhow!("bad legacy ss"))?;
+            let (h, pt) = split_host_port(hp)?;
+            (m.to_string(), p.to_string(), h, pt)
+        };
+        return Ok(json!({
+            "type": "shadowsocks",
+            "tag": "proxy",
+            "server": server,
+            "server_port": port,
+            "method": method,
+            "password": password,
+        }));
+    }
+
+    if t.starts_with("vless://") || t.starts_with("trojan://") {
+        let is_trojan = t.starts_with("trojan://");
+        let u = Url::parse(t)?;
+        let cred = match u.password() {
+            Some(p) => format!("{}:{}", percent_decode(u.username()), percent_decode(p)),
+            None => percent_decode(u.username()),
+        };
+        let server = u.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+        let port = u.port().unwrap_or(443);
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+        let mut obj = Map::new();
+        obj.insert("type".into(), json!(if is_trojan { "trojan" } else { "vless" }));
+        obj.insert("tag".into(), json!("proxy"));
+        obj.insert("server".into(), json!(server));
+        obj.insert("server_port".into(), json!(port));
+        if is_trojan {
+            obj.insert("password".into(), json!(cred));
+        } else {
+            obj.insert("uuid".into(), json!(cred));
+            let flow = get("flow");
+            if !flow.is_empty() {
+                obj.insert("flow".into(), json!(flow));
+            }
+        }
+
+        let sec = {
+            let s = get("security").to_ascii_lowercase();
+            if s.is_empty() {
+                if is_trojan { "tls".into() } else { "none".into() }
+            } else {
+                s
+            }
+        };
+        if sec == "tls" || sec == "reality" {
+            let mut tls_obj = Map::new();
+            tls_obj.insert("enabled".into(), json!(true));
+            let sni = get("sni");
+            if !sni.is_empty() {
+                tls_obj.insert("server_name".into(), json!(sni));
+            }
+            let alpn: Vec<String> = get("alpn")
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(String::from)
+                .collect();
+            if !alpn.is_empty() {
+                tls_obj.insert("alpn".into(), json!(alpn));
+            }
+            if matches!(get("allowinsecure").as_str(), "1" | "true")
+                || matches!(get("insecure").as_str(), "1" | "true")
+            {
+                tls_obj.insert("insecure".into(), json!(true));
+            }
+            let fp = get("fp");
+            if !fp.is_empty() {
+                tls_obj.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
+            }
+            if sec == "reality" {
+                tls_obj.insert(
+                    "reality".into(),
+                    json!({
+                        "enabled": true,
+                        "public_key": get("pbk"),
+                        "short_id": get("sid"),
+                    }),
+                );
+            }
+            obj.insert("tls".into(), Value::Object(tls_obj));
+        }
+
+        let net = get("type").to_ascii_lowercase();
+        let sn = {
+            let s = get("servicename");
+            if s.is_empty() { get("path") } else { s }
+        };
+        if let Some(tr) = build_singbox_transport(&net, &get("host"), &get("path"), &sn) {
+            obj.insert("transport".into(), tr);
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    if t.starts_with("hy2://") || t.starts_with("hysteria2://") {
+        let norm = t.strip_prefix("hy2://").map(|r| format!("hysteria2://{r}")).unwrap_or_else(|| t.to_string());
+        let u = Url::parse(&norm)?;
+        let pw = match u.password() {
+            Some(p) => format!("{}:{}", percent_decode(u.username()), percent_decode(p)),
+            None => percent_decode(u.username()),
+        };
+        let server = u.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+        let port = u.port().unwrap_or(443);
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+        let mut obj = Map::new();
+        obj.insert("type".into(), json!("hysteria2"));
+        obj.insert("tag".into(), json!("proxy"));
+        obj.insert("server".into(), json!(server));
+        obj.insert("server_port".into(), json!(port));
+        obj.insert("password".into(), json!(pw));
+        if get("obfs").eq_ignore_ascii_case("salamander") {
+            obj.insert(
+                "obfs".into(),
+                json!({ "type": "salamander", "password": get("obfs-password") }),
+            );
+        }
+        let mut tls_obj = Map::new();
+        tls_obj.insert("enabled".into(), json!(true));
+        if !get("sni").is_empty() {
+            tls_obj.insert("server_name".into(), json!(get("sni")));
+        }
+        if matches!(get("insecure").as_str(), "1" | "true") {
+            tls_obj.insert("insecure".into(), json!(true));
+        }
+        obj.insert("tls".into(), Value::Object(tls_obj));
+        return Ok(Value::Object(obj));
+    }
+
+    if t.starts_with("wg://") || t.starts_with("wireguard://") {
+        let norm = t.strip_prefix("wg://").map(|r| format!("wireguard://{r}")).unwrap_or_else(|| t.to_string());
+        let u = Url::parse(&norm)?;
+        let priv_key = percent_decode(u.username());
+        let server = u.host_str().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+        let port = u.port().unwrap_or(51820);
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+        let pub_key = {
+            let a = get("publickey");
+            if !a.is_empty() { a } else { get("pbk") }
+        };
+        let addrs: Vec<String> = get("address")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let addrs = if addrs.is_empty() { vec!["10.0.0.2/32".into()] } else { addrs };
+        let mtu: u16 = get("mtu").parse().unwrap_or(1408);
+        let mut obj = Map::new();
+        obj.insert("type".into(), json!("wireguard"));
+        obj.insert("tag".into(), json!("proxy"));
+        obj.insert("server".into(), json!(server));
+        obj.insert("server_port".into(), json!(port));
+        obj.insert("local_address".into(), json!(addrs));
+        obj.insert("private_key".into(), json!(priv_key));
+        obj.insert("peer_public_key".into(), json!(pub_key));
+        obj.insert("mtu".into(), json!(mtu));
+        let psk = get("presharedkey");
+        if !psk.is_empty() {
+            obj.insert("pre_shared_key".into(), json!(psk));
+        }
+        let res = get("reserved");
+        if !res.is_empty() {
+            obj.insert("reserved".into(), json!(res));
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    bail!("unsupported share link for sing-box/rcore config generation")
+}
+
+fn build_singbox_transport(net: &str, host: &str, path: &str, service_name: &str) -> Option<Value> {
+    match net {
+        "ws" | "websocket" => {
+            let mut tr = Map::new();
+            tr.insert("type".into(), json!("ws"));
+            if !path.is_empty() {
+                tr.insert("path".into(), json!(path));
+            }
+            if !host.is_empty() {
+                tr.insert("headers".into(), json!({ "Host": host }));
+            }
+            Some(Value::Object(tr))
+        }
+        "httpupgrade" => {
+            let mut tr = Map::new();
+            tr.insert("type".into(), json!("httpupgrade"));
+            if !path.is_empty() {
+                tr.insert("path".into(), json!(path));
+            }
+            if !host.is_empty() {
+                tr.insert("host".into(), json!(host));
+            }
+            Some(Value::Object(tr))
+        }
+        "grpc" => Some(json!({
+            "type": "grpc",
+            "service_name": service_name,
+        })),
+        _ => None,
+    }
+}
+
+/// Generate a complete runtime config JSON for the selected `CoreEngine`
+/// (`rcore` [Recommended], `sing-box`, or `xray`).
+pub fn generate_runtime_config(profile: &Profile, settings: &GuiSettings) -> Result<String> {
+    match settings.core {
+        CoreEngine::Rcore | CoreEngine::SingBox => generate_singbox_runtime_config(profile, settings),
+        CoreEngine::Xray => generate_xray_runtime_config(profile, settings),
+    }
+}
+
+fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) -> Result<String> {
+    // If profile is already raw sing-box JSON, inject log/inbounds overrides cleanly.
+    if profile.raw.trim().starts_with('{') {
+        let mut root: Value = serde_json::from_str(profile.raw.trim())?;
+        if let Some(obj) = root.as_object_mut() {
+            if settings.system_tun {
+                let inbounds = obj
+                    .entry("inbounds")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = inbounds.as_array_mut() {
+                    let has_tun = arr
+                        .iter()
+                        .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tun"));
+                    if !has_tun {
+                        arr.push(json!({
+                            "type": "tun",
+                            "tag": "tun-in",
+                            "interface_name": "rcore0",
+                            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                            "mtu": 1500,
+                            "auto_route": true,
+                            "strict_route": true,
+                        }));
+                    }
+                }
+            }
+        }
+        return Ok(serde_json::to_string_pretty(&root)?);
+    }
+
+    let listen = settings.listen_host();
+    let mut inbounds = vec![
+        json!({
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": listen,
+            "listen_port": settings.socks_port,
+        }),
+        json!({
+            "type": "http",
+            "tag": "http-in",
+            "listen": listen,
+            "listen_port": settings.http_port,
+        }),
+    ];
+    if settings.system_tun {
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "rcore0",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 1500,
+            "auto_route": true,
+            "strict_route": true,
+        }));
+    }
+
+    let proxy_ob = share_link_to_singbox_outbound(&profile.raw)?;
+    let outbounds = vec![
+        proxy_ob,
+        json!({ "type": "direct", "tag": "direct" }),
+    ];
+
+    let mut rules = vec![json!({ "action": "sniff" })];
+    if settings.system_tun {
+        rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
+    }
+
+    let block_domains = split_csv_lines(&settings.custom_block_domains);
+    if !block_domains.is_empty() {
+        rules.push(json!({
+            "domain_suffix": block_domains,
+            "action": "reject",
+        }));
+    }
+    let direct_domains = split_csv_lines(&settings.custom_direct_domains);
+    if !direct_domains.is_empty() {
+        rules.push(json!({
+            "domain_suffix": direct_domains,
+            "action": "route",
+            "outbound": "direct",
+        }));
+    }
+    let proxy_domains = split_csv_lines(&settings.custom_proxy_domains);
+    if !proxy_domains.is_empty() {
+        rules.push(json!({
+            "domain_suffix": proxy_domains,
+            "action": "route",
+            "outbound": "proxy",
+        }));
+    }
+
+    let mut rule_sets = Vec::new();
+    let final_ob = match settings.routing_mode {
+        RoutingMode::RuleBypassIran => {
+            rules.push(json!({
+                "ip_is_private": true,
+                "action": "route",
+                "outbound": "direct",
+            }));
+            rules.push(json!({
+                "rule_set": ["geoip-ir", "geosite-ir"],
+                "action": "route",
+                "outbound": "direct",
+            }));
+            rule_sets.push(json!({
+                "type": "remote",
+                "tag": "geoip-ir",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geoip-ir.srs",
+                "download_detour": "proxy",
+            }));
+            rule_sets.push(json!({
+                "type": "remote",
+                "tag": "geosite-ir",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-ir.srs",
+                "download_detour": "proxy",
+            }));
+            "proxy"
+        }
+        RoutingMode::RuleBypassLan => {
+            rules.push(json!({
+                "ip_is_private": true,
+                "action": "route",
+                "outbound": "direct",
+            }));
+            "proxy"
+        }
+        RoutingMode::Global => "proxy",
+        RoutingMode::Direct => "direct",
+    };
+
+    let mut route = Map::new();
+    if settings.system_tun {
+        route.insert("auto_detect_interface".into(), json!(true));
+    }
+    route.insert("rules".into(), Value::Array(rules));
+    if !rule_sets.is_empty() {
+        route.insert("rule_set".into(), Value::Array(rule_sets));
+    }
+    route.insert("final".into(), json!(final_ob));
+
+    let mut root = Map::new();
+    root.insert(
+        "log".into(),
+        json!({ "level": settings.log_level, "timestamp": true }),
+    );
+    if settings.system_tun {
+        root.insert(
+            "dns".into(),
+            json!({
+                "servers": [
+                    { "tag": "remote-dns", "type": "tcp", "server": "1.1.1.1", "detour": "proxy" },
+                    { "tag": "local-dns", "type": "udp", "server": "1.1.1.1" }
+                ],
+                "final": "remote-dns",
+            }),
+        );
+    }
+    root.insert("inbounds".into(), Value::Array(inbounds));
+    root.insert("outbounds".into(), Value::Array(outbounds));
+    root.insert("route".into(), Value::Object(route));
+
+    Ok(serde_json::to_string_pretty(&Value::Object(root))?)
+}
+
+fn generate_xray_runtime_config(profile: &Profile, settings: &GuiSettings) -> Result<String> {
+    if settings.system_tun {
+        bail!("System TUN is not supported by xray core directly; switch core to 'rcore (Recommended)' or 'sing-box', or turn off System TUN");
+    }
+    let listen = settings.listen_host();
+    let sb_ob = share_link_to_singbox_outbound(&profile.raw)?;
+    let ty = sb_ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let server = sb_ob.get("server").and_then(|v| v.as_str()).unwrap_or("");
+    let port = sb_ob.get("server_port").and_then(|v| v.as_u64()).unwrap_or(443);
+
+    let xray_proxy = match ty {
+        "vless" => {
+            let uuid = sb_ob.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+            let flow = sb_ob.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            json!({
+                "tag": "proxy",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": server,
+                        "port": port,
+                        "users": [{ "id": uuid, "encryption": "none", "flow": flow }]
+                    }]
+                },
+                "streamSettings": build_xray_stream_settings(&sb_ob),
+            })
+        }
+        "vmess" => {
+            let uuid = sb_ob.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+            let security = sb_ob.get("security").and_then(|v| v.as_str()).unwrap_or("auto");
+            json!({
+                "tag": "proxy",
+                "protocol": "vmess",
+                "settings": {
+                    "vnext": [{
+                        "address": server,
+                        "port": port,
+                        "users": [{ "id": uuid, "alterId": 0, "security": security }]
+                    }]
+                },
+                "streamSettings": build_xray_stream_settings(&sb_ob),
+            })
+        }
+        "trojan" => {
+            let password = sb_ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            json!({
+                "tag": "proxy",
+                "protocol": "trojan",
+                "settings": {
+                    "servers": [{ "address": server, "port": port, "password": password }]
+                },
+                "streamSettings": build_xray_stream_settings(&sb_ob),
+            })
+        }
+        "shadowsocks" => {
+            let method = sb_ob.get("method").and_then(|v| v.as_str()).unwrap_or("aes-128-gcm");
+            let password = sb_ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            json!({
+                "tag": "proxy",
+                "protocol": "shadowsocks",
+                "settings": {
+                    "servers": [{ "address": server, "port": port, "method": method, "password": password }]
+                }
+            })
+        }
+        other => bail!("xray core adapter does not support '{other}' links yet; switch core to 'rcore (Recommended)'"),
+    };
+
+    let mut rules = Vec::new();
+    let block_domains = split_csv_lines(&settings.custom_block_domains);
+    if !block_domains.is_empty() {
+        rules.push(json!({ "type": "field", "domain": block_domains, "outboundTag": "block" }));
+    }
+    let direct_domains = split_csv_lines(&settings.custom_direct_domains);
+    if !direct_domains.is_empty() {
+        rules.push(json!({ "type": "field", "domain": direct_domains, "outboundTag": "direct" }));
+    }
+    let proxy_domains = split_csv_lines(&settings.custom_proxy_domains);
+    if !proxy_domains.is_empty() {
+        rules.push(json!({ "type": "field", "domain": proxy_domains, "outboundTag": "proxy" }));
+    }
+    match settings.routing_mode {
+        RoutingMode::RuleBypassIran => {
+            rules.push(json!({ "type": "field", "ip": ["geoip:private", "geoip:ir"], "outboundTag": "direct" }));
+            rules.push(json!({ "type": "field", "domain": ["geosite:ir"], "outboundTag": "direct" }));
+        }
+        RoutingMode::RuleBypassLan => {
+            rules.push(json!({ "type": "field", "ip": ["geoip:private"], "outboundTag": "direct" }));
+        }
+        RoutingMode::Global => {}
+        RoutingMode::Direct => {
+            rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": "direct" }));
+        }
+    }
+
+    let xray_cfg = json!({
+        "log": { "loglevel": settings.log_level },
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "listen": listen,
+                "port": settings.socks_port,
+                "protocol": "socks",
+                "settings": { "udp": true },
+                "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
+            },
+            {
+                "tag": "http-in",
+                "listen": listen,
+                "port": settings.http_port,
+                "protocol": "http",
+                "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
+            }
+        ],
+        "outbounds": [
+            xray_proxy,
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "block", "protocol": "blackhole" }
+        ],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": rules
+        }
+    });
+    Ok(serde_json::to_string_pretty(&xray_cfg)?)
+}
+
+fn build_xray_stream_settings(sb_ob: &Value) -> Value {
+    let mut ss = Map::new();
+    let tr_type = sb_ob
+        .get("transport")
+        .and_then(|t| t.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("tcp");
+    ss.insert("network".into(), json!(tr_type));
+    if tr_type == "ws" {
+        let path = sb_ob["transport"].get("path").and_then(|v| v.as_str()).unwrap_or("/");
+        let host = sb_ob["transport"]
+            .get("headers")
+            .and_then(|h| h.get("Host"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        ss.insert("wsSettings".into(), json!({ "path": path, "headers": { "Host": host } }));
+    } else if tr_type == "grpc" {
+        let sn = sb_ob["transport"].get("service_name").and_then(|v| v.as_str()).unwrap_or("");
+        ss.insert("grpcSettings".into(), json!({ "serviceName": sn }));
+    } else if tr_type == "httpupgrade" {
+        let path = sb_ob["transport"].get("path").and_then(|v| v.as_str()).unwrap_or("/");
+        let host = sb_ob["transport"].get("host").and_then(|v| v.as_str()).unwrap_or("");
+        ss.insert("httpupgradeSettings".into(), json!({ "path": path, "host": host }));
+    }
+
+    if let Some(tls) = sb_ob.get("tls") {
+        if tls.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let sni = tls.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+            let fp = tls
+                .get("utls")
+                .and_then(|u| u.get("fingerprint"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("chrome");
+            if tls
+                .get("reality")
+                .and_then(|r| r.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                ss.insert("security".into(), json!("reality"));
+                ss.insert(
+                    "realitySettings".into(),
+                    json!({
+                        "serverName": sni,
+                        "fingerprint": fp,
+                        "publicKey": tls["reality"].get("public_key").and_then(|v| v.as_str()).unwrap_or(""),
+                        "shortId": tls["reality"].get("short_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    }),
+                );
+            } else {
+                ss.insert("security".into(), json!("tls"));
+                ss.insert(
+                    "tlsSettings".into(),
+                    json!({
+                        "serverName": sni,
+                        "allowInsecure": tls.get("insecure").and_then(|v| v.as_bool()).unwrap_or(false),
+                    }),
+                );
+            }
+        }
+    }
+    Value::Object(ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_singbox_and_xray_configs_from_vless_link() {
+        let link = "vless://00000000-0000-4000-8000-000000000001@proxy.example.com:443?security=reality&sni=www.example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1234&flow=xtls-rprx-vision&fp=firefox#TestNode";
+        let prof = parse_profile_input(link, "Local", 1).unwrap();
+        assert_eq!(prof.protocol, "VLESS");
+        assert_eq!(prof.name, "TestNode");
+
+        let mut settings = GuiSettings::default();
+        settings.core = CoreEngine::Rcore;
+        settings.system_tun = true;
+        let sb_json = generate_runtime_config(&prof, &settings).unwrap();
+        assert!(sb_json.contains("\"type\": \"tun\""));
+        assert!(sb_json.contains("\"geoip-ir\""));
+
+        settings.core = CoreEngine::Xray;
+        settings.system_tun = false;
+        let xray_json = generate_runtime_config(&prof, &settings).unwrap();
+        assert!(xray_json.contains("\"protocol\": \"vless\""));
+        assert!(xray_json.contains("\"geoip:ir\""));
+    }
+}

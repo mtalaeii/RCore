@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "gui"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "rcore"
 version = "0.3.0"

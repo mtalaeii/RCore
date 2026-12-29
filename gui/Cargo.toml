@@ -1,0 +1,22 @@
+[package]
+name = "rcore-gui"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight pure-Rust desktop GUI (Iced + tiny-skia) for rcore, sing-box, and xray — inspired by Throne, v2rayN, and NekoRay"
+
+[dependencies]
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+url = "2"
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_Networking_WinInet",
+] }

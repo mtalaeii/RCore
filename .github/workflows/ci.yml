@@ -95,10 +95,58 @@ jobs:
           name: rcore-windows-x86_64
           path: artifacts/rcore-windows-x86_64.exe
 
+  build-gui-linux:
+    name: Test & Build GUI (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dev libraries (Iced / winit / tiny-skia)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig-dev \
+            libfreetype6-dev
+      - run: cargo test -p rcore-gui
+      - run: cargo build --release -p rcore-gui
+      - name: Package GUI Linux x86_64
+        run: |
+          mkdir -p artifacts
+          cp target/release/rcore-gui artifacts/rcore-gui-linux-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rcore-gui-linux-x86_64
+          path: artifacts/rcore-gui-linux-x86_64
+
+  build-gui-windows:
+    name: Test & Build GUI (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p rcore-gui
+      - run: cargo build --release -p rcore-gui
+      - name: Package GUI Windows x86_64
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts
+          Copy-Item target/release/rcore-gui.exe artifacts/rcore-gui-windows-x86_64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rcore-gui-windows-x86_64
+          path: artifacts/rcore-gui-windows-x86_64.exe
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-linux, build-linux-aarch64, test-windows]
+    needs: [test-linux, build-linux-aarch64, test-windows, build-gui-linux, build-gui-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

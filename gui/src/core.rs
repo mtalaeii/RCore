@@ -1,0 +1,413 @@
+//! Multi-core child process manager for `rcore` (default/recommended),
+//! `sing-box`, and `xray`, plus latency probes and binary auto-detection.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+use crate::profile::{runtime_config_path, CoreEngine, GuiSettings, Profile};
+
+const MAX_LOG_LINES: usize = 1000;
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub level: LogLevelTag,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevelTag {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl LogLevelTag {
+    pub fn classify(line: &str) -> Self {
+        let up = line.to_ascii_uppercase();
+        if up.contains("[ERROR]") || up.contains("[FATAL]") || up.contains(" ERROR ") || up.contains("FATAL") {
+            Self::Error
+        } else if up.contains("[WARN") || up.contains(" WARN ") {
+            Self::Warn
+        } else if up.contains("[DEBUG]") || up.contains("[TRACE]") {
+            Self::Debug
+        } else {
+            Self::Info
+        }
+    }
+}
+
+/// Resolve the binary path for a chosen `CoreEngine`:
+/// 1. User-specified custom path (if set)
+/// 2. Sibling next to the `rcore-gui` executable (ideal for desktop bundles!)
+/// 3. System `PATH`
+pub fn resolve_core_binary(engine: CoreEngine, custom_path: &str) -> Option<PathBuf> {
+    let custom = custom_path.trim();
+    if !custom.is_empty() {
+        let p = PathBuf::from(custom);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let base_name = engine.binary_name();
+    let exe_name = if cfg!(windows) {
+        format!("{base_name}.exe")
+    } else {
+        base_name.to_string()
+    };
+
+    // Check next to `rcore-gui` executable
+    if let Ok(self_exe) = std::env::current_exe() {
+        if let Some(dir) = self_exe.parent() {
+            let sibling = dir.join(&exe_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    // Check PATH
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Shared state between the Iced UI thread and background core process monitor tasks.
+pub struct CoreRuntime {
+    pub running: Arc<AtomicBool>,
+    pub logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    kill_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    pub started_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl CoreRuntime {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+            kill_tx: Arc::new(Mutex::new(None)),
+            started_at: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn push_log(&self, level: LogLevelTag, text: impl Into<String>) {
+        push_log_to(&self.logs, level, text.into());
+    }
+
+    pub fn clear_logs(&self) {
+        if let Ok(mut q) = self.logs.lock() {
+            q.clear();
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        if !self.is_running() {
+            return 0;
+        }
+        self.started_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed().as_secs()))
+            .unwrap_or(0)
+    }
+
+    pub fn start(
+        &self,
+        profile: &Profile,
+        settings: &GuiSettings,
+        runtime_json: &str,
+    ) -> Result<String> {
+        self.stop();
+
+        let engine = settings.core;
+        let Some(bin) = resolve_core_binary(engine, settings.custom_path_for(engine)) else {
+            bail!(
+                "Core binary '{}' not found! Place it next to rcore-gui, add it to PATH, or set its path in Core Manager.",
+                engine.binary_name()
+            );
+        };
+
+        let cfg_path = runtime_config_path(engine);
+        if let Some(parent) = cfg_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&cfg_path, runtime_json)
+            .with_context(|| format!("writing runtime config '{}'", cfg_path.display()))?;
+
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+        let mut cmd = build_core_command(&bin, engine, &cfg_str, settings);
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning core '{}' ({})", engine, bin.display()))?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        self.running.store(true, Ordering::Release);
+        if let Ok(mut g) = self.started_at.lock() {
+            *g = Some(Instant::now());
+        }
+
+        let (ktx, mut krx) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut g) = self.kill_tx.lock() {
+            *g = Some(ktx);
+        }
+
+        let logs_out = self.logs.clone();
+        if let Some(out) = stdout {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(out).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let lvl = LogLevelTag::classify(&line);
+                    push_log_to(&logs_out, lvl, line);
+                }
+            });
+        }
+
+        let logs_err = self.logs.clone();
+        if let Some(err) = stderr {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let lvl = LogLevelTag::classify(&line);
+                    push_log_to(&logs_err, lvl, line);
+                }
+            });
+        }
+
+        let running_flag = self.running.clone();
+        let logs_exit = self.logs.clone();
+        let started_arc = self.started_at.clone();
+        let engine_label = engine.short_label().to_string();
+
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut krx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    push_log_to(&logs_exit, LogLevelTag::Info, format!("[gui] stopped {engine_label}"));
+                }
+                status = child.wait() => {
+                    let msg = match status {
+                        Ok(s) => format!("[gui] {engine_label} exited ({s})"),
+                        Err(e) => format!("[gui] {engine_label} wait error: {e}"),
+                    };
+                    push_log_to(&logs_exit, LogLevelTag::Warn, msg);
+                }
+            }
+            running_flag.store(false, Ordering::Release);
+            if let Ok(mut g) = started_arc.lock() {
+                *g = None;
+            }
+        });
+
+        let msg = format!(
+            "[gui] started {} ({}) -> {} ({}:{})",
+            engine.short_label(),
+            bin.display(),
+            profile.name,
+            profile.address,
+            profile.port
+        );
+        self.push_log(LogLevelTag::Info, msg.clone());
+        Ok(msg)
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut g) = self.kill_tx.lock() {
+            if let Some(tx) = g.take() {
+                let _ = tx.send(());
+            }
+        }
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut g) = self.started_at.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn push_log_to(logs: &Arc<Mutex<VecDeque<LogEntry>>>, level: LogLevelTag, text: String) {
+    if let Ok(mut q) = logs.lock() {
+        if q.len() >= MAX_LOG_LINES {
+            q.pop_front();
+        }
+        q.push_back(LogEntry { level, text });
+    }
+}
+
+fn build_core_command(
+    bin: &Path,
+    engine: CoreEngine,
+    cfg_path: &str,
+    settings: &GuiSettings,
+) -> Command {
+    // On Linux, elevate via `pkexec` (Polkit native desktop dialog) when System TUN is requested
+    // and the GUI is running as a normal unprivileged user.
+    #[cfg(target_os = "linux")]
+    let use_pkexec = settings.system_tun && !is_linux_root() && has_pkexec();
+    #[cfg(not(target_os = "linux"))]
+    let use_pkexec = false;
+
+    let mut args: Vec<String> = match engine {
+        CoreEngine::Rcore => vec![
+            "run".into(),
+            "-c".into(),
+            cfg_path.into(),
+            "-L".into(),
+            settings.log_level.clone(),
+            "--no-color".into(),
+        ],
+        CoreEngine::SingBox => vec!["run".into(), "-c".into(), cfg_path.into()],
+        CoreEngine::Xray => vec!["run".into(), "-c".into(), cfg_path.into()],
+    };
+
+    if use_pkexec {
+        let mut cmd = Command::new("pkexec");
+        cmd.arg(bin);
+        cmd.args(&args);
+        cmd
+    } else {
+        let mut cmd = Command::new(bin);
+        cmd.args(args.drain(..));
+        cmd
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .map(|euid| euid == "0")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn has_pkexec() -> bool {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join("pkexec").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Probe a single profile's latency:
+/// uses `rcore real-delay -n 1` when `rcore` is available, falling back to pure TCP connect latency.
+pub async fn probe_profile_latency(
+    rcore_custom_path: String,
+    profile: Profile,
+) -> (u64, Option<u32>, String) {
+    if let Some(rcore_bin) = resolve_core_binary(CoreEngine::Rcore, &rcore_custom_path) {
+        let mut cmd = Command::new(&rcore_bin);
+        cmd.args(["real-delay", "-c", &profile.raw, "-n", "1", "-t", "5", "--no-color"]);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(7), cmd.output()).await {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(ms) = parse_real_delay_ms(&text) {
+                return (
+                    profile.id,
+                    Some(ms),
+                    format!("[probe] {} real-delay: {} ms", profile.name, ms),
+                );
+            }
+        }
+    }
+
+    // Fallback: direct TCP handshake latency
+    let start = Instant::now();
+    let target = format!("{}:{}", profile.address, profile.port);
+    match tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(&target)).await {
+        Ok(Ok(_)) => {
+            let ms = start.elapsed().as_millis().max(1) as u32;
+            (
+                profile.id,
+                Some(ms),
+                format!("[probe] {} tcping: {} ms", profile.name, ms),
+            )
+        }
+        _ => (
+            profile.id,
+            None,
+            format!("[probe] {} timed out / unreachable", profile.name),
+        ),
+    }
+}
+
+fn parse_real_delay_ms(stdout: &str) -> Option<u32> {
+    // Matches lines like: `  #1     312.4 ms  (HTTP 204)`
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#1") {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() >= 3 && parts[2] == "ms" {
+                if let Ok(v) = parts[1].parse::<f64>() {
+                    return Some(v.round().max(1.0) as u32);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspect a core binary's version string.
+pub async fn check_core_version(engine: CoreEngine, custom_path: String) -> (CoreEngine, String) {
+    let Some(bin) = resolve_core_binary(engine, &custom_path) else {
+        return (engine, "Not found".into());
+    };
+    let ver_arg = match engine {
+        CoreEngine::Rcore => "--version",
+        CoreEngine::SingBox => "version",
+        CoreEngine::Xray => "version",
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new(&bin).arg(ver_arg).output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => {
+            let first = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let summary = if first.is_empty() {
+                format!("Found ({})", bin.display())
+            } else {
+                format!("{first} ({})", bin.display())
+            };
+            (engine, summary)
+        }
+        _ => (engine, format!("Found ({})", bin.display())),
+    }
+}
