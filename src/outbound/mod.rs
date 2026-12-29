@@ -2,6 +2,7 @@
 
 pub mod block;
 pub mod direct;
+pub mod hysteria2;
 pub mod shadowsocks;
 pub mod trojan;
 pub mod vless;
@@ -169,6 +170,32 @@ pub async fn build_one(
             )
             .with_context(|| format!("wireguard outbound '{tag}'"))?;
             Ok(Arc::new(ob))
+        }
+        OutboundConfig::Hysteria2 {
+            tag,
+            server,
+            port,
+            password,
+            sni,
+            alpn,
+            allow_insecure,
+            obfs_salamander,
+            down_mbps,
+            ..
+        } => {
+            let addr = resolve_server(server, *port, bypass_ips).await?;
+            Ok(Arc::new(hysteria2::Hysteria2Outbound::new(
+                tag.clone(),
+                addr,
+                server.clone(),
+                password.clone(),
+                sni.clone(),
+                alpn.clone(),
+                *allow_insecure,
+                obfs_salamander.clone(),
+                *down_mbps,
+                bind_iface,
+            )))
         }
     }
 }

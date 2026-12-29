@@ -409,9 +409,42 @@ const ALLOWED_WIREGUARD_ENDPOINT_KEYS: &[&str] = &[
     "fallback_network_type",
 ];
 
+const ALLOWED_HYSTERIA2_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "server",
+    "server_port",
+    "server_ports",
+    "hop_interval",
+    "up_mbps",
+    "down_mbps",
+    "obfs",
+    "password",
+    "network",
+    "tls",
+    "brutal_debug",
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "reuse_addr",
+    "netns",
+    "connect_timeout",
+    "tcp_fast_open",
+    "tcp_multi_path",
+    "udp_fragment",
+    "domain_resolver",
+    "domain_strategy",
+    "fallback_delay",
+    "bind_address_no_port",
+    "network_strategy",
+    "network_type",
+    "fallback_network_type",
+];
+
 const KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS: &[&str] = &[
     "hysteria",
-    "hysteria2",
     "tuic",
     "socks",
     "http",
@@ -1329,6 +1362,92 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 )?;
                 outbounds.push(parse_singbox_wireguard(ob, tag, false)?);
             }
+            "hysteria2" => {
+                if ob.contains_key("port") {
+                    bail!(
+                        "hysteria2 outbound '{tag}': field 'port' is not valid in sing-box (use 'server_port')"
+                    );
+                }
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_HYSTERIA2_OUTBOUND_KEYS,
+                    &format!("hysteria2 outbound '{tag}'"),
+                )?;
+                let server = ob
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("hysteria2 outbound '{tag}' missing string 'server'"))?
+                    .to_string();
+                let port = ob
+                    .get("server_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .ok_or_else(|| {
+                        anyhow!("hysteria2 outbound '{tag}' missing valid integer 'server_port'")
+                    })?;
+                let password = ob
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let up_mbps = ob.get("up_mbps").and_then(|v| v.as_u64()).unwrap_or(0);
+                let down_mbps = ob.get("down_mbps").and_then(|v| v.as_u64()).unwrap_or(0);
+
+                let obfs_salamander = if let Some(obfs_val) = ob.get("obfs") {
+                    let obfs = expect_object(obfs_val, &format!("hysteria2 outbound '{tag}' obfs"))?;
+                    let otype = obfs
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if otype.is_empty() || otype == "none" {
+                        None
+                    } else if otype == "salamander" {
+                        let pw = obfs
+                            .get("password")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "hysteria2 outbound '{tag}' obfs: salamander requires non-empty 'password'"
+                                )
+                            })?;
+                        Some(pw.to_string())
+                    } else {
+                        bail!(
+                            "hysteria2 outbound '{tag}': unsupported obfs type '{otype}' (supported: salamander)"
+                        );
+                    }
+                } else {
+                    None
+                };
+
+                let tls_cfg = parse_singbox_tls(ob.get("tls"), &tag)?;
+                let (sni, alpn, allow_insecure) = match tls_cfg {
+                    SecurityConfig::Tls {
+                        sni,
+                        alpn,
+                        allow_insecure,
+                    } => (sni, alpn, allow_insecure),
+                    SecurityConfig::None => (String::new(), Vec::new(), false),
+                    SecurityConfig::Reality { .. } => {
+                        bail!("hysteria2 outbound '{tag}': REALITY is not valid for Hysteria2")
+                    }
+                };
+
+                outbounds.push(OutboundConfig::Hysteria2 {
+                    tag,
+                    server,
+                    port,
+                    password,
+                    sni,
+                    alpn,
+                    allow_insecure,
+                    obfs_salamander,
+                    up_mbps,
+                    down_mbps,
+                });
+            }
             "direct" => {
                 reject_unknown_keys(
                     ob,
@@ -1375,14 +1494,14 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 skipped_singbox_outbounds.push(format!("{tag} ({other})"));
             }
             other => bail!(
-                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, wireguard, direct, block, selector, urltest)"
+                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, wireguard, hysteria2, direct, block, selector, urltest)"
             ),
         }
     }
 
     if outbounds.is_empty() && !skipped_singbox_outbounds.is_empty() {
         bail!(
-            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, wireguard, direct)",
+            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, wireguard, hysteria2, direct)",
             skipped_singbox_outbounds.join(", ")
         );
     }
@@ -1928,7 +2047,8 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
             | OutboundConfig::Vmess { tag, .. }
             | OutboundConfig::Trojan { tag, .. }
             | OutboundConfig::Shadowsocks { tag, .. }
-            | OutboundConfig::WireGuard { tag, .. } => Some(tag.as_str()),
+            | OutboundConfig::WireGuard { tag, .. }
+            | OutboundConfig::Hysteria2 { tag, .. } => Some(tag.as_str()),
             _ => None,
         })
         .unwrap_or(cfg.route.final_outbound.as_str());
@@ -2182,6 +2302,55 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                     obj.insert("reserved".into(), json!(reserved));
                 }
                 obj.insert("mtu".into(), json!(mtu));
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Hysteria2 {
+                tag,
+                server,
+                port,
+                password,
+                sni,
+                alpn,
+                allow_insecure,
+                obfs_salamander,
+                up_mbps,
+                down_mbps,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("hysteria2".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("server".into(), Value::String(server.clone()));
+                obj.insert("server_port".into(), json!(port));
+                if !password.is_empty() {
+                    obj.insert("password".into(), Value::String(password.clone()));
+                }
+                if *up_mbps > 0 {
+                    obj.insert("up_mbps".into(), json!(up_mbps));
+                }
+                if *down_mbps > 0 {
+                    obj.insert("down_mbps".into(), json!(down_mbps));
+                }
+                if let Some(pw) = obfs_salamander {
+                    obj.insert(
+                        "obfs".into(),
+                        json!({
+                            "type": "salamander",
+                            "password": pw,
+                        }),
+                    );
+                }
+                let mut tls_obj = Map::new();
+                tls_obj.insert("enabled".into(), Value::Bool(true));
+                if !sni.is_empty() {
+                    tls_obj.insert("server_name".into(), Value::String(sni.clone()));
+                }
+                if !alpn.is_empty() {
+                    tls_obj.insert("alpn".into(), json!(alpn));
+                }
+                if *allow_insecure {
+                    tls_obj.insert("insecure".into(), Value::Bool(true));
+                }
+                obj.insert("tls".into(), Value::Object(tls_obj));
                 outbounds_out.push(Value::Object(obj));
             }
             OutboundConfig::Direct { tag } => {
@@ -2715,6 +2884,59 @@ mod tests {
             &cfg2.outbounds[0],
             OutboundConfig::WireGuard { tag, server, port: 2408, reserved: [9, 8, 7], .. }
             if tag == "wg-ep" && server == "warp.example.com"
+        ));
+    }
+
+    #[test]
+    fn roundtrips_hysteria2_singbox_json() {
+        let json = r#"{
+            "outbounds": [
+                {
+                    "type": "hysteria2",
+                    "tag": "hy2-out",
+                    "server": "hy2.example.com",
+                    "server_port": 8443,
+                    "password": "hy2-password",
+                    "up_mbps": 50,
+                    "down_mbps": 200,
+                    "obfs": {
+                        "type": "salamander",
+                        "password": "obfs-password"
+                    },
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "cdn.example.com",
+                        "insecure": true,
+                        "alpn": ["h3"]
+                    }
+                },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "hy2-out" }
+        }"#;
+
+        let cfg = parse_json_config(json).unwrap();
+        let emitted = to_singbox_json_pretty(&cfg).unwrap();
+        let reparsed = parse_json_config(&emitted).unwrap();
+        assert!(matches!(
+            &reparsed.outbounds[0],
+            OutboundConfig::Hysteria2 {
+                tag,
+                server,
+                port: 8443,
+                password,
+                sni,
+                allow_insecure: true,
+                obfs_salamander: Some(obfs),
+                up_mbps: 50,
+                down_mbps: 200,
+                ..
+            }
+            if tag == "hy2-out"
+                && server == "hy2.example.com"
+                && password == "hy2-password"
+                && sni == "cdn.example.com"
+                && obfs == "obfs-password"
         ));
     }
 }

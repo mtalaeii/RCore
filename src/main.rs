@@ -27,7 +27,7 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
     after_help = "\
 Examples:
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
@@ -52,7 +52,7 @@ Examples:
   rcore all        -c \"https://sub.example.com/token\" --sub-node 1"
 )]
 struct Cli {
-    /// Config source: `vless://`, `vmess://`, `trojan://`, `ss://`, or `wireguard://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
+    /// Config source: `vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`, or `hy2://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
     #[arg(
         short = 'c',
         long = "config",
@@ -218,6 +218,98 @@ fn first_link_in_text(text: &str) -> Option<String> {
         .map(String::from)
 }
 
+fn all_links_in_text(text: &str) -> Vec<ProxyLink> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| ProxyLink::is_share_link(l))
+        .filter_map(|l| ProxyLink::parse(l).ok())
+        .collect()
+}
+
+fn select_from_links(links: Vec<ProxyLink>, node_filter: Option<&str>) -> Result<Vec<ProxyLink>> {
+    let Some(sel) = node_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(links);
+    };
+    if let Ok(idx) = sel.parse::<usize>() {
+        if idx >= 1 && idx <= links.len() {
+            return Ok(vec![links[idx - 1].clone()]);
+        }
+        anyhow::bail!(
+            "node index {idx} out of range (available: 1..={})",
+            links.len()
+        );
+    }
+    let needle = sel.to_ascii_lowercase();
+    if let Some(found) = links.iter().find(|l| {
+        l.name().to_ascii_lowercase().contains(&needle)
+            || l.address().to_ascii_lowercase().contains(&needle)
+    }) {
+        return Ok(vec![found.clone()]);
+    }
+    anyhow::bail!("no node matching '{sel}' across {} node(s)", links.len())
+}
+
+async fn load_proxy_links(
+    arg: Option<String>,
+    sub_opts: &SubscriptionOptions,
+) -> Result<(Vec<ProxyLink>, usize)> {
+    let raw = arg.context(
+        "no config given: use -c \"vless://...\", -c \"vmess://...\", -c \"trojan://...\", -c \"ss://...\", -c \"wg://...\", -c \"hy2://...\", -c \"https://sub...\", -c '{...}', -c links.txt, -c config.json, or RCORE_LINK",
+    )?;
+    let trimmed = raw.trim();
+    if ProxyLink::is_share_link(trimmed) {
+        return Ok((vec![ProxyLink::parse(trimmed)?], 0));
+    }
+    if is_subscription_url(trimmed) {
+        let sub = fetch_subscription(trimmed, sub_opts).await?;
+        let skipped = sub.skipped_links;
+        if sub_opts.node.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return Ok((vec![sub.select_link(sub_opts.node.as_deref())?], skipped));
+        }
+        let all = sub.all_links()?;
+        if all.is_empty() {
+            anyhow::bail!("subscription contains no supported proxy nodes");
+        }
+        return Ok((all, skipped));
+    }
+    if trimmed.starts_with('{') {
+        let core = config::parse_json_config(trimmed).context("parsing inline sing-box JSON config")?;
+        let mut links = Vec::new();
+        for ob in &core.outbounds {
+            if let Some(link) = ProxyLink::from_outbound_config(ob)? {
+                links.push(link);
+            }
+        }
+        if links.is_empty() {
+            anyhow::bail!("no supported proxy outbound found in inline sing-box JSON config");
+        }
+        return Ok((select_from_links(links, sub_opts.node.as_deref())?, 0));
+    }
+    let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let text = std::fs::read_to_string(path_str)
+        .with_context(|| format!("reading {path_str} (or pass a share link, subscription URL, or sing-box JSON)"))?;
+    if text.trim_start().starts_with('{') {
+        let core = config::parse_json_config(&text)
+            .with_context(|| format!("parsing sing-box JSON config {path_str}"))?;
+        let mut links = Vec::new();
+        for ob in &core.outbounds {
+            if let Some(link) = ProxyLink::from_outbound_config(ob)? {
+                links.push(link);
+            }
+        }
+        if links.is_empty() {
+            anyhow::bail!("no supported proxy outbound found in sing-box JSON config {path_str}");
+        }
+        return Ok((select_from_links(links, sub_opts.node.as_deref())?, 0));
+    }
+    let links = all_links_in_text(&text);
+    if links.is_empty() {
+        anyhow::bail!("no supported share link found in {path_str}");
+    }
+    Ok((select_from_links(links, sub_opts.node.as_deref())?, 0))
+}
+
 async fn load_proxy_link(
     arg: Option<String>,
     sub_opts: &SubscriptionOptions,
@@ -240,11 +332,11 @@ async fn load_proxy_link(
                 return Ok(link);
             }
         }
-        anyhow::bail!("no supported proxy outbound (vless/vmess/trojan/shadowsocks) found in inline sing-box JSON config");
+        anyhow::bail!("no supported proxy outbound (vless/vmess/trojan/shadowsocks/wireguard/hysteria2) found in inline sing-box JSON config");
     }
     let path_str = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let text = std::fs::read_to_string(path_str)
-        .with_context(|| format!("reading {path_str} (or pass a vless:// / vmess:// / trojan:// / ss:// link, subscription URL, or sing-box JSON)"))?;
+        .with_context(|| format!("reading {path_str} (or pass a vless:// / vmess:// / trojan:// / ss:// / wg:// / hy2:// link, subscription URL, or sing-box JSON)"))?;
     if text.trim_start().starts_with('{') {
         let core = config::parse_json_config(&text)
             .with_context(|| format!("parsing sing-box JSON config {path_str}"))?;
@@ -253,10 +345,10 @@ async fn load_proxy_link(
                 return Ok(link);
             }
         }
-        anyhow::bail!("no supported proxy outbound (vless/vmess/trojan/shadowsocks) found in sing-box JSON config {path_str}");
+        anyhow::bail!("no supported proxy outbound (vless/vmess/trojan/shadowsocks/wireguard/hysteria2) found in sing-box JSON config {path_str}");
     }
     let link = first_link_in_text(&text)
-        .with_context(|| format!("no supported share link (vless/vmess/trojan/ss) found in {path_str}"))?;
+        .with_context(|| format!("no supported share link found in {path_str}"))?;
     ProxyLink::parse(&link)
 }
 
@@ -524,12 +616,29 @@ async fn run_main() -> Result<()> {
             sub.print_summary()?;
             Ok(())
         }
+        Cmd::Info => {
+            let (links, skipped) = load_proxy_links(cli.config, &sub_opts).await?;
+            let total = links.len();
+            if total == 1 {
+                links[0].print_info();
+            } else {
+                for (idx, link) in links.iter().enumerate() {
+                    if idx > 0 {
+                        println!();
+                    }
+                    println!("[{}/{}]", idx + 1, total);
+                    link.print_info();
+                }
+            }
+            if skipped > 0 {
+                println!(
+                    "\n(note: skipped {skipped} unsupported or malformed link(s))"
+                );
+            }
+            Ok(())
+        }
         cmd => {
             let link = load_proxy_link(cli.config, &sub_opts).await?;
-            if let Cmd::Info = cmd {
-                link.print_info();
-                return Ok(());
-            }
             let ctx = Ctx::new(
                 link,
                 Duration::from_secs_f64(cli.timeout),

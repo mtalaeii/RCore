@@ -18,7 +18,7 @@ src/
   config/
     mod.rs                   CoreConfig (internal model + builder from share links)
     singbox.rs               Strict sing-box (1.11/1.12+) JSON parser & serializer (gen-config output + file/inline input)
-    share_link.rs            Unified `vless://` + `vmess://` + `trojan://` + `ss://` + `wg://`/`wireguard://` share-link parser
+    share_link.rs            Unified `vless://` + `vmess://` + `trojan://` + `ss://` + `wg://` + `hy2://` share-link parser
     subscription.rs          Pure-Rust HTTP(S) subscription fetcher & parser (base64/plain links + sing-box JSON, `xray`/`sing-box`/custom headers)
     vmess_link.rs            `vmess://` v2rayN JSON parser
   transport/
@@ -41,6 +41,9 @@ src/
     wireguard/
       noise.rs               100% pure-Rust WireGuard Noise_IKpsk2 handshake, cookie reply, ChaCha20-Poly1305 transport & replay window
       mod.rs                 Userspace `smoltcp` L3/L4 TCP+UDP stack & anti-poisoning in-tunnel DNS over WireGuard (no root/kernel module needed)
+    hysteria2/
+      protocol.rs            Pure-Rust QUIC varints, Salamander BLAKE2b-256 obfuscation, H3 `/auth` QPACK+Huffman, TCP `0x401`, UDP fragmentation
+      mod.rs                 Native QUIC (`quinn` + `rustls`) Hysteria2 TCP & UDP outbound with Salamander `AsyncUdpSocket` & TUN loop pinning
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache
@@ -90,7 +93,7 @@ src/
 - [x] Native Trojan TCP + UDP outbound (`trojan://` + `sing-box` JSON + shared TLS/REALITY/WS/HTTPUpgrade/gRPC transports)
 - [x] Native Shadowsocks Classic AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) + Shadowsocks 2022 (`2022-blake3-*` + EIH) TCP & UDP outbound (`ss://` SIP002/legacy/2022 + `sing-box` JSON)
 - [x] Native userspace WireGuard outbound (pure-Rust Noise_IKpsk2 + `smoltcp` TCP/UDP + WARP `reserved` + `wg://`/`wireguard://` + `sing-box` outbound & 1.11+ `endpoints` JSON)
-- [ ] More protocols: Hysteria2
+- [x] Native Hysteria2 outbound (pure-Rust `quinn` QUIC + HTTP/3 `/auth` status `233` + Salamander BLAKE2b-256 obfs + TCP `0x401` + fragmented UDP datagrams + `hy2://`/`hysteria2://` + `sing-box` JSON)
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output
 - [ ] Desktop GUI package (`rcore-gui` in Rust + Iced, tiny RAM, selectable `rcore` [recommended] / `sing-box` / `xray` cores)

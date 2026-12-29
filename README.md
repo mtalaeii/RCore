@@ -10,6 +10,7 @@ A **100% pure-Rust** proxy core (in the spirit of `sing-box` / `xray`) with buil
   - **Trojan** TCP & UDP (`0x01`/`0x03`) over all shared transports (TLS/REALITY + TCP/WS/HTTPUpgrade/gRPC)
   - **Shadowsocks** Classic AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) & **Shadowsocks 2022** (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`, multi-user EIH) TCP & UDP
   - **WireGuard** userspace tunnel (pure-Rust Noise_IKpsk2 + `smoltcp` TCP/UDP + in-tunnel DNS + Cloudflare WARP `reserved`, zero root/kernel module needed)
+  - **Hysteria2** (pure-Rust `quinn` QUIC + HTTP/3 `/auth` + Salamander BLAKE2b-256 obfuscation + multiplexed TCP & fragmented QUIC-datagram UDP)
   - **Direct** (with strict `SO_BINDTODEVICE` loop protection when TUN is active) & **Block**
 - **Pure-Rust Transports & Security**
   - **XTLS REALITY TLS 1.3** (post-quantum `X25519MLKEM768` + `X25519`, AES-256-GCM SessionId, HMAC-SHA512 cert auth, Ed25519 `CertificateVerify`)
@@ -22,7 +23,7 @@ A **100% pure-Rust** proxy core (in the spirit of `sing-box` / `xray`) with buil
     - **Auto-Elevation**: Linux automatically prompts via `sudo` (or falls back to `su` root password if the user lacks sudo access); Windows automatically shows the native UAC Administrator prompt
   - **SOCKS5** (TCP CONNECT + UDP ASSOCIATE + auth), **HTTP/HTTPS** (CONNECT + plain forwarding), and **Mixed** (single-port auto-detect)
 - **Routing & `sing-box` Compatibility**
-  - Accepts `vless://` / `vmess://` / `trojan://` / `ss://` / `wg://` / `wireguard://` links, **HTTP(S) subscription URLs** (base64/plain share-link lists and remote `sing-box` JSON with `--sub-header xray|sing-box|<custom>` and `--sub-node`), plain-text link lists, and strictly **`sing-box` (1.11 / 1.12+) JSON** (both `.json` files and inline JSON strings `-c '{ ... }'`); `gen-config` emits `sing-box`-compatible JSON
+  - Accepts `vless://` / `vmess://` / `trojan://` / `ss://` / `wg://` / `hy2://` links, **HTTP(S) subscription URLs** (base64/plain share-link lists and remote `sing-box` JSON with `--sub-header xray|sing-box|<custom>` and `--sub-node`), plain-text link lists, and strictly **`sing-box` (1.11 / 1.12+) JSON** (both `.json` files and inline JSON strings `-c '{ ... }'`); `gen-config` emits `sing-box`-compatible JSON
   - Pure-Rust **`.srs` binary GeoIP / GeoSite rule-set engine** (zlib + succinct domain trie + sorted IPv4/IPv6 range sets), remote download via detour with on-disk caching, plus reverse-DNS IP→domain matching in TUN mode
 - **Built-in Diagnostics & Structured Logging**
   - `info`, `tcping`, pure-Rust `IPPROTO_ICMP` `ping`, `real-delay`, `ws` echo, `loss`, and `all`

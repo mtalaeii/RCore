@@ -1,6 +1,6 @@
 //! Unified share-link parser for `vmess://` (v2rayN JSON), `vless://`,
-//! `trojan://`, `ss://` (SIP002, legacy Base64, and Shadowsocks 2022), and
-//! `wg://` / `wireguard://`.
+//! `trojan://`, `ss://` (SIP002, legacy Base64, and Shadowsocks 2022),
+//! `wg://` / `wireguard://`, and `hy2://` / `hysteria2://`.
 
 use std::collections::HashMap;
 
@@ -681,12 +681,127 @@ impl WireGuardConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct Hysteria2Config {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub password: String,
+    pub sni: String,
+    pub alpn: Vec<String>,
+    pub allow_insecure: bool,
+    pub obfs_salamander: Option<String>,
+    pub up_mbps: u64,
+    pub down_mbps: u64,
+}
+
+impl Hysteria2Config {
+    pub fn parse(link: &str) -> Result<Self> {
+        let trimmed = link.trim();
+        let normalized = if let Some(rest) = trimmed.strip_prefix("hy2://") {
+            format!("hysteria2://{rest}")
+        } else if trimmed.starts_with("hysteria2://") {
+            trimmed.to_string()
+        } else {
+            bail!("Hysteria2 link must start with hysteria2:// or hy2://");
+        };
+
+        let u = Url::parse(&normalized).context("invalid hysteria2:// URI")?;
+        let password = match u.password() {
+            Some(p) => format!(
+                "{}:{}",
+                percent_decode_str(u.username()),
+                percent_decode_str(p)
+            ),
+            None => percent_decode_str(u.username()),
+        };
+        if password.is_empty() {
+            bail!("hysteria2:// link missing auth password");
+        }
+        let address = u
+            .host_str()
+            .ok_or_else(|| anyhow!("hysteria2:// link missing host"))?
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        let port = u.port().unwrap_or(443);
+        let name = u.fragment().map(percent_decode_str).unwrap_or_default();
+
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+        let sni = get("sni");
+        let alpn: Vec<String> = get("alpn")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let allow_insecure = matches!(
+            get("insecure").as_str(),
+            "1" | "true" | "yes"
+        ) || matches!(get("allowinsecure").as_str(), "1" | "true" | "yes");
+
+        let obfs = get("obfs").to_ascii_lowercase();
+        let obfs_salamander = if obfs.is_empty() || obfs == "none" {
+            None
+        } else if obfs == "salamander" {
+            let pw = get("obfs-password");
+            if pw.is_empty() {
+                bail!("hysteria2:// link has obfs=salamander but missing obfs-password");
+            }
+            Some(pw)
+        } else {
+            bail!("unsupported Hysteria2 obfs type '{obfs}' (supported: salamander)");
+        };
+
+        let up_mbps: u64 = get("upmbps").parse().unwrap_or(0);
+        let down_mbps: u64 = get("downmbps").parse().unwrap_or(0);
+
+        Ok(Self {
+            name,
+            address,
+            port,
+            password,
+            sni,
+            alpn,
+            allow_insecure,
+            obfs_salamander,
+            up_mbps,
+            down_mbps,
+        })
+    }
+
+    pub fn print_info(&self) {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        println!("== Config ==");
+        println!("  Name       : {}", dash(&self.name));
+        println!("  Protocol   : hysteria2");
+        println!("  Address    : {}", self.address);
+        println!("  Port       : {}", self.port);
+        println!("  Password   : {}", self.password);
+        println!(
+            "  SNI/ALPN   : {} / {}",
+            dash(&self.sni),
+            if self.alpn.is_empty() { "h3".into() } else { self.alpn.join(",") }
+        );
+        println!("  Insecure   : {}", self.allow_insecure);
+        println!(
+            "  Obfs       : {}",
+            if self.obfs_salamander.is_some() { "salamander" } else { "none" }
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ProxyLink {
     Vmess(VmessConfig),
     Vless(VlessConfig),
     Trojan(TrojanConfig),
     Shadowsocks(ShadowsocksConfig),
     WireGuard(WireGuardConfig),
+    Hysteria2(Hysteria2Config),
 }
 
 impl ProxyLink {
@@ -702,8 +817,10 @@ impl ProxyLink {
             Ok(Self::Shadowsocks(ShadowsocksConfig::parse(trimmed)?))
         } else if trimmed.starts_with("wireguard://") || trimmed.starts_with("wg://") {
             Ok(Self::WireGuard(WireGuardConfig::parse(trimmed)?))
+        } else if trimmed.starts_with("hysteria2://") || trimmed.starts_with("hy2://") {
+            Ok(Self::Hysteria2(Hysteria2Config::parse(trimmed)?))
         } else {
-            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, or wireguard://)")
+            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, or hy2://)")
         }
     }
 
@@ -715,6 +832,8 @@ impl ProxyLink {
             || t.starts_with("ss://")
             || t.starts_with("wireguard://")
             || t.starts_with("wg://")
+            || t.starts_with("hysteria2://")
+            || t.starts_with("hy2://")
     }
 
     pub fn name(&self) -> &str {
@@ -724,6 +843,7 @@ impl ProxyLink {
             Self::Trojan(c) => &c.name,
             Self::Shadowsocks(c) => &c.name,
             Self::WireGuard(c) => &c.name,
+            Self::Hysteria2(c) => &c.name,
         }
     }
 
@@ -734,6 +854,7 @@ impl ProxyLink {
             Self::Trojan(c) => &c.address,
             Self::Shadowsocks(c) => &c.address,
             Self::WireGuard(c) => &c.address,
+            Self::Hysteria2(c) => &c.address,
         }
     }
 
@@ -744,6 +865,7 @@ impl ProxyLink {
             Self::Trojan(c) => c.port,
             Self::Shadowsocks(c) => c.port,
             Self::WireGuard(c) => c.port,
+            Self::Hysteria2(c) => c.port,
         }
     }
 
@@ -754,6 +876,7 @@ impl ProxyLink {
             Self::Trojan(c) => c.print_info(),
             Self::Shadowsocks(c) => c.print_info(),
             Self::WireGuard(c) => c.print_info(),
+            Self::Hysteria2(c) => c.print_info(),
         }
     }
 
@@ -839,6 +962,18 @@ impl ProxyLink {
                 local_address: c.local_address.clone(),
                 mtu: c.mtu,
                 keepalive: c.keepalive,
+            }),
+            Self::Hysteria2(c) => Ok(OutboundConfig::Hysteria2 {
+                tag: tag.into(),
+                server: c.address.clone(),
+                port: c.port,
+                password: c.password.clone(),
+                sni: c.sni.clone(),
+                alpn: c.alpn.clone(),
+                allow_insecure: c.allow_insecure,
+                obfs_salamander: c.obfs_salamander.clone(),
+                up_mbps: c.up_mbps,
+                down_mbps: c.down_mbps,
             }),
         }
     }
@@ -1084,6 +1219,29 @@ impl ProxyLink {
                 mtu: *mtu,
                 keepalive: *keepalive,
             }))),
+            OutboundConfig::Hysteria2 {
+                tag,
+                server,
+                port,
+                password,
+                sni,
+                alpn,
+                allow_insecure,
+                obfs_salamander,
+                up_mbps,
+                down_mbps,
+            } => Ok(Some(Self::Hysteria2(Hysteria2Config {
+                name: tag.clone(),
+                address: server.clone(),
+                port: *port,
+                password: password.clone(),
+                sni: sni.clone(),
+                alpn: alpn.clone(),
+                allow_insecure: *allow_insecure,
+                obfs_salamander: obfs_salamander.clone(),
+                up_mbps: *up_mbps,
+                down_mbps: *down_mbps,
+            }))),
             OutboundConfig::Direct { .. } | OutboundConfig::Block { .. } => Ok(None),
         }
     }
@@ -1197,5 +1355,20 @@ mod tests {
         assert_eq!(w.mtu, 1280);
         assert_eq!(w.local_address, vec!["172.16.0.2/32", "fd00::2/128"]);
         assert_eq!(w.name, "WARP WG");
+    }
+
+    #[test]
+    fn parses_hysteria2_link_with_salamander_obfs() {
+        let link = "hy2://my%20auth@hy2.example.com:8443/?sni=cdn.example.com&insecure=1&obfs=salamander&obfs-password=obfs-secret#Hy2%20Fast";
+        let ProxyLink::Hysteria2(h) = ProxyLink::parse(link).unwrap() else {
+            panic!("expected hysteria2");
+        };
+        assert_eq!(h.password, "my auth");
+        assert_eq!(h.address, "hy2.example.com");
+        assert_eq!(h.port, 8443);
+        assert_eq!(h.sni, "cdn.example.com");
+        assert!(h.allow_insecure);
+        assert_eq!(h.obfs_salamander.as_deref(), Some("obfs-secret"));
+        assert_eq!(h.name, "Hy2 Fast");
     }
 }

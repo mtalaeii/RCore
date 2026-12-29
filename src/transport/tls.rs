@@ -62,12 +62,12 @@ impl ServerCertVerifier for NoVerify {
     }
 }
 
-async fn connect_tls_raw(
-    stream: BoxStream,
-    sni: &str,
+/// Build a `rustls::ClientConfig` using the `ring` crypto provider, `webpki-roots`,
+/// optional `allow_insecure` verifier, and ALPN protocols (reused by TLS & QUIC/Hysteria2).
+pub fn build_rustls_client_config(
     alpn: &[String],
     allow_insecure: bool,
-) -> Result<tokio_rustls::client::TlsStream<BoxStream>> {
+) -> Result<rustls::ClientConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -88,6 +88,16 @@ async fn connect_tls_raw(
     if !alpn.is_empty() {
         cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
+    Ok(cfg)
+}
+
+async fn connect_tls_raw(
+    stream: BoxStream,
+    sni: &str,
+    alpn: &[String],
+    allow_insecure: bool,
+) -> Result<tokio_rustls::client::TlsStream<BoxStream>> {
+    let cfg = build_rustls_client_config(alpn, allow_insecure)?;
 
     let name = ServerName::try_from(sni.to_string())
         .with_context(|| format!("invalid TLS SNI '{sni}'"))?;

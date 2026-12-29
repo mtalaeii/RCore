@@ -1,7 +1,7 @@
 //! 100% pure-Rust subscription URL fetcher & parser.
 //!
 //! Supports `http://` and `https://` subscription URLs returning either:
-//! - Base64-encoded or plain-text `vless://` / `vmess://` / `trojan://` / `ss://` / `wg://` share-link lists (typical `xray` header)
+//! - Base64-encoded or plain-text `vless://` / `vmess://` / `trojan://` / `ss://` / `wg://` / `hy2://` share-link lists (typical `xray` header)
 //! - Full `sing-box` JSON configurations (typical `sing-box` header)
 //!
 //! Sends the `xray` `User-Agent` header by default, with optional `--sub-header`
@@ -35,9 +35,7 @@ const MAX_REDIRECTS: usize = 5;
 
 const OTHER_PROXY_SCHEMES: &[&str] = &[
     "ssr://",
-    "hy2://",
     "hysteria://",
-    "hysteria2://",
     "tuic://",
     "socks://",
     "http://",
@@ -270,6 +268,18 @@ fn link_summary_parts(link: &ProxyLink) -> (&'static str, String, String, u16, S
             "noise".into(),
             "udp".into(),
         ),
+        ProxyLink::Hysteria2(c) => (
+            "hy2",
+            c.name.clone(),
+            c.address.clone(),
+            c.port,
+            if c.obfs_salamander.is_some() {
+                "salamander".into()
+            } else {
+                "tls".into()
+            },
+            "quic".into(),
+        ),
     }
 }
 
@@ -349,12 +359,13 @@ impl SubscriptionResult {
                             | OutboundConfig::Vmess { tag, .. }
                             | OutboundConfig::Trojan { tag, .. }
                             | OutboundConfig::Shadowsocks { tag, .. }
-                            | OutboundConfig::WireGuard { tag, .. } => Some(tag.clone()),
+                            | OutboundConfig::WireGuard { tag, .. }
+                            | OutboundConfig::Hysteria2 { tag, .. } => Some(tag.clone()),
                             _ => None,
                         })
                         .collect();
                     if proxy_tags.is_empty() {
-                        bail!("sing-box subscription contains no supported proxy outbounds (vless/vmess/trojan/shadowsocks/wireguard)");
+                        bail!("sing-box subscription contains no supported proxy outbounds (vless/vmess/trojan/shadowsocks/wireguard/hysteria2)");
                     }
                     let chosen = if let Ok(idx) = sel.parse::<usize>() {
                         if idx >= 1 && idx <= proxy_tags.len() {
@@ -881,7 +892,8 @@ mod tests {
     fn parses_base64_and_plain_subscription_bodies_and_selects_nodes() {
         let trojan = "trojan://pass@t.example.com:443?sni=t.example.com#TrojanNode";
         let ss = "ss://2022-blake3-aes-128-gcm:EREREREREREREREREREREQ%3D%3D@s.example.com:8388#SSNode";
-        let plain = format!("{VLESS_A}\nhy2://pass@h.example.com:443#Skipped\n{VLESS_B}\n{trojan}\n{ss}\n");
+        let hy2 = "hy2://pass@h.example.com:443?sni=h.example.com#Hy2Node";
+        let plain = format!("{VLESS_A}\ntuic://pass@u.example.com:443#Skipped\n{VLESS_B}\n{trojan}\n{ss}\n{hy2}\n");
         let encoded = STANDARD.encode(plain.as_bytes());
 
         let (payload, skipped) = parse_subscription_body(&encoded).unwrap();
@@ -903,6 +915,7 @@ mod tests {
         assert_eq!(res.select_link(Some("fin")).unwrap().name(), "Finland");
         assert_eq!(res.select_link(Some("3")).unwrap().name(), "TrojanNode");
         assert_eq!(res.select_link(Some("4")).unwrap().name(), "SSNode");
+        assert_eq!(res.select_link(Some("5")).unwrap().name(), "Hy2Node");
         assert!(res.select_link(Some("99")).is_err());
     }
 

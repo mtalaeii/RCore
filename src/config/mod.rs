@@ -178,6 +178,24 @@ pub enum OutboundConfig {
         #[serde(default = "default_wg_keepalive")]
         keepalive: u64,
     },
+    Hysteria2 {
+        tag: String,
+        server: String,
+        port: u16,
+        password: String,
+        #[serde(default)]
+        sni: String,
+        #[serde(default)]
+        alpn: Vec<String>,
+        #[serde(default)]
+        allow_insecure: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs_salamander: Option<String>,
+        #[serde(default)]
+        up_mbps: u64,
+        #[serde(default)]
+        down_mbps: u64,
+    },
     Direct {
         tag: String,
     },
@@ -194,6 +212,7 @@ impl OutboundConfig {
             | Self::Trojan { tag, .. }
             | Self::Shadowsocks { tag, .. }
             | Self::WireGuard { tag, .. }
+            | Self::Hysteria2 { tag, .. }
             | Self::Direct { tag }
             | Self::Block { tag } => tag,
         }
@@ -248,8 +267,8 @@ pub struct RouteRule {
 
 impl CoreConfig {
     /// Build a complete `CoreConfig` from any supported share link
-    /// (`vmess://`, `vless://`, `trojan://`, `ss://`, `wg://`, or `wireguard://`)
-    /// + CLI inbound choices.
+    /// (`vmess://`, `vless://`, `trojan://`, `ss://`, `wg://`, `wireguard://`,
+    /// `hy2://`, or `hysteria2://`) + CLI inbound choices.
     pub fn from_proxy_link(
         link: &ProxyLink,
         socks: Option<SocketAddr>,
