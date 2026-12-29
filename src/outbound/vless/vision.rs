@@ -374,17 +374,39 @@ pub fn wrap_vision(conn: VisionOuterConn, uuid: [u8; 16], vless_header: Vec<u8>)
 
         if first16 == uuid {
             let mut dn_filtered: u8 = 0;
-            // Unpad Vision blocks until CMD_PADDING_END or CMD_PADDING_DIRECT.
+            let mut blocks_read: usize = 0;
+            // Unpad Vision blocks until CMD_PADDING_END, CMD_PADDING_DIRECT, or clean EOF at a block boundary.
             loop {
                 let mut bh = [0u8; 5];
-                if let Err(e) = reader.read_exact(&mut bh).await {
-                    log_error!(
-                        "vless/vision",
-                        "downlink Vision block header read error: {}",
-                        format_error_chain(&e)
-                    );
-                    let _ = app_w.shutdown().await;
-                    return;
+                let mut bh_got = 0usize;
+                while bh_got < 5 {
+                    match reader.read(&mut bh[bh_got..]).await {
+                        Ok(0) => {
+                            if bh_got == 0 && blocks_read > 0 {
+                                log_trace!(
+                                    "vless/vision",
+                                    "downlink clean EOF at Vision block boundary after {blocks_read} block(s)"
+                                );
+                            } else {
+                                log_error!(
+                                    "vless/vision",
+                                    "downlink Vision block header truncated at EOF ({bh_got}/5 bytes, blocks_read={blocks_read})"
+                                );
+                            }
+                            let _ = app_w.shutdown().await;
+                            return;
+                        }
+                        Ok(n) => bh_got += n,
+                        Err(e) => {
+                            log_error!(
+                                "vless/vision",
+                                "downlink Vision block header read error: {}",
+                                format_error_chain(&e)
+                            );
+                            let _ = app_w.shutdown().await;
+                            return;
+                        }
+                    }
                 }
                 let cmd = bh[0];
                 let content_len = u16::from_be_bytes([bh[1], bh[2]]) as usize;
@@ -423,6 +445,7 @@ pub fn wrap_vision(conn: VisionOuterConn, uuid: [u8; 16], vless_header: Vec<u8>)
                     }
                 }
 
+                blocks_read += 1;
                 match cmd {
                     CMD_PADDING_CONTINUE => continue,
                     CMD_PADDING_END => break,
@@ -548,6 +571,38 @@ mod tests {
         let mut resp = Vec::new();
         s.read_to_end(&mut resp).await.unwrap();
         assert_eq!(&resp, b"part1-part2-raw");
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vision_downlink_clean_eof_after_continue_block() {
+        let uuid = [0x24u8; 16];
+        let (client_end, mut server_end) = tokio::io::duplex(64 * 1024);
+
+        let srv = tokio::spawn(async move {
+            let mut hdr = [0u8; 4];
+            server_end.read_exact(&mut hdr).await.unwrap();
+            let mut u = [0u8; 16];
+            server_end.read_exact(&mut u).await.unwrap();
+            let mut bh = [0u8; 5];
+            server_end.read_exact(&mut bh).await.unwrap();
+            let clen = u16::from_be_bytes([bh[1], bh[2]]) as usize;
+            let plen = u16::from_be_bytes([bh[3], bh[4]]) as usize;
+            let mut skip = vec![0u8; clen + plen];
+            server_end.read_exact(&mut skip).await.unwrap();
+
+            // Server replies with a CMD_PADDING_CONTINUE block then closes cleanly at the block boundary.
+            server_end.write_all(&[0x00, 0x00]).await.unwrap();
+            let b1 = build_padded_block(Some(&uuid), CMD_PADDING_CONTINUE, b"alert-then-eof", false);
+            server_end.write_all(&b1).await.unwrap();
+            server_end.shutdown().await.unwrap();
+        });
+
+        let mut s = wrap_vision(plain_vision_conn(Box::new(client_end)), uuid, b"VLSH".to_vec());
+        s.write_all(b"probe").await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"alert-then-eof");
         srv.await.unwrap();
     }
 }
