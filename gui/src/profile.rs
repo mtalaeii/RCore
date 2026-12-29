@@ -156,6 +156,8 @@ fn default_sub_header() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiSettings {
     #[serde(default)]
+    pub setup_completed: bool,
+    #[serde(default)]
     pub core: CoreEngine,
     #[serde(default)]
     pub rcore_path: String,
@@ -202,6 +204,7 @@ fn default_log_level() -> String {
 impl Default for GuiSettings {
     fn default() -> Self {
         Self {
+            setup_completed: false,
             core: CoreEngine::Rcore,
             rcore_path: String::new(),
             singbox_path: String::new(),
