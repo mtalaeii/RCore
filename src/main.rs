@@ -27,8 +27,37 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, TUN, sing-box JSON, subscriptions) and diagnostics",
-    after_help = "Subscription examples:\n  rcore sub        -c \"https://sub.example.com/token\"\n  rcore run        -c \"https://sub.example.com/token\" --tun\n  rcore run        -c \"https://sub.example.com/token\" --sub-header sing-box --tun\n  rcore run        -c \"https://sub.example.com/token\" -H \"User-Agent: CustomClient/1.0\" -H \"X-Token: secret\"\n  rcore gen-config -c \"https://sub.example.com/token\" --sub-header xray --sub-node 2 > config.json"
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
+    after_help = "\
+Subcommand-specific options (run `rcore <COMMAND> --help` for full details):
+  run         --socks <ADDR>  --http <ADDR>  --mixed <ADDR>  --tun  --tun-name <NAME>  --no-auto-route
+  gen-config  --socks <ADDR>  --http <ADDR>  --tun  --tun-name <NAME>
+  real-delay  --url <URL>
+  ws          --url <URL>
+  loss        --url <URL>
+  all         --url <URL>  --ws-url <URL>
+
+Examples:
+  # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
+  rcore run        -c \"vless://...\"
+  rcore run        -c \"vless://...\" --tun
+  rcore run        -c config.json --tun --tun-name rcore0
+  rcore run        -c config.json --mixed 127.0.0.1:10808
+
+  # Subscriptions (list nodes, inspect a node, run, or generate sing-box JSON)
+  rcore sub        -c \"https://sub.example.com/token\"
+  rcore sub        -c \"https://sub.example.com/token\" --sub-header sing-box
+  rcore info       -c \"https://sub.example.com/token\" --sub-node 2
+  rcore run        -c \"https://sub.example.com/token\" --sub-header sing-box --tun
+  rcore run        -c \"https://sub.example.com/token\" -H \"User-Agent: CustomClient/1.0\" -H \"X-Token: secret\"
+  rcore gen-config -c \"https://sub.example.com/token\" --sub-header xray --sub-node 2 --tun > config.json
+
+  # Inspect & diagnose any link, file, inline JSON, or subscription node
+  rcore info       -c \"vless://...\"
+  rcore info       -c config.json
+  rcore real-delay -c config.json
+  rcore loss       -c links.txt -n 30
+  rcore all        -c \"https://sub.example.com/token\" --sub-node 1"
 )]
 struct Cli {
     /// Config source: `vless://` or `vmess://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
@@ -90,7 +119,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start the proxy core (SOCKS5, HTTP, Mixed, and/or Linux TUN system tunnel)
+    /// Start the proxy core (SOCKS5, HTTP, Mixed, and/or Linux/Windows TUN system tunnel)
+    #[command(
+        after_help = "\
+Examples:
+  rcore run -c \"vless://...\"
+  rcore run -c \"vless://...\" --tun
+  rcore run -c config.json --socks 127.0.0.1:1080 --http 127.0.0.1:8080
+  rcore run -c config.json --mixed 127.0.0.1:10808
+  rcore run -c \"https://sub.example.com/token\" --sub-header sing-box --sub-node 1 --tun"
+    )]
     Run {
         /// Listen address for SOCKS5 proxy (e.g. 127.0.0.1:1080)
         #[arg(long)]
@@ -112,24 +150,53 @@ enum Cmd {
         #[arg(long, default_value = "rcore0")]
         tun_name: String,
 
-        /// Disable automatic netlink route installation when --tun is enabled
+        /// Disable automatic route installation when --tun is enabled
         #[arg(long)]
         no_auto_route: bool,
     },
     /// Generate a `sing-box`-compatible JSON config from `-c` and print to stdout
+    #[command(
+        after_help = "\
+Examples:
+  rcore gen-config -c \"vless://...\" > config.json
+  rcore gen-config -c \"vless://...\" --tun > config.json
+  rcore gen-config -c \"https://sub.example.com/token\" --sub-node 2 --tun > config.json"
+    )]
     GenConfig {
+        /// SOCKS5 inbound listen address in generated config
         #[arg(long, default_value = "127.0.0.1:1080")]
         socks: SocketAddr,
+        /// HTTP inbound listen address in generated config
         #[arg(long, default_value = "127.0.0.1:8080")]
         http: SocketAddr,
+        /// Include a dual-stack TUN inbound (auto_route + DNS hijack) in generated config
         #[arg(long)]
         tun: bool,
+        /// TUN interface name in generated config (used with --tun)
         #[arg(long, default_value = "rcore0")]
         tun_name: String,
     },
     /// Fetch a subscription URL (`http://`/`https://`) and list its metadata and available nodes
+    #[command(
+        after_help = "\
+Examples:
+  rcore sub -c \"https://sub.example.com/token\"
+  rcore sub -c \"https://sub.example.com/token\" --sub-header sing-box
+  rcore sub -c \"https://sub.example.com/token\" -H \"User-Agent: CustomClient/1.0\" -H \"X-Token: secret\""
+    )]
     Sub,
-    /// Decode and show a `vless://` or `vmess://` config (supports subscription URLs via `-c`)
+    /// Decode and display proxy node details from a share link, subscription URL, .txt file, or sing-box JSON
+    #[command(
+        after_help = "\
+Examples:
+  rcore info -c \"vless://...\"
+  rcore info -c \"vmess://...\"
+  rcore info -c config.json
+  rcore info -c links.txt
+  rcore info -c \"https://sub.example.com/token\"
+  rcore info -c \"https://sub.example.com/token\" --sub-node 2
+  rcore info -c \"https://sub.example.com/token\" --sub-header sing-box --sub-node \"DE\""
+    )]
     Info,
     /// TCP handshake latency to the server
     Tcping,
@@ -137,23 +204,28 @@ enum Cmd {
     Ping,
     /// HTTP(S) request through the proxy
     RealDelay {
+        /// Target HTTP(S) URL to fetch through the proxy
         #[arg(long, default_value = real_delay::DEFAULT_URL)]
         url: String,
     },
     /// WebSocket echo through the proxy
     Ws {
+        /// Target ws:// or wss:// echo URL to test through the proxy
         #[arg(long, default_value = websocket::DEFAULT_URL)]
         url: String,
     },
     /// Packet-loss focused run (ICMP + TCP + proxy requests)
     Loss {
+        /// Target HTTP(S) URL for proxy request loss check
         #[arg(long, default_value = real_delay::DEFAULT_URL)]
         url: String,
     },
     /// Run every diagnostic probe and print a summary
     All {
+        /// Target HTTP(S) URL for real-delay and loss probes
         #[arg(long, default_value = real_delay::DEFAULT_URL)]
         url: String,
+        /// Target ws:// or wss:// URL for WebSocket echo probe
         #[arg(long, default_value = websocket::DEFAULT_URL)]
         ws_url: String,
     },
@@ -692,5 +764,24 @@ mod tests {
         let link = load_proxy_link(Some(sb_json.into()), &sub_opts).await.unwrap();
         assert_eq!(link.address(), "proxy.example.com");
         assert_eq!(link.port(), 443);
+    }
+
+    #[test]
+    fn help_output_includes_subcommand_flags_and_info_examples() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        for needle in [
+            "--tun",
+            "--socks",
+            "--http",
+            "--mixed",
+            "--tun-name",
+            "--no-auto-route",
+            "rcore info",
+            "rcore sub",
+            "--sub-node",
+        ] {
+            assert!(help.contains(needle), "top-level --help missing '{needle}':\n{help}");
+        }
     }
 }
