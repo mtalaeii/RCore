@@ -10,7 +10,7 @@ mod theme;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::event::{self, Event, Status};
 use iced::keyboard;
@@ -28,11 +28,11 @@ use core::{
     check_core_version, probe_profile_latency, resolve_core_binary, run_rcore_diagnostic,
     CoreRuntime, DiagnosticKind, LogEntry, LogLevelTag,
 };
-use downloader::{download_core, fetch_subscription_http};
+use downloader::{download_core, fetch_subscription_http, FetchedSubscription};
 use graph::{format_speed, format_total_bytes, GraphWindow, SpeedGraph, TrafficTracker};
 use profile::{
     generate_runtime_config, parse_bulk_profiles, AppTheme, CoreEngine, PersistedState, Profile,
-    RoutingMode, SubscriptionItem, SystemProxyMode,
+    RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
 };
 
 fn build_window_settings() -> window::Settings {
@@ -125,6 +125,10 @@ struct App {
     sub_name_input: String,
     sub_url_input: String,
     sub_header_input: String,
+    editing_sub_idx: Option<usize>,
+    edit_sub_name: String,
+    edit_sub_url: String,
+    edit_sub_header: String,
     socks_port_input: String,
     http_port_input: String,
     log_filter: LogFilter,
@@ -171,12 +175,19 @@ enum Message {
     SubUrlChanged(String),
     SubHeaderChanged(String),
     AddSubscription,
+    StartEditSubscription(usize),
+    EditSubNameChanged(String),
+    EditSubUrlChanged(String),
+    EditSubHeaderChanged(String),
+    SaveEditSubscription(bool),
+    CancelEditSubscription,
     UpdateSubscription(usize),
     UpdateCurrentGroupSub,
     UpdateAllSubscriptions,
-    SubscriptionFetched(usize, Result<String, String>),
+    SubscriptionFetched(usize, Result<FetchedSubscription, String>),
     DeleteSubscription(usize),
     DeleteCurrentGroup,
+    OpenExternalUrl(String),
     ConnectProfile(u64),
     StopCore,
     RestartCore,
@@ -299,6 +310,10 @@ impl App {
             sub_name_input: String::new(),
             sub_url_input: String::new(),
             sub_header_input: "xray".into(),
+            editing_sub_idx: None,
+            edit_sub_name: String::new(),
+            edit_sub_url: String::new(),
+            edit_sub_header: String::new(),
             socks_port_input,
             http_port_input,
             log_filter: LogFilter::All,
@@ -654,6 +669,7 @@ impl App {
                     self.state.settings.setup_completed = true;
                     self.save_state();
                 }
+                self.editing_sub_idx = None;
                 self.active_modal = None;
                 Task::none()
             }
@@ -820,6 +836,7 @@ impl App {
                     name: name.clone(),
                     url: url.clone(),
                     header: header.clone(),
+                    info: None,
                 });
                 self.selected_group = name;
                 self.sub_name_input.clear();
@@ -836,6 +853,91 @@ impl App {
                         },
                         move |res| Message::SubscriptionFetched(idx, res),
                     );
+                }
+                Task::none()
+            }
+            Message::StartEditSubscription(idx) => {
+                if let Some(sub) = self.state.subscriptions.get(idx) {
+                    self.editing_sub_idx = Some(idx);
+                    self.edit_sub_name = sub.name.clone();
+                    self.edit_sub_url = sub.url.clone();
+                    self.edit_sub_header = sub.header.clone();
+                }
+                Task::none()
+            }
+            Message::EditSubNameChanged(v) => {
+                self.edit_sub_name = v;
+                Task::none()
+            }
+            Message::EditSubUrlChanged(v) => {
+                self.edit_sub_url = v;
+                Task::none()
+            }
+            Message::EditSubHeaderChanged(v) => {
+                self.edit_sub_header = v;
+                Task::none()
+            }
+            Message::CancelEditSubscription => {
+                self.editing_sub_idx = None;
+                Task::none()
+            }
+            Message::SaveEditSubscription(also_update) => {
+                if let Some(idx) = self.editing_sub_idx {
+                    let updated = if let Some(sub) = self.state.subscriptions.get_mut(idx) {
+                        let old_name = sub.name.clone();
+                        let new_name = {
+                            let t = self.edit_sub_name.trim();
+                            if t.is_empty() {
+                                old_name.clone()
+                            } else {
+                                t.to_string()
+                            }
+                        };
+                        let new_url = self.edit_sub_url.trim().to_string();
+                        let new_header = {
+                            let h = self.edit_sub_header.trim();
+                            if h.is_empty() {
+                                "xray".to_string()
+                            } else {
+                                h.to_string()
+                            }
+                        };
+                        let url_changed = sub.url != new_url;
+                        sub.name = new_name.clone();
+                        sub.url = new_url.clone();
+                        sub.header = new_header;
+                        if url_changed {
+                            sub.info = None;
+                        }
+                        Some((old_name, new_name, new_url))
+                    } else {
+                        None
+                    };
+
+                    self.editing_sub_idx = None;
+                    if let Some((old_name, new_name, new_url)) = updated {
+                        if old_name != new_name {
+                            for p in &mut self.state.profiles {
+                                if p.group == old_name {
+                                    p.group = new_name.clone();
+                                }
+                            }
+                            if self.selected_group == old_name {
+                                self.selected_group = new_name.clone();
+                            }
+                        }
+                        self.status_note = format!("Saved group '{new_name}'");
+                        self.runtime.push_log(
+                            LogLevelTag::Info,
+                            format!("[sub] updated group settings for '{new_name}'"),
+                        );
+                        self.save_state();
+                        if also_update
+                            && (new_url.starts_with("http://") || new_url.starts_with("https://"))
+                        {
+                            return self.update(Message::UpdateSubscription(idx));
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -904,10 +1006,15 @@ impl App {
                     return Task::none();
                 };
                 match res {
-                    Ok(body) => {
+                    Ok(fetched) => {
+                        if let Some(ref info) = fetched.info {
+                            if let Some(slot) = self.state.subscriptions.get_mut(idx) {
+                                slot.info = Some(info.clone());
+                            }
+                        }
                         let group = sub.name.clone();
                         let mut next_id = self.state.next_id.max(1);
-                        let parsed = parse_bulk_profiles(&body, &group, &mut next_id);
+                        let parsed = parse_bulk_profiles(&fetched.body, &group, &mut next_id);
                         if parsed.is_empty() {
                             let msg = format!(
                                 "Subscription '{}' returned 0 supported nodes (try header 'xray' or 'sing-box')",
@@ -915,6 +1022,7 @@ impl App {
                             );
                             self.status_note = msg.clone();
                             self.runtime.push_log(LogLevelTag::Warn, format!("[sub] {msg}"));
+                            self.save_state();
                         } else {
                             self.state.next_id = next_id;
                             self.state.profiles.retain(|p| p.group != group);
@@ -943,6 +1051,13 @@ impl App {
             }
             Message::DeleteSubscription(idx) => {
                 if idx < self.state.subscriptions.len() {
+                    if let Some(ei) = self.editing_sub_idx {
+                        if ei == idx {
+                            self.editing_sub_idx = None;
+                        } else if ei > idx {
+                            self.editing_sub_idx = Some(ei - 1);
+                        }
+                    }
                     let removed = self.state.subscriptions.remove(idx);
                     self.state.profiles.retain(|p| p.group != removed.name);
                     if self.selected_group == removed.name {
@@ -961,10 +1076,26 @@ impl App {
                 } else {
                     self.state.profiles.retain(|p| p.group != g);
                     self.state.subscriptions.retain(|s| s.name != g);
+                    self.editing_sub_idx = None;
                     self.selected_group = "Default".into();
                     self.status_note = format!("Deleted group '{g}'");
                 }
                 self.save_state();
+                Task::none()
+            }
+            Message::OpenExternalUrl(url) => {
+                match open_external_url(&url) {
+                    Ok(()) => {
+                        self.status_note = format!("Opened {url}");
+                    }
+                    Err(e) => {
+                        self.status_note = format!("Failed opening URL: {e}");
+                        self.runtime.push_log(
+                            LogLevelTag::Warn,
+                            format!("[gui] failed opening URL '{url}': {e}"),
+                        );
+                    }
+                }
                 Task::none()
             }
             Message::ConnectProfile(id) => {
@@ -1038,8 +1169,8 @@ impl App {
                 self.diag_busy = false;
                 self.diag_output = out.clone();
                 if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == id) {
-                    if let Some(m) = ms {
-                        p.latency_ms = Some(m);
+                    if kind != DiagnosticKind::Info {
+                        p.latency_ms = ms;
                     }
                     if let Some(b) = badge.clone() {
                         p.test_result = Some(b);
@@ -1354,7 +1485,10 @@ impl App {
                 GlobalKeyAction::Escape => {
                     self.open_menu = None;
                     self.context_menu = None;
-                    if self.active_modal.is_some() && self.active_modal != Some(Modal::FirstRunSetup)
+                    if self.editing_sub_idx.is_some() {
+                        self.editing_sub_idx = None;
+                    } else if self.active_modal.is_some()
+                        && self.active_modal != Some(Modal::FirstRunSetup)
                     {
                         self.active_modal = None;
                     }
@@ -1684,18 +1818,25 @@ impl App {
                 } else {
                     String::new()
                 };
+                let is_bad = test_text.contains("Fail")
+                    || test_text.contains("Timeout")
+                    || test_text.contains("Error")
+                    || test_text.contains("100.0%")
+                    || test_text.contains("100%");
                 let test_color = if is_testing {
                     Color::from_rgb(0.45, 0.75, 0.98)
-                } else if test_text.contains("Fail") || test_text.contains("Timeout") || test_text.contains("Error") {
+                } else if is_bad {
                     Color::from_rgb(0.95, 0.44, 0.44)
                 } else if let Some(ms) = p.latency_ms {
                     if ms < 250 {
                         Color::from_rgb(0.28, 0.84, 0.52)
-                    } else if ms < 600 {
+                    } else if ms < 800 {
                         Color::from_rgb(0.96, 0.76, 0.25)
                     } else {
-                        Color::from_rgb(0.96, 0.45, 0.45)
+                        Color::from_rgb(0.95, 0.58, 0.25)
                     }
+                } else if test_text.contains("0.0%") {
+                    Color::from_rgb(0.28, 0.84, 0.52)
                 } else {
                     Color::from_rgb(0.68, 0.73, 0.80)
                 };
@@ -1757,8 +1898,25 @@ impl App {
             }
         }
 
+        let mut table_col = column![].spacing(0);
+        if let Some((sub_idx, sub)) = self
+            .state
+            .subscriptions
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == self.selected_group)
+        {
+            if let Some(ref info) = sub.info {
+                if info.has_display_info() {
+                    table_col = table_col.push(self.view_sub_info_bar(sub_idx, sub, info));
+                }
+            }
+        }
+        table_col = table_col.push(header);
+        table_col = table_col.push(scrollable(rows).height(Length::Fill));
+
         container(
-            container(column![header, scrollable(rows).height(Length::Fill)].spacing(0))
+            container(table_col)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(theme::table_surface),
@@ -1767,6 +1925,130 @@ impl App {
         .width(Length::Fill)
         .height(Length::FillPortion(6))
         .into()
+    }
+
+    /// Throne-style subscription traffic/expiry banner shown above the table header
+    /// whenever the active group's subscription response returned `subscription-userinfo` /
+    /// `profile-title` / `profile-web-page-url` / `support-url` headers.
+    fn view_sub_info_bar<'a>(
+        &'a self,
+        sub_idx: usize,
+        sub: &'a SubscriptionItem,
+        info: &'a SubscriptionInfo,
+    ) -> Element<'a, Message> {
+        let title = info
+            .profile_title
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sub.name);
+
+        let mut bar = row![text(title).size(12.5)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+        let used = info.used_bytes();
+        if let Some(total) = info.total {
+            if total > 0 {
+                let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
+                let pct = ((used as f64 / total as f64) * 100.0).round() as u64;
+                let bar_color = if pct >= 90 {
+                    Color::from_rgb(0.88, 0.34, 0.34)
+                } else if pct >= 75 {
+                    Color::from_rgb(0.92, 0.68, 0.20)
+                } else {
+                    Color::from_rgb(0.24, 0.72, 0.34)
+                };
+                let bar_width = 132.0f32;
+                let inner_width = bar_width - 4.0;
+                let fill_width = (inner_width * ratio as f32)
+                    .round()
+                    .clamp(if used > 0 { 2.0 } else { 0.0 }, inner_width);
+                let fill = container(space::horizontal().width(Length::Fixed(fill_width)))
+                    .height(Length::Fixed(8.0))
+                    .style(move |_theme| theme::progress_fill(bar_color));
+                let track = container(fill)
+                    .width(Length::Fixed(bar_width))
+                    .height(Length::Fixed(10.0))
+                    .padding(1)
+                    .style(theme::progress_track);
+
+                bar = bar.push(track);
+                bar = bar.push(
+                    text(format!(
+                        "{} / {} ({pct}%)",
+                        format_total_bytes(used),
+                        format_total_bytes(total)
+                    ))
+                    .size(11.5)
+                    .color(Color::from_rgb(0.76, 0.80, 0.85)),
+                );
+            } else {
+                bar = bar.push(
+                    text(format!("{} / ∞", format_total_bytes(used)))
+                        .size(11.5)
+                        .color(Color::from_rgb(0.76, 0.80, 0.85)),
+                );
+            }
+        } else if info.upload.is_some() || info.download.is_some() {
+            bar = bar.push(
+                text(format!("Used: {}", format_total_bytes(used)))
+                    .size(11.5)
+                    .color(Color::from_rgb(0.76, 0.80, 0.85)),
+            );
+        }
+
+        if let Some(exp) = info.expire {
+            let (exp_label, exp_color) = format_sub_expiry(exp);
+            bar = bar.push(
+                text("•")
+                    .size(11)
+                    .color(Color::from_rgb(0.48, 0.52, 0.58)),
+            );
+            bar = bar.push(text(exp_label).size(11.5).color(exp_color));
+        }
+
+        bar = bar.push(space::horizontal());
+
+        let has_links = info.web_page_url.is_some() || info.support_url.is_some();
+        if has_links {
+            bar = bar.push(
+                text("|")
+                    .size(12)
+                    .color(Color::from_rgb(0.36, 0.40, 0.46)),
+            );
+        }
+        if let Some(ref portal) = info.web_page_url {
+            let url = portal.clone();
+            bar = bar.push(
+                button(text("↗ Portal").size(11.5))
+                    .padding([2, 7])
+                    .style(|t, s| theme::menu_item(t, s, false))
+                    .on_press(Message::OpenExternalUrl(url)),
+            );
+        }
+        if let Some(ref support) = info.support_url {
+            let url = support.clone();
+            bar = bar.push(
+                button(text("✉ Support").size(11.5))
+                    .padding([2, 7])
+                    .style(|t, s| theme::menu_item(t, s, false))
+                    .on_press(Message::OpenExternalUrl(url)),
+            );
+        }
+
+        let updating = self.updating_subs.contains(&sub_idx);
+        bar = bar.push(
+            button(text(if updating { "..." } else { "↻" }).size(11.5))
+                .padding([2, 7])
+                .style(|t, s| theme::menu_item(t, s, false))
+                .on_press(Message::UpdateSubscription(sub_idx)),
+        );
+
+        container(bar)
+            .padding([5, 12])
+            .width(Length::Fill)
+            .style(theme::sub_info_bar)
+            .into()
     }
 
     /// Throne Bottom Tabbed Panel: `[ Logs ] [ Diagnostics ] [ Traffic Graph ]`.
@@ -1976,7 +2258,7 @@ impl App {
                 .size(11)
                 .padding([3, 6]),
             text("WS URL:").size(11),
-            text_input("wss://echo.websocket.events", &self.state.settings.ws_url)
+            text_input("wss://echo.websocket.org/", &self.state.settings.ws_url)
                 .on_input(Message::WsUrlChanged)
                 .width(Length::FillPortion(3))
                 .size(11)
@@ -2507,7 +2789,7 @@ impl App {
             .align_y(Alignment::Center),
             row![
                 text("WS Echo URL:").width(Length::Fixed(120.0)).size(12),
-                text_input("wss://echo.websocket.events", &self.state.settings.ws_url)
+                text_input("wss://echo.websocket.org/", &self.state.settings.ws_url)
                     .on_input(Message::WsUrlChanged)
                     .size(12),
             ]
@@ -2647,32 +2929,115 @@ impl App {
                 .iter()
                 .filter(|p| p.group == sub.name)
                 .count();
-            list = list.push(
-                container(
-                    row![
-                        column![
-                            text(format!("{}  ({node_count} nodes)", sub.name)).size(13),
-                            text(if sub.url.is_empty() {
-                                "Local group (no subscription URL)".into()
-                            } else {
-                                format!("{}  [Header: {}]", sub.url, sub.header)
-                            })
-                            .size(11)
-                            .color(Color::from_rgb(0.64, 0.70, 0.77)),
-                        ]
-                        .spacing(2),
-                        space::horizontal(),
-                        button(text(if updating { "Updating..." } else { "↻ Update" }).size(11))
+            let is_editing = self.editing_sub_idx == Some(idx);
+
+            if is_editing {
+                let has_http_url = self.edit_sub_url.trim().starts_with("http://")
+                    || self.edit_sub_url.trim().starts_with("https://");
+                let mut action_row = row![
+                    text("Name:").size(11.5),
+                    text_input("Group name", &self.edit_sub_name)
+                        .on_input(Message::EditSubNameChanged)
+                        .on_submit(Message::SaveEditSubscription(false))
+                        .width(Length::Fixed(150.0))
+                        .size(12),
+                    text("Header:").size(11.5),
+                    text_input("xray / sing-box", &self.edit_sub_header)
+                        .on_input(Message::EditSubHeaderChanged)
+                        .on_submit(Message::SaveEditSubscription(false))
+                        .width(Length::Fixed(120.0))
+                        .size(12),
+                    space::horizontal(),
+                    button(text("Save").size(11))
+                        .padding([4, 10])
+                        .style(|t, s| theme::action_pill(t, s, true))
+                        .on_press(Message::SaveEditSubscription(false)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+
+                if has_http_url {
+                    action_row = action_row.push(
+                        button(text("Save & Update").size(11))
                             .padding([4, 10])
                             .style(|t, s| theme::range_button(t, s, true))
-                            .on_press(Message::UpdateSubscription(idx)),
-                        button(text("Delete").size(11))
-                            .padding([4, 10])
-                            .style(|t, s| theme::menu_item(t, s, true))
-                            .on_press(Message::DeleteSubscription(idx)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
+                            .on_press(Message::SaveEditSubscription(true)),
+                    );
+                }
+                action_row = action_row.push(
+                    button(text("Cancel").size(11))
+                        .padding([4, 10])
+                        .style(|t, s| theme::action_pill(t, s, false))
+                        .on_press(Message::CancelEditSubscription),
+                );
+
+                let url_row = row![
+                    text("URL:").size(11.5).width(Length::Fixed(36.0)),
+                    text_input("Optional subscription URL (https://...)", &self.edit_sub_url)
+                        .on_input(Message::EditSubUrlChanged)
+                        .on_submit(Message::SaveEditSubscription(false))
+                        .width(Length::Fill)
+                        .size(12),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+
+                list = list.push(
+                    container(column![action_row, url_row].spacing(6))
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(theme::selected_card),
+                );
+                continue;
+            }
+
+            let url_line = if sub.url.is_empty() {
+                "Local group (no subscription URL)".to_string()
+            } else {
+                format!("{}  [Header: {}]", truncate_middle(&sub.url, 52), sub.header)
+            };
+
+            let mut info_col = column![
+                text(format!("{}  ({node_count} nodes)", sub.name)).size(13),
+                text(url_line)
+                    .size(11)
+                    .color(Color::from_rgb(0.64, 0.70, 0.77)),
+            ]
+            .spacing(2)
+            .width(Length::Fill);
+
+            if let Some(ref info) = sub.info {
+                if let Some(summary) = format_sub_info_compact(info) {
+                    info_col = info_col.push(
+                        text(summary)
+                            .size(10.5)
+                            .color(Color::from_rgb(0.45, 0.78, 0.62)),
+                    );
+                }
+            }
+
+            let actions = row![
+                button(text("Edit").size(11))
+                    .padding([4, 10])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::StartEditSubscription(idx)),
+                button(text(if updating { "Updating..." } else { "↻ Update" }).size(11))
+                    .padding([4, 10])
+                    .style(|t, s| theme::range_button(t, s, true))
+                    .on_press(Message::UpdateSubscription(idx)),
+                button(text("Delete").size(11))
+                    .padding([4, 10])
+                    .style(|t, s| theme::menu_item(t, s, true))
+                    .on_press(Message::DeleteSubscription(idx)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            list = list.push(
+                container(
+                    row![info_col, actions]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
                 )
                 .padding(8)
                 .width(Length::Fill)
@@ -2698,6 +3063,7 @@ impl App {
                 text_input("Optional subscription URL (https://...)", &self.sub_url_input)
                     .on_input(Message::SubUrlChanged)
                     .on_submit(Message::AddSubscription)
+                    .width(Length::Fill)
                     .size(12),
                 text_input("xray / sing-box", &self.sub_header_input)
                     .on_input(Message::SubHeaderChanged)
@@ -2710,7 +3076,7 @@ impl App {
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            scrollable(list).height(Length::Fixed(240.0)),
+            scrollable(list).height(Length::Fixed(280.0)),
             row![
                 button(text("Update All Subscriptions").size(11.5))
                     .padding([5, 12])
@@ -2781,4 +3147,115 @@ fn detect_initial_status(engine: CoreEngine, custom: &str) -> String {
         Some(p) => format!("Ready ({})", p.display()),
         None => "Not found — click ⬇ Download or Browse...".into(),
     }
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 12 {
+        return s.to_string();
+    }
+    let tail_len = 12usize.min(max_chars / 3);
+    let head_len = max_chars.saturating_sub(tail_len + 3);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}...{tail}")
+}
+
+fn format_utc_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn format_sub_expiry(expire: u64) -> (String, Color) {
+    if expire == 0 {
+        return ("∞".into(), Color::from_rgb(0.68, 0.74, 0.80));
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let date = format_utc_date(expire);
+    if expire <= now {
+        (
+            format!("Expired ({date})"),
+            Color::from_rgb(0.95, 0.44, 0.44),
+        )
+    } else {
+        let rem = expire - now;
+        let days = rem / 86_400;
+        let hours = (rem % 86_400) / 3600;
+        if days > 0 {
+            let color = if days <= 3 {
+                Color::from_rgb(0.96, 0.72, 0.25)
+            } else {
+                Color::from_rgb(0.72, 0.78, 0.84)
+            };
+            (format!("{days}d left ({date})"), color)
+        } else {
+            (
+                format!("{hours}h left ({date})"),
+                Color::from_rgb(0.96, 0.72, 0.25),
+            )
+        }
+    }
+}
+
+fn format_sub_info_compact(info: &SubscriptionInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    let used = info.used_bytes();
+    if let Some(total) = info.total {
+        if total > 0 {
+            let pct = ((used as f64 / total as f64) * 100.0).round() as u64;
+            parts.push(format!(
+                "{} / {} ({pct}%)",
+                format_total_bytes(used),
+                format_total_bytes(total)
+            ));
+        } else {
+            parts.push(format!("{} / ∞", format_total_bytes(used)));
+        }
+    } else if info.upload.is_some() || info.download.is_some() {
+        parts.push(format!("Used: {}", format_total_bytes(used)));
+    }
+    if let Some(exp) = info.expire {
+        let (lbl, _) = format_sub_expiry(exp);
+        parts.push(lbl);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  •  "))
+    }
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let allowed = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("tg://")
+        || trimmed.starts_with("mailto:");
+    if !allowed {
+        return Err("unsupported URL scheme".into());
+    }
+    #[cfg(target_os = "linux")]
+    let res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(windows)]
+    let res = std::process::Command::new("explorer").arg(trimmed).spawn();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let res: std::io::Result<std::process::Child> =
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unsupported OS"));
+
+    res.map(|_| ()).map_err(|e| e.to_string())
 }

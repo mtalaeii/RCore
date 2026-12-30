@@ -107,6 +107,53 @@ pub fn table_header(theme: &Theme) -> container::Style {
     }
 }
 
+/// Throne-style subscription info banner directly above the server table header.
+pub fn sub_info_bar(theme: &Theme) -> container::Style {
+    let (bg, border) = if is_light(theme) {
+        (Color::from_rgb(0.95, 0.96, 0.98), Color::from_rgb(0.78, 0.80, 0.84))
+    } else {
+        (Color::from_rgb(0.125, 0.137, 0.149), Color::from_rgb(0.220, 0.235, 0.251)) // #202326
+    };
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn progress_track(theme: &Theme) -> container::Style {
+    let (bg, border) = if is_light(theme) {
+        (Color::from_rgb(0.86, 0.88, 0.91), Color::from_rgb(0.74, 0.77, 0.82))
+    } else {
+        (Color::from_rgb(0.086, 0.094, 0.104), Color::from_rgb(0.255, 0.275, 0.298))
+    };
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn progress_fill(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn table_row(theme: &Theme, idx: usize, selected: bool, running_this: bool) -> container::Style {
     let light = is_light(theme);
     let bg = if running_this {

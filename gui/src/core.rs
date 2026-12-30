@@ -401,9 +401,9 @@ pub async fn run_rcore_diagnostic(
             DiagnosticKind::Ws => {
                 cmd.args(["ws", "-c", &profile.raw, "-n", "3", "-t", "6", "--no-color"]);
                 if !ws_url.trim().is_empty() {
-                    cmd.args(["--ws-url", ws_url.trim()]);
+                    cmd.args(["--url", ws_url.trim()]);
                 }
-                20
+                24
             }
             DiagnosticKind::Tcping => {
                 cmd.args(["tcping", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
@@ -418,7 +418,7 @@ pub async fn run_rcore_diagnostic(
                 if !diag_url.trim().is_empty() {
                     cmd.args(["--url", diag_url.trim()]);
                 }
-                28
+                45
             }
             DiagnosticKind::All => {
                 cmd.args(["all", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
@@ -428,7 +428,7 @@ pub async fn run_rcore_diagnostic(
                 if !ws_url.trim().is_empty() {
                     cmd.args(["--ws-url", ws_url.trim()]);
                 }
-                35
+                60
             }
             DiagnosticKind::Info => {
                 cmd.args(["info", "-c", &profile.raw, "--no-color"]);
@@ -525,6 +525,112 @@ pub async fn run_rcore_diagnostic(
     )
 }
 
+fn parse_stats_summary_line(line: &str) -> Option<(Option<usize>, Option<String>, Option<u32>)> {
+    if !line.contains("sent ") || !line.contains("min/avg/max/med") {
+        return None;
+    }
+
+    let ok_count = line.find("ok ").and_then(|pos| {
+        let rest = &line[pos + 3..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<usize>().ok()
+    });
+
+    let loss_str = line.find("loss ").and_then(|pos| {
+        let rest = &line[pos + 5..];
+        let tok: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '%')
+            .collect();
+        if tok.ends_with('%') && tok.len() > 1 {
+            Some(tok)
+        } else {
+            None
+        }
+    });
+
+    let avg_ms = line.find("min/avg/max/med ").and_then(|pos| {
+        let rest = line[pos + "min/avg/max/med ".len()..].trim_start();
+        let quad = rest.split_whitespace().next()?;
+        let avg_tok = quad.split('/').nth(1)?;
+        let val = avg_tok.parse::<f64>().ok()?;
+        Some(val.round().max(1.0) as u32)
+    });
+
+    Some((ok_count, loss_str, avg_ms))
+}
+
+fn parse_percent_token(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        if let Some(num) = tok.strip_suffix('%') {
+            if num.parse::<f64>().is_ok() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_single_probe_ms(line: &str) -> Option<u32> {
+    let l = line.trim();
+    if let Some(pos) = l.find("avg=") {
+        let rest = &l[pos + 4..];
+        let num: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(v) = num.parse::<f64>() {
+            return Some(v.round().max(1.0) as u32);
+        }
+    }
+    let parts: Vec<&str> = l.split_whitespace().collect();
+    // `#1   1153.1 ms`
+    if parts.len() >= 3 && parts[0].starts_with('#') && parts[2] == "ms" {
+        if let Ok(v) = parts[1].parse::<f64>() {
+            return Some(v.round().max(1.0) as u32);
+        }
+    }
+    // `seq 1   42.5 ms` or `msg #1   210.4 ms`
+    if parts.len() >= 4
+        && (parts[0] == "seq" || parts[0] == "msg")
+        && parts[3] == "ms"
+    {
+        if let Ok(v) = parts[2].parse::<f64>() {
+            return Some(v.round().max(1.0) as u32);
+        }
+    }
+    None
+}
+
+fn parse_ws_handshake_ms(line: &str) -> Option<u32> {
+    let l = line.trim();
+    if !l.starts_with("handshake OK") {
+        return None;
+    }
+    let pos = l.find(" in ")?;
+    let rest = &l[pos + 4..];
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let v = num.parse::<f64>().ok()?;
+    Some(v.round().max(1.0) as u32)
+}
+
+fn is_full_loss(loss: &str) -> bool {
+    loss.strip_suffix('%')
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| v >= 99.95)
+        .unwrap_or(false)
+}
+
+fn is_zero_loss(loss: &str) -> bool {
+    loss.strip_suffix('%')
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| v <= 0.05)
+        .unwrap_or(false)
+}
+
 fn summarize_diagnostic_output(
     kind: DiagnosticKind,
     text: &str,
@@ -533,63 +639,136 @@ fn summarize_diagnostic_output(
     if kind == DiagnosticKind::Info {
         return (None, None);
     }
+    if !ok {
+        return (Some("Fail".into()), None);
+    }
 
-    // Look for `avg=` or `min/avg/max` or `#1   123.4 ms`
-    let mut parsed_ms: Option<u32> = None;
-    let mut parsed_loss: Option<String> = None;
+    let mut last_summary: Option<(Option<usize>, Option<String>, Option<u32>)> = None;
+    let mut fallback_ms: Option<u32> = None;
+    let mut ws_handshake_ms: Option<u32> = None;
+    let mut in_packet_loss_section = false;
+    let mut proxy_loss: Option<String> = None;
+    let mut tcp_loss: Option<String> = None;
+    let mut icmp_loss: Option<String> = None;
+    let mut all_real_delay_ms: Option<u32> = None;
+    let mut all_real_delay_loss: Option<String> = None;
+    let mut all_not_working = false;
 
     for line in text.lines() {
         let l = line.trim();
-        if let Some(pos) = l.find("avg=") {
-            let rest = &l[pos + 4..];
-            let num: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            if let Ok(v) = num.parse::<f64>() {
-                parsed_ms = Some(v.round().max(1.0) as u32);
-            }
+        if l.starts_with("== Packet loss ==") {
+            in_packet_loss_section = true;
+            continue;
         }
-        if parsed_ms.is_none() && l.starts_with('#') {
-            let parts: Vec<&str> = l.split_whitespace().collect();
-            if parts.len() >= 3 && parts[2] == "ms" {
-                if let Ok(v) = parts[1].parse::<f64>() {
-                    parsed_ms = Some(v.round().max(1.0) as u32);
+        if in_packet_loss_section {
+            if let Some(rest) = l.strip_prefix("Proxy HTTP") {
+                proxy_loss = parse_percent_token(rest);
+            } else if let Some(rest) = l.strip_prefix("TCP connect") {
+                tcp_loss = parse_percent_token(rest);
+            } else if let Some(rest) = l.strip_prefix("ICMP") {
+                icmp_loss = parse_percent_token(rest);
+            }
+            continue;
+        }
+
+        if let Some(summary) = parse_stats_summary_line(l) {
+            last_summary = Some(summary);
+        }
+        if fallback_ms.is_none() {
+            fallback_ms = parse_single_probe_ms(l);
+        }
+        if ws_handshake_ms.is_none() {
+            ws_handshake_ms = parse_ws_handshake_ms(l);
+        }
+
+        if kind == DiagnosticKind::All {
+            if let Some(rest) = l.strip_prefix("Real delay") {
+                // Summary table row: `Real delay   320.0 ms   300.0 ms   12.0 ms   0.0%`
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 2 && parts[1] == "ms" {
+                    if let Ok(v) = parts[0].parse::<f64>() {
+                        all_real_delay_ms = Some(v.round().max(1.0) as u32);
+                    }
+                }
+                if let Some(pct) = parse_percent_token(rest) {
+                    all_real_delay_loss = Some(pct);
                 }
             }
-        }
-        if let Some(pos) = l.find("loss=") {
-            let rest = &l[pos + 5..];
-            let tok: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ')')
-                .collect();
-            if !tok.is_empty() {
-                parsed_loss = Some(tok);
-            }
-        } else if l.contains("% loss") {
-            for tok in l.split_whitespace() {
-                if tok.ends_with('%') {
-                    parsed_loss = Some(tok.to_string());
-                    break;
-                }
+            if l.starts_with("Proxy status") && l.contains("NOT WORKING") {
+                all_not_working = true;
             }
         }
     }
 
-    let badge = match (kind, parsed_ms, parsed_loss) {
-        (DiagnosticKind::RealDelay, Some(ms), _) => Some(format!("{ms} ms")),
-        (DiagnosticKind::Ws, Some(ms), _) => Some(format!("WS {ms} ms")),
-        (DiagnosticKind::Tcping, Some(ms), _) => Some(format!("TCP {ms} ms")),
-        (DiagnosticKind::Ping, Some(ms), _) => Some(format!("ICMP {ms} ms")),
-        (DiagnosticKind::Loss, Some(ms), Some(loss)) => Some(format!("{loss} | {ms}ms")),
-        (DiagnosticKind::Loss, None, Some(loss)) => Some(format!("Loss {loss}")),
-        (DiagnosticKind::All, Some(ms), Some(loss)) => Some(format!("{ms}ms ({loss})")),
-        (DiagnosticKind::All, Some(ms), None) => Some(format!("{ms} ms")),
-        (_, None, _) if ok => Some("OK".into()),
-        _ => Some("Fail".into()),
-    };
-    (badge, parsed_ms)
+    let (ok_count, summary_loss, summary_ms) = last_summary.unwrap_or((None, None, None));
+    let lower = text.to_ascii_lowercase();
+
+    match kind {
+        DiagnosticKind::Loss => {
+            let primary_loss = proxy_loss
+                .or(tcp_loss)
+                .or(icmp_loss)
+                .or(summary_loss);
+            let ms = summary_ms.or(fallback_ms);
+            match (primary_loss, ms) {
+                (Some(loss), _) if is_full_loss(&loss) => (Some(format!("Loss {loss}")), None),
+                (Some(loss), Some(ms)) => (Some(format!("{loss} | {ms}ms")), Some(ms)),
+                (Some(loss), None) => (Some(format!("Loss {loss}")), None),
+                (None, Some(ms)) => (Some(format!("{ms} ms")), Some(ms)),
+                (None, None) => (Some("Fail".into()), None),
+            }
+        }
+        DiagnosticKind::Ws => {
+            let ms = summary_ms.or(fallback_ms);
+            if let Some(ms) = ms {
+                let badge = match summary_loss {
+                    Some(ref l) if !is_zero_loss(l) => format!("WS {ms}ms ({l})"),
+                    _ => format!("WS {ms} ms"),
+                };
+                (Some(badge), Some(ms))
+            } else if let Some(hs) = ws_handshake_ms {
+                (Some(format!("WS HS {hs}ms")), Some(hs))
+            } else if lower.contains("timeout") && !lower.contains("failed:") {
+                (Some("WS Timeout".into()), None)
+            } else {
+                (Some("WS Fail".into()), None)
+            }
+        }
+        DiagnosticKind::All => {
+            if all_not_working {
+                return (Some("Fail".into()), None);
+            }
+            let ms = all_real_delay_ms.or(summary_ms).or(fallback_ms);
+            let loss = all_real_delay_loss.or(summary_loss);
+            match (ms, loss) {
+                (Some(ms), Some(l)) => (Some(format!("{ms}ms ({l})")), Some(ms)),
+                (Some(ms), None) => (Some(format!("{ms} ms")), Some(ms)),
+                (None, Some(l)) if is_full_loss(&l) => (Some(format!("Loss {l}")), None),
+                (None, _) => (Some("Fail".into()), None),
+            }
+        }
+        DiagnosticKind::RealDelay | DiagnosticKind::Tcping | DiagnosticKind::Ping => {
+            let ms = if ok_count == Some(0) {
+                None
+            } else {
+                summary_ms.or(fallback_ms)
+            };
+            if let Some(ms) = ms {
+                let badge = match kind {
+                    DiagnosticKind::RealDelay => format!("{ms} ms"),
+                    DiagnosticKind::Tcping => format!("TCP {ms} ms"),
+                    DiagnosticKind::Ping => format!("ICMP {ms} ms"),
+                    _ => format!("{ms} ms"),
+                };
+                (Some(badge), Some(ms))
+            } else if lower.contains("timeout") && !lower.contains("failed:") {
+                (Some("Timeout".into()), None)
+            } else {
+                (Some("Fail".into()), None)
+            }
+        }
+        DiagnosticKind::Info => (None, None),
+    }
 }
 
 /// Probe a single profile's latency (shortcut for Real-Delay).

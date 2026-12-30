@@ -147,12 +147,53 @@ pub struct Profile {
     pub rx_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubscriptionInfo {
+    #[serde(default)]
+    pub upload: Option<u64>,
+    #[serde(default)]
+    pub download: Option<u64>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub expire: Option<u64>,
+    #[serde(default)]
+    pub profile_title: Option<String>,
+    #[serde(default)]
+    pub web_page_url: Option<String>,
+    #[serde(default)]
+    pub support_url: Option<String>,
+    #[serde(default)]
+    pub update_interval_hours: Option<u64>,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+}
+
+impl SubscriptionInfo {
+    pub fn used_bytes(&self) -> u64 {
+        self.upload
+            .unwrap_or(0)
+            .saturating_add(self.download.unwrap_or(0))
+    }
+
+    pub fn has_display_info(&self) -> bool {
+        self.upload.is_some()
+            || self.download.is_some()
+            || self.total.is_some()
+            || self.expire.is_some()
+            || self.web_page_url.is_some()
+            || self.support_url.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionItem {
     pub name: String,
     pub url: String,
     #[serde(default = "default_sub_header")]
     pub header: String,
+    #[serde(default)]
+    pub info: Option<SubscriptionInfo>,
 }
 
 fn default_sub_header() -> String {
@@ -214,7 +255,7 @@ fn default_diag_url() -> String {
     "https://www.gstatic.com/generate_204".into()
 }
 fn default_ws_url() -> String {
-    "wss://echo.websocket.events".into()
+    "wss://echo.websocket.org/".into()
 }
 
 impl Default for GuiSettings {
@@ -312,7 +353,11 @@ impl PersistedState {
         let Ok(text) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut state: Self = serde_json::from_str(&text).unwrap_or_default();
+        if state.settings.ws_url.trim() == "wss://echo.websocket.events" {
+            state.settings.ws_url = default_ws_url();
+        }
+        state
     }
 
     pub fn save(&self) -> Result<()> {

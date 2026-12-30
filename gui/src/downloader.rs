@@ -4,13 +4,15 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 
-use crate::profile::{app_config_dir, CoreEngine};
+use crate::profile::{app_config_dir, CoreEngine, SubscriptionInfo};
 
 pub fn managed_cores_dir() -> PathBuf {
     app_config_dir().join("cores")
@@ -225,8 +227,121 @@ fn extract_from_targz(bytes: &[u8], bin_name: &str, target_path: &Path) -> Resul
     bail!("binary '{bin_name}' not found inside downloaded tar.gz archive")
 }
 
-/// Fetch a subscription URL over HTTPS using the requested header preset (`xray`, `sing-box`, or custom UA).
-pub async fn fetch_subscription_http(url: String, header: String) -> Result<String> {
+#[derive(Debug, Clone)]
+pub struct FetchedSubscription {
+    pub body: String,
+    pub info: Option<SubscriptionInfo>,
+}
+
+fn decode_b64_flexible(raw: &str) -> Option<Vec<u8>> {
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .ok()
+}
+
+fn decode_profile_title(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(b64) = t
+        .strip_prefix("base64:")
+        .or_else(|| t.strip_prefix("BASE64:"))
+    {
+        if let Some(bytes) = decode_b64_flexible(b64) {
+            if let Ok(s) = String::from_utf8(bytes) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    Some(t.to_string())
+}
+
+fn parse_u64_flexible(val: &str) -> Option<u64> {
+    let v = val.trim();
+    if let Ok(n) = v.parse::<u64>() {
+        return Some(n);
+    }
+    if let Ok(f) = v.parse::<f64>() {
+        if f.is_finite() && f >= 0.0 {
+            return Some(f.round() as u64);
+        }
+    }
+    None
+}
+
+fn parse_subscription_headers(headers: &reqwest::header::HeaderMap) -> Option<SubscriptionInfo> {
+    let mut info = SubscriptionInfo::default();
+
+    let header_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    if let Some(ui) = header_str("subscription-userinfo") {
+        for part in ui.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let Some(num) = parse_u64_flexible(v) else {
+                continue;
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "upload" => info.upload = Some(num),
+                "download" => info.download = Some(num),
+                "total" => info.total = Some(num),
+                "expire" => {
+                    // Normalize millisecond timestamps if a panel emits ms instead of unix secs.
+                    let secs = if num > 10_000_000_000 { num / 1000 } else { num };
+                    info.expire = Some(secs);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(title) = header_str("profile-title") {
+        info.profile_title = decode_profile_title(&title);
+    }
+    if let Some(portal) = header_str("profile-web-page-url") {
+        info.web_page_url = Some(portal);
+    }
+    if let Some(support) = header_str("support-url") {
+        info.support_url = Some(support);
+    }
+    if let Some(interval) = header_str("profile-update-interval") {
+        info.update_interval_hours = parse_u64_flexible(&interval);
+    }
+
+    if info.has_display_info() || info.profile_title.is_some() {
+        info.updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        Some(info)
+    } else {
+        None
+    }
+}
+
+/// Fetch a subscription URL over HTTPS using the requested header preset (`xray`, `sing-box`, or custom UA),
+/// returning both the response body and parsed subscription metadata headers (`subscription-userinfo`,
+/// `profile-title`, `profile-web-page-url`, `support-url`, `profile-update-interval`).
+pub async fn fetch_subscription_http(url: String, header: String) -> Result<FetchedSubscription> {
     let ua = match header.trim().to_ascii_lowercase().as_str() {
         "" | "xray" => "Xray/25.1.30".to_string(),
         "sing-box" | "singbox" => "sing-box/1.12.0".to_string(),
@@ -241,6 +356,7 @@ pub async fn fetch_subscription_http(url: String, header: String) -> Result<Stri
     if !resp.status().is_success() {
         bail!("subscription returned HTTP {}", resp.status());
     }
+    let info = parse_subscription_headers(resp.headers());
     let body = resp.text().await.context("reading subscription body")?;
-    Ok(body)
+    Ok(FetchedSubscription { body, info })
 }
