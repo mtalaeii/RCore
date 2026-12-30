@@ -146,6 +146,7 @@ struct App {
     log_filter: LogFilter,
     log_snapshot: Vec<LogEntry>,
     log_editor: text_editor::Content,
+    log_editor_dirty: bool,
     diag_editor: text_editor::Content,
     diag_busy: bool,
     bottom_panel_ratio: f32,
@@ -160,6 +161,7 @@ struct App {
     running_profile_id: Option<u64>,
     tray: Option<TrayController>,
     main_window_id: Option<window::Id>,
+    window_hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +366,7 @@ impl App {
             log_filter: LogFilter::All,
             log_snapshot: initial_logs,
             log_editor: text_editor::Content::with_text(&initial_log_text),
+            log_editor_dirty: false,
             diag_editor: text_editor::Content::with_text(&initial_diag),
             diag_busy: false,
             bottom_panel_ratio: 0.44,
@@ -378,6 +381,7 @@ impl App {
             running_profile_id: None,
             tray,
             main_window_id: None,
+            window_hidden: false,
         };
 
         let init_tasks = Task::batch([
@@ -418,7 +422,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            time::every(Duration::from_millis(200)).map(|_| Message::Tick),
+            time::every(Duration::from_millis(500)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
             event::listen_with(|ev, status, _id| match ev {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -688,6 +692,26 @@ impl App {
     fn rebuild_log_editor(&mut self) {
         let content = format_filtered_logs(&self.log_snapshot, self.log_filter);
         self.log_editor = text_editor::Content::with_text(&content);
+        self.log_editor_dirty = false;
+    }
+
+    fn sync_logs_if_visible(&mut self) {
+        if self.window_hidden || self.bottom_tab != BottomTab::Logs {
+            return;
+        }
+        let mut logs_changed = false;
+        if let Ok(q) = self.runtime.logs.lock() {
+            if q.len() != self.log_snapshot.len()
+                || q.back().map(|e| e.text.as_str())
+                    != self.log_snapshot.last().map(|e| e.text.as_str())
+            {
+                self.log_snapshot = q.iter().cloned().collect();
+                logs_changed = true;
+            }
+        }
+        if logs_changed || self.log_editor_dirty {
+            self.rebuild_log_editor();
+        }
     }
 
     fn set_diag_output(&mut self, out: String) {
@@ -718,19 +742,7 @@ impl App {
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Tick => {
-                let mut logs_changed = false;
-                if let Ok(q) = self.runtime.logs.lock() {
-                    if q.len() != self.log_snapshot.len()
-                        || q.back().map(|e| e.text.as_str())
-                            != self.log_snapshot.last().map(|e| e.text.as_str())
-                    {
-                        self.log_snapshot = q.iter().cloned().collect();
-                        logs_changed = true;
-                    }
-                }
-                if logs_changed {
-                    self.rebuild_log_editor();
-                }
+                self.sync_logs_if_visible();
                 let running = self.runtime.is_running();
                 if self.last_traffic_tick.elapsed() >= Duration::from_secs(1) {
                     self.last_traffic_tick = Instant::now();
@@ -781,12 +793,15 @@ impl App {
                 if self.tray.is_some() {
                     self.open_menu = None;
                     self.context_menu = None;
+                    self.window_hidden = true;
                     window::set_mode(id, window::Mode::Hidden)
                 } else {
                     self.exit_completely()
                 }
             }
             Message::ShowWindow => {
+                self.window_hidden = false;
+                self.sync_logs_if_visible();
                 if let Some(id) = self.main_window_id {
                     Task::batch([
                         window::set_mode(id, window::Mode::Windowed),
@@ -801,6 +816,7 @@ impl App {
                 self.context_menu = None;
                 if let Some(id) = self.main_window_id {
                     if self.tray.is_some() {
+                        self.window_hidden = true;
                         return window::set_mode(id, window::Mode::Hidden);
                     }
                 }
@@ -859,6 +875,10 @@ impl App {
             }
             Message::SwitchBottomTab(t) => {
                 self.bottom_tab = t;
+                if t == BottomTab::Logs {
+                    self.log_editor_dirty = true;
+                    self.sync_logs_if_visible();
+                }
                 Task::none()
             }
             Message::SetGraphWindow(w) => {

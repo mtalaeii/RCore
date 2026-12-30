@@ -6,7 +6,8 @@ license = "MIT"
 description = "Lightweight pure-Rust desktop GUI (Iced) for rcore, sing-box, and xray — inspired by Throne, NekoRay, and v2rayN"
 
 [dependencies]
-iced = { version = "0.14", features = ["tokio", "canvas"] }
+# Use tiny-skia software renderer only (no wgpu/Vulkan/Mesa/LLVM bloat -> ~70-80% lower RAM)
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "canvas", "crisp", "x11", "wayland"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

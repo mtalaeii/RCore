@@ -45,7 +45,7 @@ src/
     protocol.rs              Pure-Rust QUIC varints, Salamander BLAKE2b-256 obfuscation, H3 `/auth` QPACK+Huffman, TCP `0x401`, UDP fragmentation
     mod.rs                   Native QUIC (`quinn` + `rustls`) Hysteria2 TCP & UDP outbound with Salamander `AsyncUdpSocket` & TUN loop pinning
 
-gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + wgpu/tiny-skia fallback + canvas, zero GUI deps in `rcore` CLI)
+gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + `tiny-skia` software renderer + canvas, zero `wgpu`/Vulkan bloat, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest
   src/
     main.rs                  Throne 1.4.1-faithful desktop UI (Program/Settings/Groups/Routing/Tools dropdowns, Start/Stop circle, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with left/double/right click & global Ctrl+V paste, bottom Logs/Diagnostics/Traffic Graph tabs, floating modals)

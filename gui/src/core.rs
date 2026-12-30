@@ -15,7 +15,7 @@ use tokio::process::Command;
 use crate::downloader::managed_cores_dir;
 use crate::profile::{runtime_config_path, CoreEngine, GuiSettings, Profile};
 
-const MAX_LOG_LINES: usize = 1000;
+const MAX_LOG_LINES: usize = 400;
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
