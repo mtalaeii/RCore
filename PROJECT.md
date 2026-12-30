@@ -47,10 +47,12 @@ src/
 
 gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + `tiny-skia` software renderer + canvas, zero `wgpu`/Vulkan bloat, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest
-  assets/                    Embedded custom V2/Rust shield app & tray icon RGBA assets (`icon_64.rgba`, `icon_32.rgba`)
+  assets/                    Embedded custom V2/Rust shield app & tray icon assets (`icon_128.png`, `icon_64.rgba`, `icon_32.rgba`)
   src/
-    main.rs                  Throne 1.4.7-faithful translucent glass desktop UI (colored vector toolbar icons, Start/Stop circle, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with `# | Type | Address | Name | Latency | Exit IP (unlock badges) | Speed | Traffic`, bottom Logs / Connections / Diagnostics / Traffic Graph / Runtime Stats tabs, Exit Country/City status bar, window opacity slider)
-    icons.rs                 Pure-Rust `iced::widget::canvas` minimalist colored toolbar & filter icons (`Program`, `Settings`, `Groups`, `Routing`, `Tools`, `Filter`)
+    main.rs                  Throne 1.4.7-faithful translucent desktop UI (balanced colored vector toolbar + Start/Stop button, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with `# | Type | Address | Name | Latency | Exit IP (unlock badges) | Speed | Traffic`, bottom Logs / Connections (with active VPN app detection) / Diagnostics / Traffic Graph / Runtime Stats tabs, Exit Country/City status bar, native opacity slider)
+    window_fx.rs             Native OS window opacity (`wp_alpha_modifier_v1` on Linux Wayland, `_NET_WM_WINDOW_OPACITY` on X11, `WS_EX_LAYERED`/`LWA_ALPHA` on Windows) without `wgpu` RAM overhead + automatic Linux `.desktop` & PNG icon installer for KDE Plasma Wayland
+    proc_apps.rs             Zero-leak active VPN application detector (Linux `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd`, Windows `GetExtendedTcpTable` + `QueryFullProcessImageNameW`, strictly bounded cache)
+    icons.rs                 Pure-Rust `iced::widget::canvas` minimalist colored toolbar & Start/Stop/Filter icons (`Program`, `Settings`, `Groups`, `Routing`, `Tools`, `Start`, `Stop`, `Filter`)
     downloader.rs            Pure-Rust GitHub Releases auto-downloader (`rcore`, `sing-box`, `xray`), live HTTP(S) subscription fetcher + header info parser, proxied Exit GeoIP lookup, AI/streaming Unlock checker, and Cloudflare download Speed Test
     graph.rs                 Real-time OS throughput sampler (`/proc/net/dev` Linux, `GetProcessIoCounters` Windows) + translucent Throne-style `iced::widget::canvas` Traffic Graph (`1m/2m/5m/10m`, solid Down / dashed Up, hatched `Stopped` overlay)
     theme.rs                 Translucent glass Throne / KDE Breeze Dark & Light charcoal styling with adjustable window opacity, color-coded unlock badges, toolbar buttons, flat tabs, and shadow-free floating menus (`tiny-skia` safe)

@@ -10,8 +10,11 @@ fn is_light(theme: &Theme) -> bool {
     matches!(theme, Theme::Light)
 }
 
-fn clamp_alpha(opacity: f32, mult: f32) -> f32 {
-    (opacity.clamp(0.35, 1.0) * mult).clamp(0.20, 1.0)
+fn clamp_alpha(_opacity: f32, _mult: f32) -> f32 {
+    // Window-level translucency is applied cleanly by the native OS compositor
+    // (Wayland wp_alpha_modifier_v1 / X11 _NET_WM_WINDOW_OPACITY / Win32 WS_EX_LAYERED),
+    // keeping tiny-skia text and surfaces razor sharp without dark-blending artifacts.
+    1.0
 }
 
 pub fn app_surface(theme: &Theme, opacity: f32) -> container::Style {
@@ -367,37 +370,54 @@ pub fn toolbar_button(theme: &Theme, status: button::Status, open: bool) -> butt
     }
 }
 
-/// Throne circular Start (green) / Stop (red) button in the toolbar.
+/// Balanced Start (emerald) / Stop (coral) toolbar button matching `toolbar_button` geometry.
 pub fn power_button(theme: &Theme, status: button::Status, running: bool) -> button::Style {
     let light = is_light(theme);
-    let base_bg = match status {
+    let bg = match status {
         button::Status::Hovered | button::Status::Pressed => {
             if running {
-                Color::from_rgb(0.45, 0.16, 0.18)
+                if light {
+                    Color::from_rgb(0.96, 0.84, 0.85)
+                } else {
+                    Color::from_rgb(0.32, 0.16, 0.18)
+                }
+            } else if light {
+                Color::from_rgb(0.82, 0.94, 0.86)
             } else {
-                Color::from_rgb(0.15, 0.36, 0.20)
+                Color::from_rgb(0.14, 0.28, 0.19)
             }
         }
         _ => {
-            if light {
-                Color::from_rgb(0.90, 0.92, 0.95)
+            if running {
+                if light {
+                    Color::from_rgb(0.97, 0.90, 0.91)
+                } else {
+                    Color::from_rgb(0.24, 0.15, 0.17)
+                }
+            } else if light {
+                Color::from_rgb(0.88, 0.96, 0.90)
             } else {
-                Color::from_rgb(0.185, 0.200, 0.220)
+                Color::from_rgb(0.13, 0.22, 0.17)
             }
         }
     };
-    let ring = if running {
-        Color::from_rgb(0.90, 0.32, 0.32)
+    let border_col = if running {
+        Color::from_rgb(0.88, 0.34, 0.36)
     } else {
-        Color::from_rgb(0.20, 0.76, 0.32)
+        Color::from_rgb(0.22, 0.76, 0.40)
+    };
+    let text_color = if light {
+        Color::from_rgb(0.12, 0.14, 0.18)
+    } else {
+        Color::from_rgb(0.92, 0.95, 0.97)
     };
     button::Style {
-        background: Some(Background::Color(base_bg)),
-        text_color: ring,
+        background: Some(Background::Color(bg)),
+        text_color,
         border: Border {
-            color: ring,
-            width: 2.0,
-            radius: 22.0.into(),
+            color: border_col,
+            width: 1.0,
+            radius: 5.0.into(),
         },
         shadow: Shadow::default(),
         ..Default::default()

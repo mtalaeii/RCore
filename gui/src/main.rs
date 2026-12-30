@@ -4,12 +4,14 @@ mod core;
 mod downloader;
 mod graph;
 mod icons;
+mod proc_apps;
 mod profile;
 mod sysproxy;
 mod theme;
 mod tray;
+mod window_fx;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,6 +69,10 @@ fn build_window_settings() -> window::Settings {
 }
 
 pub fn main() -> iced::Result {
+    // Install/refresh Linux .desktop entry + 128x128 PNG icon before Iced opens the Wayland
+    // window so KDE Plasma immediately shows our custom icon instead of the generic "W".
+    window_fx::ensure_desktop_icon();
+
     iced::application(App::new, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
@@ -99,6 +105,8 @@ struct ConnectionEntry {
     destination: String,
     protocol: String,
     outbound: String,
+    app: String,
+    src_port: Option<u16>,
     hits: u32,
     last_seen: String,
     failed: bool,
@@ -166,6 +174,10 @@ struct App {
     connections: Vec<ConnectionEntry>,
     conn_filter: String,
     last_parsed_log_text: Option<String>,
+    active_vpn_apps: Vec<proc_apps::AppVpnUsage>,
+    port_app_cache: HashMap<u16, String>,
+    last_app_scan: Instant,
+    opacity_logged: bool,
     active_exit_info: Option<ExitGeoInfo>,
     checking_exit_ids: BTreeSet<u64>,
     checking_unlock_ids: BTreeSet<u64>,
@@ -191,6 +203,8 @@ struct App {
 enum Message {
     Tick,
     MainWindowId(Option<window::Id>),
+    WindowOpened(window::Id),
+    OpacityApplied(Option<String>),
     WindowCloseRequested(window::Id),
     ShowWindow,
     HideToTray,
@@ -275,6 +289,7 @@ enum Message {
     CopyLogs,
     ClearLogs,
     ConnFilterChanged(String),
+    FilterByApp(String),
     ClearConnections,
     CheckExitAndUnlocks,
     ExitGeoFinished(u64, Result<ExitGeoInfo, String>),
@@ -403,6 +418,10 @@ impl App {
             connections: Vec::new(),
             conn_filter: String::new(),
             last_parsed_log_text: None,
+            active_vpn_apps: Vec::new(),
+            port_app_cache: HashMap::new(),
+            last_app_scan: Instant::now() - Duration::from_secs(5),
+            opacity_logged: false,
             active_exit_info: None,
             checking_exit_ids: BTreeSet::new(),
             checking_unlock_ids: BTreeSet::new(),
@@ -471,7 +490,8 @@ impl App {
         Subscription::batch([
             time::every(Duration::from_millis(500)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
-            event::listen_with(|ev, status, _id| match ev {
+            event::listen_with(|ev, status, id| match ev {
+                Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::CursorMoved(position))
                 }
@@ -648,6 +668,8 @@ impl App {
         self.peak_up_bps = 0.0;
         self.active_exit_info = None;
         self.connections.clear();
+        self.active_vpn_apps.clear();
+        self.port_app_cache.clear();
         self.last_parsed_log_text = None;
 
         match self.runtime.start(&profile, &self.state.settings, &json_cfg) {
@@ -687,6 +709,8 @@ impl App {
         self.runtime.stop();
         self.running_profile_id = None;
         self.active_exit_info = None;
+        self.active_vpn_apps.clear();
+        self.port_app_cache.clear();
         if self.state.settings.system_proxy {
             self.apply_system_proxy(false);
         }
@@ -805,21 +829,70 @@ impl App {
         };
 
         for line in new_lines {
-            if let Some(parsed) = parse_connection_log(&line) {
+            if let Some(mut parsed) = parse_connection_log(&line) {
+                if parsed.app.is_empty() {
+                    if let Some(sp) = parsed.src_port {
+                        if let Some(app) = self.port_app_cache.get(&sp) {
+                            parsed.app = app.clone();
+                        }
+                    }
+                }
                 if let Some(pos) = self.connections.iter().position(|c| {
                     c.destination == parsed.destination
                         && c.protocol == parsed.protocol
                         && c.outbound == parsed.outbound
+                        && (c.app == parsed.app || c.app.is_empty() || parsed.app.is_empty())
                 }) {
                     let mut existing = self.connections.remove(pos);
                     existing.hits = existing.hits.saturating_add(1);
                     existing.last_seen = parsed.last_seen;
                     existing.failed = parsed.failed;
+                    if existing.app.is_empty() && !parsed.app.is_empty() {
+                        existing.app = parsed.app;
+                    }
+                    if parsed.src_port.is_some() {
+                        existing.src_port = parsed.src_port;
+                    }
                     self.connections.insert(0, existing);
                 } else {
                     self.connections.insert(0, parsed);
                     if self.connections.len() > 200 {
                         self.connections.truncate(200);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_vpn_apps_if_needed(&mut self, running: bool) {
+        if !running {
+            if !self.active_vpn_apps.is_empty() || !self.port_app_cache.is_empty() {
+                self.active_vpn_apps.clear();
+                self.port_app_cache.clear();
+            }
+            return;
+        }
+        if self.window_hidden || self.last_app_scan.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_app_scan = Instant::now();
+        let snap = proc_apps::scan_vpn_apps(
+            self.state.settings.socks_port,
+            self.state.settings.http_port,
+            self.state.settings.system_tun,
+            self.runtime.core_pid(),
+        );
+        self.active_vpn_apps = snap.active_apps;
+        if self.port_app_cache.len() + snap.port_to_app.len() > 256 {
+            self.port_app_cache = snap.port_to_app;
+        } else {
+            self.port_app_cache.extend(snap.port_to_app);
+        }
+        for c in &mut self.connections {
+            if c.app.is_empty() {
+                if let Some(sp) = c.src_port {
+                    if let Some(app) = self.port_app_cache.get(&sp) {
+                        c.app = app.clone();
                     }
                 }
             }
@@ -855,8 +928,9 @@ impl App {
         match msg {
             Message::Tick => {
                 self.sync_logs_if_visible();
-                self.sync_connections_from_logs();
                 let running = self.runtime.is_running();
+                self.sync_vpn_apps_if_needed(running);
+                self.sync_connections_from_logs();
                 if self.last_traffic_tick.elapsed() >= Duration::from_secs(1) {
                     self.last_traffic_tick = Instant::now();
                     let (d_down, d_up) = self.traffic.sample(
@@ -905,8 +979,25 @@ impl App {
                 Task::none()
             }
             Message::MainWindowId(id) => {
-                if id.is_some() {
-                    self.main_window_id = id;
+                if let Some(wid) = id {
+                    self.main_window_id = Some(wid);
+                    return window_fx::apply_window_opacity(wid, self.state.settings.window_opacity)
+                        .map(Message::OpacityApplied);
+                }
+                Task::none()
+            }
+            Message::WindowOpened(id) => {
+                self.main_window_id = Some(id);
+                window_fx::apply_window_opacity(id, self.state.settings.window_opacity)
+                    .map(Message::OpacityApplied)
+            }
+            Message::OpacityApplied(info) => {
+                if let Some(msg) = info {
+                    if !self.opacity_logged {
+                        self.opacity_logged = true;
+                        self.runtime
+                            .push_log(LogLevelTag::Info, format!("[ui] {msg}"));
+                    }
                 }
                 Task::none()
             }
@@ -928,6 +1019,8 @@ impl App {
                     Task::batch([
                         window::set_mode(id, window::Mode::Windowed),
                         window::gain_focus(id),
+                        window_fx::apply_window_opacity(id, self.state.settings.window_opacity)
+                            .map(Message::OpacityApplied),
                     ])
                 } else {
                     window::oldest().map(Message::MainWindowId)
@@ -1795,8 +1888,13 @@ impl App {
                 Task::none()
             }
             Message::WindowOpacityChanged(val) => {
-                self.state.settings.window_opacity = val.clamp(0.45, 1.0);
+                let clamped = val.clamp(0.45, 1.0);
+                self.state.settings.window_opacity = clamped;
                 self.save_state();
+                if let Some(id) = self.main_window_id {
+                    return window_fx::apply_window_opacity(id, clamped)
+                        .map(Message::OpacityApplied);
+                }
                 Task::none()
             }
             Message::LogFilterChanged(f) => {
@@ -1834,6 +1932,14 @@ impl App {
             }
             Message::ConnFilterChanged(v) => {
                 self.conn_filter = v;
+                Task::none()
+            }
+            Message::FilterByApp(app) => {
+                if self.conn_filter.eq_ignore_ascii_case(&app) {
+                    self.conn_filter.clear();
+                } else {
+                    self.conn_filter = app;
+                }
                 Task::none()
             }
             Message::ClearConnections => {
@@ -2135,15 +2241,23 @@ impl App {
 
         let running = self.runtime.is_running();
         let power_btn = button(
-            container(text(if running { "■" } else { "▶" }).size(19))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
+            column![
+                toolbar_icon(
+                    if running {
+                        ToolbarGlyph::Stop
+                    } else {
+                        ToolbarGlyph::Start
+                    },
+                    is_light
+                ),
+                text(if running { "Stop" } else { "Start" }).size(11),
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center),
         )
-        .width(Length::Fixed(44.0))
-        .height(Length::Fixed(44.0))
-        .padding(0)
+        .width(Length::Fixed(76.0))
+        .height(Length::Fixed(48.0))
+        .padding([4, 6])
         .style(move |t, s| theme::power_button(t, s, running))
         .on_press(Message::ToggleConnect);
 
@@ -2892,13 +3006,14 @@ impl App {
                     || c.destination.to_ascii_lowercase().contains(&q)
                     || c.outbound.to_ascii_lowercase().contains(&q)
                     || c.protocol.to_ascii_lowercase().contains(&q)
+                    || c.app.to_ascii_lowercase().contains(&q)
             })
             .collect();
 
         let toolbar = row![
-            text_input("Filter destination / outbound / protocol...", &self.conn_filter)
+            text_input("Filter app / destination / outbound / protocol...", &self.conn_filter)
                 .on_input(Message::ConnFilterChanged)
-                .width(Length::Fixed(280.0))
+                .width(Length::Fixed(300.0))
                 .size(11.5)
                 .padding([3, 8]),
             text(format!("{} tracked", filtered.len()))
@@ -2913,13 +3028,45 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let mut apps_strip = row![
+            text("Apps using VPN:")
+                .size(11)
+                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        if self.active_vpn_apps.is_empty() {
+            apps_strip = apps_strip.push(
+                text(if self.runtime.is_running() {
+                    "No active app sockets right now (browse or open an app to detect)"
+                } else {
+                    "Stopped"
+                })
+                .size(11)
+                .color(Color::from_rgb(0.55, 0.60, 0.66)),
+            );
+        } else {
+            for usage in self.active_vpn_apps.iter().take(10) {
+                let active_filter = self.conn_filter.eq_ignore_ascii_case(&usage.app_name);
+                let app_for_msg = usage.app_name.clone();
+                apps_strip = apps_strip.push(
+                    button(text(format!("{} ({})", usage.app_name, usage.connections)).size(10.5))
+                        .padding([2, 7])
+                        .style(move |t, s| theme::range_button(t, s, active_filter))
+                        .on_press(Message::FilterByApp(app_for_msg)),
+                );
+            }
+        }
+
         let header = container(
             row![
-                text("Time").width(Length::Fixed(72.0)).size(11),
-                text("Proto").width(Length::Fixed(80.0)).size(11),
+                text("Time").width(Length::Fixed(68.0)).size(11),
+                text("App").width(Length::Fixed(116.0)).size(11),
+                text("Proto").width(Length::Fixed(72.0)).size(11),
                 text("Destination").width(Length::Fill).size(11),
-                text("Outbound").width(Length::Fixed(100.0)).size(11),
-                text("Hits").width(Length::Fixed(52.0)).size(11),
+                text("Outbound").width(Length::Fixed(96.0)).size(11),
+                text("Hits").width(Length::Fixed(46.0)).size(11),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -2956,26 +3103,36 @@ impl App {
                 } else {
                     c.outbound.clone()
                 };
+                let app_text = if c.app.is_empty() { "—" } else { c.app.as_str() };
+                let app_col = if c.app.is_empty() {
+                    Color::from_rgb(0.48, 0.53, 0.60)
+                } else {
+                    Color::from_rgb(0.46, 0.84, 0.76)
+                };
                 list = list.push(
                     container(
                         row![
                             text(c.last_seen.as_str())
-                                .width(Length::Fixed(72.0))
+                                .width(Length::Fixed(68.0))
                                 .size(11)
                                 .color(Color::from_rgb(0.60, 0.66, 0.73)),
+                            text(app_text)
+                                .width(Length::Fixed(116.0))
+                                .size(11)
+                                .color(app_col),
                             text(c.protocol.as_str())
-                                .width(Length::Fixed(80.0))
+                                .width(Length::Fixed(72.0))
                                 .size(11)
                                 .color(Color::from_rgb(0.75, 0.80, 0.86)),
                             text(c.destination.as_str())
                                 .width(Length::Fill)
                                 .size(11.5),
                             text(ob_label)
-                                .width(Length::Fixed(100.0))
+                                .width(Length::Fixed(96.0))
                                 .size(11)
                                 .color(ob_col),
                             text(c.hits.to_string())
-                                .width(Length::Fixed(52.0))
+                                .width(Length::Fixed(46.0))
                                 .size(11)
                                 .color(Color::from_rgb(0.66, 0.72, 0.78)),
                         ]
@@ -2991,12 +3148,13 @@ impl App {
 
         column![
             toolbar,
+            apps_strip,
             container(column![header, scrollable(list).height(Length::Fill)].spacing(0))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(move |t| theme::terminal_box(t, opacity)),
         ]
-        .spacing(6)
+        .spacing(5)
         .into()
     }
 
@@ -3180,6 +3338,20 @@ impl App {
                         self.connections.len()
                     ),
                     None,
+                ),
+                kv(
+                    "Apps Using VPN:",
+                    if self.active_vpn_apps.is_empty() {
+                        "—".into()
+                    } else {
+                        self.active_vpn_apps
+                            .iter()
+                            .take(6)
+                            .map(|a| format!("{} ({})", a.app_name, a.connections))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
+                    Some(Color::from_rgb(0.46, 0.84, 0.76)),
                 ),
             ]
             .spacing(5),
@@ -3810,7 +3982,7 @@ impl App {
                 ))
                 .size(12)
                 .width(Length::Fixed(44.0)),
-                text("(translucent glass window)")
+                text("(Wayland / X11 / Windows native opacity)")
                     .size(11)
                     .color(Color::from_rgb(0.60, 0.66, 0.73)),
             ]
@@ -4350,12 +4522,19 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
     let failed = trimmed.contains("[ERROR]") || trimmed.contains("failed:");
 
     // Pattern 1: rcore log format: `... [tun/tcp] 172.19.0.1:123 -> 1.2.3.4:443 (host) [proxy]`
-    if let Some((_, rhs)) = trimmed.split_once("->") {
+    if let Some((lhs, rhs)) = trimmed.split_once("->") {
         let proto = ["tun/tcp", "tun/udp", "socks5", "http", "mixed", "dns"]
             .iter()
             .find(|p| trimmed.contains(&format!("[{p}]")))
             .copied()
             .unwrap_or("tcp");
+
+        // Extract source port from the last `ip:port` token before `->` (for app matching)
+        let src_port = lhs
+            .split_whitespace()
+            .last()
+            .and_then(|tok| tok.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok());
 
         let rhs = rhs.trim();
         let rhs_clean = rhs.strip_prefix("CONNECT ").unwrap_or(rhs).trim();
@@ -4400,6 +4579,8 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             destination,
             protocol: proto.to_string(),
             outbound: outbound.to_string(),
+            app: String::new(),
+            src_port,
             hits: 1,
             last_seen: time_tok,
             failed,
@@ -4424,6 +4605,8 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             destination: dest,
             protocol: proto.to_string(),
             outbound: outbound.to_string(),
+            app: String::new(),
+            src_port: None,
             hits: 1,
             last_seen: time_tok,
             failed,

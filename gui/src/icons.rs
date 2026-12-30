@@ -13,6 +13,8 @@ pub enum ToolbarGlyph {
     Groups,
     Routing,
     Tools,
+    Start,
+    Stop,
     Filter,
 }
 
@@ -138,6 +140,39 @@ impl<Message> Program<Message> for ToolbarIconCanvas {
                     b.line_to(pt(14.8, 12.2));
                 });
                 frame.stroke(&head, stroke(col, 1.8));
+            }
+            ToolbarGlyph::Start => {
+                // Crisp centered emerald play triangle matching the toolbar button style
+                let col = if self.is_light {
+                    Color::from_rgb(0.10, 0.62, 0.30)
+                } else {
+                    Color::from_rgb(0.24, 0.84, 0.44)
+                };
+                let tri = Path::new(|b| {
+                    b.move_to(pt(7.8, 5.4));
+                    b.line_to(pt(18.6, 12.0));
+                    b.line_to(pt(7.8, 18.6));
+                    b.close();
+                });
+                frame.fill(&tri, col);
+                frame.stroke(&tri, stroke(col, 1.4));
+            }
+            ToolbarGlyph::Stop => {
+                // Crisp centered coral-red stop square matching the toolbar button style
+                let col = if self.is_light {
+                    Color::from_rgb(0.78, 0.20, 0.24)
+                } else {
+                    Color::from_rgb(0.95, 0.38, 0.40)
+                };
+                let sq = Path::new(|b| {
+                    b.move_to(pt(6.5, 6.5));
+                    b.line_to(pt(17.5, 6.5));
+                    b.line_to(pt(17.5, 17.5));
+                    b.line_to(pt(6.5, 17.5));
+                    b.close();
+                });
+                frame.fill(&sq, col);
+                frame.stroke(&sq, stroke(col, 1.4));
             }
             ToolbarGlyph::Filter => {
                 let col = if self.is_light {

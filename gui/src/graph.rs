@@ -291,12 +291,12 @@ impl<'a, Message> Program<Message> for SpeedGraph<'a> {
             return vec![frame.into_geometry()];
         }
 
-        // Translucent background matching the glassmorphic window
-        let bg_a = (self.opacity.clamp(0.35, 1.0) * 0.62).clamp(0.22, 0.94);
+        // Crisp plot background (window translucency is applied cleanly at the OS compositor)
+        let _ = self.opacity;
         let bg = if self.is_light {
-            Color::from_rgba(0.97, 0.975, 0.985, bg_a)
+            Color::from_rgb(0.97, 0.975, 0.985)
         } else {
-            Color::from_rgba(0.075, 0.084, 0.094, bg_a)
+            Color::from_rgb(0.086, 0.094, 0.104)
         };
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), bg);
 
