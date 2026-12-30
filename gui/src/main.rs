@@ -18,11 +18,11 @@ use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
-    scrollable, space, stack, text, text_input,
+    scrollable, space, stack, text, text_editor, text_input,
 };
 use iced::{
-    clipboard, time, window, Alignment, Color, Element, Length, Padding, Point, Size, Subscription,
-    Task, Theme,
+    clipboard, time, window, Alignment, Color, Element, Font, Length, Padding, Point, Size,
+    Subscription, Task, Theme,
 };
 
 use core::{
@@ -55,7 +55,9 @@ fn build_window_settings() -> window::Settings {
 
     window::Settings {
         size: Size::new(1120.0, 760.0),
-        min_size: Some(Size::new(840.0, 560.0)),
+        min_size: None,
+        max_size: None,
+        resizable: true,
         exit_on_close_request: false,
         icon,
         platform_specific,
@@ -143,8 +145,11 @@ struct App {
     http_port_input: String,
     log_filter: LogFilter,
     log_snapshot: Vec<LogEntry>,
-    diag_output: String,
+    log_editor: text_editor::Content,
+    diag_editor: text_editor::Content,
     diag_busy: bool,
+    bottom_panel_ratio: f32,
+    dragging_splitter: bool,
     core_versions: [(CoreEngine, String); 3],
     downloading_cores: BTreeSet<u8>,
     updating_subs: BTreeSet<usize>,
@@ -240,8 +245,14 @@ enum Message {
     CustomBlockChanged(String),
     ThemeSelected(AppTheme),
     LogFilterChanged(LogFilter),
+    LogEditorAction(text_editor::Action),
+    CopyLogs,
     ClearLogs,
+    DiagEditorAction(text_editor::Action),
+    CopyDiag,
     ClearDiag,
+    StartSplitterDrag,
+    EndSplitterDrag,
     GlobalShortcut(GlobalKeyAction),
 }
 
@@ -319,6 +330,14 @@ impl App {
         };
         let tray = TrayController::spawn(initial_tray_state);
 
+        let initial_diag = "Select a server and run Real-Delay, WebSocket (WS), TCPing, ICMP Ping, Packet Loss, or Full Diagnostics from the row action bar, right-click menu, or Tools menu.".to_string();
+        let initial_logs: Vec<LogEntry> = runtime
+            .logs
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        let initial_log_text = format_filtered_logs(&initial_logs, LogFilter::All);
+
         let app = Self {
             state,
             runtime,
@@ -343,9 +362,12 @@ impl App {
             socks_port_input,
             http_port_input,
             log_filter: LogFilter::All,
-            log_snapshot: Vec::new(),
-            diag_output: "Select a server and run Real-Delay, WebSocket (WS), TCPing, ICMP Ping, Packet Loss, or Full Diagnostics from the row action bar, right-click menu, or Tools menu.".into(),
+            log_snapshot: initial_logs,
+            log_editor: text_editor::Content::with_text(&initial_log_text),
+            diag_editor: text_editor::Content::with_text(&initial_diag),
             diag_busy: false,
+            bottom_panel_ratio: 0.44,
+            dragging_splitter: false,
             core_versions,
             downloading_cores: BTreeSet::new(),
             updating_subs: BTreeSet::new(),
@@ -401,6 +423,9 @@ impl App {
             event::listen_with(|ev, status, _id| match ev {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::CursorMoved(position))
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::EndSplitterDrag)
                 }
                 Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
                 Event::Keyboard(keyboard::Event::KeyPressed {
@@ -660,17 +685,26 @@ impl App {
         count
     }
 
+    fn rebuild_log_editor(&mut self) {
+        let content = format_filtered_logs(&self.log_snapshot, self.log_filter);
+        self.log_editor = text_editor::Content::with_text(&content);
+    }
+
+    fn set_diag_output(&mut self, out: String) {
+        self.diag_editor = text_editor::Content::with_text(&out);
+    }
+
     fn spawn_diagnostic(&mut self, profile: Profile, kind: DiagnosticKind) -> Task<Message> {
         self.testing_ids.insert(profile.id);
         self.diag_busy = true;
         self.bottom_tab = BottomTab::Diagnostics;
-        self.diag_output = format!(
+        self.set_diag_output(format!(
             "Running {} on {} ({}:{})...",
             kind.label(),
             profile.name,
             profile.address,
             profile.port
-        );
+        ));
         self.status_note = format!("Testing {} ({})...", profile.name, kind.label());
         let rcore_path = self.state.settings.rcore_path.clone();
         let diag_url = self.state.settings.diag_url.clone();
@@ -684,13 +718,18 @@ impl App {
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Tick => {
+                let mut logs_changed = false;
                 if let Ok(q) = self.runtime.logs.lock() {
                     if q.len() != self.log_snapshot.len()
                         || q.back().map(|e| e.text.as_str())
                             != self.log_snapshot.last().map(|e| e.text.as_str())
                     {
                         self.log_snapshot = q.iter().cloned().collect();
+                        logs_changed = true;
                     }
+                }
+                if logs_changed {
+                    self.rebuild_log_editor();
                 }
                 let running = self.runtime.is_running();
                 if self.last_traffic_tick.elapsed() >= Duration::from_secs(1) {
@@ -770,6 +809,19 @@ impl App {
             Message::ExitApp => self.exit_completely(),
             Message::CursorMoved(p) => {
                 self.cursor_pos = p;
+                if self.dragging_splitter {
+                    let usable_h = (self.window_size.height - 150.0).max(200.0);
+                    let bottom_h = (self.window_size.height - 28.0 - p.y).clamp(90.0, usable_h - 90.0);
+                    self.bottom_panel_ratio = (bottom_h / usable_h).clamp(0.15, 0.78);
+                }
+                Task::none()
+            }
+            Message::StartSplitterDrag => {
+                self.dragging_splitter = true;
+                Task::none()
+            }
+            Message::EndSplitterDrag => {
+                self.dragging_splitter = false;
                 Task::none()
             }
             Message::WindowResized(sz) => {
@@ -1299,7 +1351,7 @@ impl App {
             Message::DiagnosticFinished(id, kind, badge, ms, out) => {
                 self.testing_ids.remove(&id);
                 self.diag_busy = false;
-                self.diag_output = out.clone();
+                self.set_diag_output(out.clone());
                 if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == id) {
                     if kind != DiagnosticKind::Info {
                         p.latency_ms = ms;
@@ -1605,15 +1657,53 @@ impl App {
             }
             Message::LogFilterChanged(f) => {
                 self.log_filter = f;
+                self.rebuild_log_editor();
+                Task::none()
+            }
+            Message::LogEditorAction(action) => {
+                if !matches!(action, text_editor::Action::Edit(_)) {
+                    self.log_editor.perform(action);
+                }
+                Task::none()
+            }
+            Message::CopyLogs => {
+                let text_to_copy = self
+                    .log_editor
+                    .selection()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.log_editor.text());
+                if !text_to_copy.is_empty() {
+                    self.status_note = "Copied logs to clipboard".into();
+                    return clipboard::write(text_to_copy);
+                }
                 Task::none()
             }
             Message::ClearLogs => {
                 self.runtime.clear_logs();
                 self.log_snapshot.clear();
+                self.rebuild_log_editor();
+                Task::none()
+            }
+            Message::DiagEditorAction(action) => {
+                if !matches!(action, text_editor::Action::Edit(_)) {
+                    self.diag_editor.perform(action);
+                }
+                Task::none()
+            }
+            Message::CopyDiag => {
+                let text_to_copy = self
+                    .diag_editor
+                    .selection()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.diag_editor.text());
+                if !text_to_copy.is_empty() {
+                    self.status_note = "Copied diagnostics output to clipboard".into();
+                    return clipboard::write(text_to_copy);
+                }
                 Task::none()
             }
             Message::ClearDiag => {
-                self.diag_output.clear();
+                self.set_diag_output(String::new());
                 Task::none()
             }
             Message::GlobalShortcut(act) => match act {
@@ -1660,13 +1750,31 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let bottom_portion = (self.bottom_panel_ratio * 1000.0).round().clamp(150.0, 780.0) as u16;
+        let top_portion = 1000u16.saturating_sub(bottom_portion).max(150);
+
+        let splitter = mouse_area(
+            container(
+                text("······")
+                    .size(10)
+                    .color(Color::from_rgb(0.45, 0.50, 0.56)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(10.0))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+        )
+        .interaction(mouse::Interaction::ResizingVertically)
+        .on_press(Message::StartSplitterDrag);
+
         let base = container(
             column![
                 self.view_toolbar(),
                 self.view_group_bar(),
                 self.view_selected_action_strip(),
-                self.view_server_table(),
-                self.view_bottom_panel(),
+                self.view_server_table(top_portion),
+                splitter,
+                self.view_bottom_panel(bottom_portion),
                 self.view_status_bar(),
             ]
             .spacing(0),
@@ -1901,7 +2009,7 @@ impl App {
 
     /// Throne 1.4.1 Server Table (`# | Type | Address | Name | Test Result | Traffic`).
     /// Supports left-click select, double left-click connect, and right-click context menu!
-    fn view_server_table(&self) -> Element<'_, Message> {
+    fn view_server_table(&self, height_portion: u16) -> Element<'_, Message> {
         let header = container(
             row![
                 text("#").width(Length::Fixed(34.0)).size(11),
@@ -2058,7 +2166,7 @@ impl App {
         )
         .padding([0, 10])
         .width(Length::Fill)
-        .height(Length::FillPortion(6))
+        .height(Length::FillPortion(height_portion))
         .into()
     }
 
@@ -2187,7 +2295,7 @@ impl App {
     }
 
     /// Throne Bottom Tabbed Panel: `[ Logs ] [ Diagnostics ] [ Traffic Graph ]`.
-    fn view_bottom_panel(&self) -> Element<'_, Message> {
+    fn view_bottom_panel(&self, height_portion: u16) -> Element<'_, Message> {
         let btab = |label: &'static str, tab: BottomTab| {
             let active = self.bottom_tab == tab;
             button(text(label).size(12))
@@ -2222,9 +2330,14 @@ impl App {
             ]
             .spacing(0),
         )
-        .padding([8, 10])
+        .padding(Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 6.0,
+            left: 10.0,
+        })
         .width(Length::Fill)
-        .height(Length::FillPortion(5))
+        .height(Length::FillPortion(height_portion))
         .into()
     }
 
@@ -2334,6 +2447,13 @@ impl App {
             fbtn("Error", LogFilter::Error),
             fbtn("Debug", LogFilter::Debug),
             space::horizontal(),
+            text("Drag to select • Ctrl+C to copy")
+                .size(10.5)
+                .color(Color::from_rgb(0.55, 0.60, 0.66)),
+            button(text("Copy").size(11))
+                .padding([2, 9])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CopyLogs),
             button(text("Clear").size(11))
                 .padding([2, 9])
                 .style(|t, s| theme::action_pill(t, s, false))
@@ -2342,31 +2462,16 @@ impl App {
         .spacing(4)
         .align_y(Alignment::Center);
 
-        let mut lines = column![].spacing(2);
-        for entry in &self.log_snapshot {
-            let show = match self.log_filter {
-                LogFilter::All => true,
-                LogFilter::Info => entry.level == LogLevelTag::Info,
-                LogFilter::Warn => entry.level == LogLevelTag::Warn,
-                LogFilter::Error => entry.level == LogLevelTag::Error,
-                LogFilter::Debug => entry.level == LogLevelTag::Debug,
-            };
-            if !show {
-                continue;
-            }
-            let color = match entry.level {
-                LogLevelTag::Error => Color::from_rgb(0.98, 0.45, 0.45),
-                LogLevelTag::Warn => Color::from_rgb(0.96, 0.78, 0.28),
-                LogLevelTag::Debug => Color::from_rgb(0.45, 0.76, 0.98),
-                LogLevelTag::Info => Color::from_rgb(0.80, 0.85, 0.90),
-            };
-            lines = lines.push(text(&entry.text).size(11).color(color));
-        }
+        let editor = text_editor(&self.log_editor)
+            .on_action(Message::LogEditorAction)
+            .font(Font::MONOSPACE)
+            .size(11.5)
+            .padding(6)
+            .height(Length::Fill);
 
         column![
             toolbar,
-            container(scrollable(lines).height(Length::Fill).width(Length::Fill))
-                .padding(6)
+            container(editor)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(theme::terminal_box),
@@ -2405,6 +2510,13 @@ impl App {
             dbtn("Loss", DiagnosticKind::Loss),
             dbtn("All", DiagnosticKind::All),
             dbtn("Info", DiagnosticKind::Info),
+            text(if self.diag_busy { "Running..." } else { "" })
+                .size(10.5)
+                .color(Color::from_rgb(0.45, 0.78, 0.98)),
+            button(text("Copy").size(11))
+                .padding([3, 7])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CopyDiag),
             button(text("Clear").size(11))
                 .padding([3, 7])
                 .style(|t, s| theme::action_pill(t, s, false))
@@ -2414,19 +2526,13 @@ impl App {
         .align_y(Alignment::Center);
 
         let output_box = container(
-            scrollable(
-                text(&self.diag_output)
-                    .size(11.5)
-                    .color(if self.diag_busy {
-                        Color::from_rgb(0.45, 0.78, 0.98)
-                    } else {
-                        Color::from_rgb(0.84, 0.88, 0.92)
-                    }),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
+            text_editor(&self.diag_editor)
+                .on_action(Message::DiagEditorAction)
+                .font(Font::MONOSPACE)
+                .size(11.5)
+                .padding(8)
+                .height(Length::Fill),
         )
-        .padding(8)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::terminal_box);
@@ -3289,6 +3395,27 @@ impl App {
         .spacing(12)
         .into()
     }
+}
+
+fn format_filtered_logs(entries: &[LogEntry], filter: LogFilter) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        let show = match filter {
+            LogFilter::All => true,
+            LogFilter::Info => entry.level == LogLevelTag::Info,
+            LogFilter::Warn => entry.level == LogLevelTag::Warn,
+            LogFilter::Error => entry.level == LogLevelTag::Error,
+            LogFilter::Debug => entry.level == LogLevelTag::Debug,
+        };
+        if !show {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&entry.text);
+    }
+    out
 }
 
 fn detect_initial_status(engine: CoreEngine, custom: &str) -> String {

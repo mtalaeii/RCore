@@ -209,12 +209,26 @@ impl CoreRuntime {
         }
 
         let logs_out = self.logs.clone();
+        let tun_via_setcap = settings.system_tun && !use_pkexec_exec;
         if let Some(out) = stdout {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out).lines();
+                let mut hinted = false;
                 while let Ok(Some(line)) = reader.next_line().await {
                     let lvl = LogLevelTag::classify(&line);
+                    let needs_hint = tun_via_setcap
+                        && !hinted
+                        && (line.contains("TUN mode requires root privileges")
+                            || line.contains("a terminal is required"));
                     push_log_to(&logs_out, lvl, line);
+                    if needs_hint {
+                        hinted = true;
+                        push_log_to(
+                            &logs_out,
+                            LogLevelTag::Warn,
+                            "[gui] HINT: setcap is installed on your core binary, but it still asked for root. Update your `rcore` binary to the latest build (or open Settings -> Core Manager -> Download rcore) so it recognizes CAP_NET_ADMIN without sudo!".into(),
+                        );
+                    }
                 }
             });
         }
@@ -223,9 +237,22 @@ impl CoreRuntime {
         if let Some(err) = stderr {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err).lines();
+                let mut hinted = false;
                 while let Ok(Some(line)) = reader.next_line().await {
                     let lvl = LogLevelTag::classify(&line);
+                    let needs_hint = tun_via_setcap
+                        && !hinted
+                        && (line.contains("TUN mode requires root privileges")
+                            || line.contains("a terminal is required"));
                     push_log_to(&logs_err, lvl, line);
+                    if needs_hint {
+                        hinted = true;
+                        push_log_to(
+                            &logs_err,
+                            LogLevelTag::Warn,
+                            "[gui] HINT: setcap is installed on your core binary, but it still asked for root. Update your `rcore` binary to the latest build (or open Settings -> Core Manager -> Download rcore) so it recognizes CAP_NET_ADMIN without sudo!".into(),
+                        );
+                    }
                 }
             });
         }
@@ -426,9 +453,50 @@ fn has_tun_caps(bin: &Path, engine: CoreEngine) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_no_new_privs() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("NoNewPrivs:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .map(|v| v == "1")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn is_path_on_nosuid_mount(path: &Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let path_str = path.to_string_lossy();
+    let mut best_len = 0usize;
+    let mut best_nosuid = false;
+    for line in info.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let mount_point = cols[4].replace("\\040", " ");
+        let mount_opts = cols[5];
+        let matches_prefix = mount_point == "/"
+            || path_str.as_ref() == mount_point
+            || (path_str.starts_with(&mount_point)
+                && path_str.as_bytes().get(mount_point.len()) == Some(&b'/'));
+        if matches_prefix && mount_point.len() >= best_len {
+            best_len = mount_point.len();
+            best_nosuid = mount_opts.split(',').any(|o| o == "nosuid");
+        }
+    }
+    best_nosuid
+}
+
 /// Ensure Linux TUN privileges once via `pkexec setcap` (like Throne / NekoRay / v2rayN)
 /// so the user is only prompted for a password on the FIRST TUN run, never again.
-/// Returns `Ok(true)` only if `setcap` is unavailable and per-run `pkexec` fallback is required.
+/// Returns `Ok(true)` only if `setcap` is unavailable (or blocked by `nosuid`/`NoNewPrivs`)
+/// and per-run `pkexec` fallback is required.
 #[cfg(target_os = "linux")]
 fn prepare_linux_tun_privileges(
     bin: &Path,
@@ -439,12 +507,25 @@ fn prepare_linux_tun_privileges(
     if !settings.system_tun || is_linux_root() {
         return Ok(false);
     }
+    let pkexec = find_linux_sys_bin("pkexec");
     let target = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+
+    if is_no_new_privs() || is_path_on_nosuid_mount(&target) {
+        push_log_to(
+            logs,
+            LogLevelTag::Warn,
+            format!(
+                "[gui] file capabilities (setcap) cannot take effect on '{}' (nosuid mount or NoNewPrivs); falling back to pkexec",
+                target.display()
+            ),
+        );
+        return Ok(pkexec.is_some());
+    }
+
     if has_tun_caps(&target, engine) {
         return Ok(false);
     }
 
-    let pkexec = find_linux_sys_bin("pkexec");
     let setcap = find_linux_sys_bin("setcap");
 
     if let (Some(pkexec_bin), Some(setcap_bin)) = (pkexec.as_ref(), setcap.as_ref()) {

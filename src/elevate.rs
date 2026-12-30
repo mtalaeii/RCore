@@ -166,6 +166,7 @@ mod platform {
 
         let exe = std::env::current_exe().context("resolving current rcore executable path")?;
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let has_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
 
         if let Some(sudo) = find_in_path("sudo") {
             // 1. Passwordless sudo or already-cached timestamp?
@@ -181,6 +182,13 @@ mod platform {
             if cached {
                 log_info!("core/elevate", "TUN mode requires root privileges — elevating via sudo");
                 return run_via_sudo(&sudo, &exe, &args);
+            }
+
+            if !has_tty {
+                bail!(
+                    "TUN mode requires CAP_NET_ADMIN or root privileges, and no interactive terminal is available (grant capabilities once via `sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep {}`, or run with pkexec/sudo)",
+                    exe.display()
+                );
             }
 
             // 2. Ask for user's sudo password via `sudo -v`. If the user has sudo
@@ -212,6 +220,11 @@ mod platform {
                     );
                 }
             }
+        } else if !has_tty {
+            bail!(
+                "TUN mode requires CAP_NET_ADMIN or root privileges, and no interactive terminal is available (grant capabilities once via `setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep {}`)",
+                exe.display()
+            );
         } else {
             log_info!(
                 "core/elevate",
