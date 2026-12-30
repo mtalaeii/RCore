@@ -88,6 +88,10 @@ struct Cli {
     #[arg(long, global = true)]
     no_auto_route: bool,
 
+    /// Automatically configure OS System Proxy (Windows WinINet / Linux GNOME & KDE Plasma) while running [run/gen-config]
+    #[arg(long = "system-proxy", global = true)]
+    system_proxy: bool,
+
     /// Subscription HTTP header or User-Agent preset: `xray` (default), `sing-box`, custom User-Agent, or `Name: Value` (repeatable)
     #[arg(
         short = 'H',
@@ -367,6 +371,7 @@ fn apply_cli_inbound_overrides(
             tag: "cli-socks-in".into(),
             listen,
             auth: None,
+            set_system_proxy: false,
         });
     }
     if let Some(listen) = http {
@@ -374,6 +379,7 @@ fn apply_cli_inbound_overrides(
             tag: "cli-http-in".into(),
             listen,
             auth: None,
+            set_system_proxy: false,
         });
     }
     if let Some(listen) = mixed {
@@ -381,6 +387,7 @@ fn apply_cli_inbound_overrides(
             tag: "cli-mixed-in".into(),
             listen,
             auth: None,
+            set_system_proxy: false,
         });
     }
     let has_tun = cfg
@@ -416,12 +423,37 @@ fn apply_cli_inbound_overrides(
             tag: "socks-in".into(),
             listen: "127.0.0.1:1080".parse().unwrap(),
             auth: None,
+            set_system_proxy: false,
         });
         cfg.inbounds.push(InboundConfig::Http {
             tag: "http-in".into(),
             listen: "127.0.0.1:8080".parse().unwrap(),
             auth: None,
+            set_system_proxy: false,
         });
+    }
+}
+
+fn apply_system_proxy_flag(cfg: &mut CoreConfig, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    use config::InboundConfig;
+    for ib in &mut cfg.inbounds {
+        match ib {
+            InboundConfig::Socks {
+                set_system_proxy, ..
+            }
+            | InboundConfig::Http {
+                set_system_proxy, ..
+            }
+            | InboundConfig::Mixed {
+                set_system_proxy, ..
+            } => {
+                *set_system_proxy = true;
+            }
+            InboundConfig::Tun { .. } => {}
+        }
     }
 }
 
@@ -555,6 +587,7 @@ async fn run_main() -> Result<()> {
                 !cli.no_auto_route,
             )
             .await?;
+            apply_system_proxy_flag(&mut core_cfg, cli.system_proxy);
             // CLI log flags override JSON config log settings when explicitly provided.
             if let Some(ref lvl) = cli.log_level {
                 core_cfg.log.level = LogLevel::parse(lvl)?;
@@ -591,7 +624,7 @@ async fn run_main() -> Result<()> {
             let http = cli
                 .http
                 .or_else(|| cli.mixed.is_none().then(|| "127.0.0.1:8080".parse().unwrap()));
-            let cfg = CoreConfig::from_proxy_link(
+            let mut cfg = CoreConfig::from_proxy_link(
                 &link,
                 socks,
                 http,
@@ -600,6 +633,7 @@ async fn run_main() -> Result<()> {
                 cli.tun_name,
                 !cli.no_auto_route,
             )?;
+            apply_system_proxy_flag(&mut cfg, cli.system_proxy);
             println!("{}", config::to_singbox_json_pretty(&cfg)?);
             Ok(())
         }
@@ -865,10 +899,12 @@ mod tests {
         ] {
             assert!(help.contains(needle), "top-level --help missing '{needle}':\n{help}");
         }
-        // Verify --tun works both before and after `run`
-        let p1 = Cli::try_parse_from(["rcore", "run", "-c", VLESS_SAMPLE, "--tun"]).unwrap();
+        // Verify --tun and --system-proxy work both before and after `run`
+        let p1 = Cli::try_parse_from(["rcore", "run", "-c", VLESS_SAMPLE, "--tun", "--system-proxy"]).unwrap();
         assert!(p1.tun);
-        let p2 = Cli::try_parse_from(["rcore", "--tun", "run", "-c", VLESS_SAMPLE]).unwrap();
+        assert!(p1.system_proxy);
+        let p2 = Cli::try_parse_from(["rcore", "--tun", "--system-proxy", "run", "-c", VLESS_SAMPLE]).unwrap();
         assert!(p2.tun);
+        assert!(p2.system_proxy);
     }
 }

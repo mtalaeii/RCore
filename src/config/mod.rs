@@ -55,6 +55,8 @@ pub enum InboundConfig {
         listen: SocketAddr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth: Option<AuthConfig>,
+        #[serde(default)]
+        set_system_proxy: bool,
     },
     Http {
         #[serde(default = "default_http_tag")]
@@ -62,6 +64,8 @@ pub enum InboundConfig {
         listen: SocketAddr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth: Option<AuthConfig>,
+        #[serde(default)]
+        set_system_proxy: bool,
     },
     Mixed {
         #[serde(default = "default_mixed_tag")]
@@ -69,6 +73,8 @@ pub enum InboundConfig {
         listen: SocketAddr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth: Option<AuthConfig>,
+        #[serde(default)]
+        set_system_proxy: bool,
     },
     Tun {
         #[serde(default = "default_tun_tag")]
@@ -284,6 +290,7 @@ impl CoreConfig {
                 tag: default_socks_tag(),
                 listen,
                 auth: None,
+                set_system_proxy: false,
             });
         }
         if let Some(listen) = http {
@@ -291,6 +298,7 @@ impl CoreConfig {
                 tag: default_http_tag(),
                 listen,
                 auth: None,
+                set_system_proxy: false,
             });
         }
         if let Some(listen) = mixed {
@@ -298,6 +306,7 @@ impl CoreConfig {
                 tag: default_mixed_tag(),
                 listen,
                 auth: None,
+                set_system_proxy: false,
             });
         }
         if tun {

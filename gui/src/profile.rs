@@ -77,20 +77,20 @@ impl fmt::Display for RoutingMode {
     }
 }
 
-/// Selectable OS System Proxy mode: HTTP only, SOCKS5 only, or Both.
+/// Selectable OS System Proxy mode: HTTP + SOCKS5 (default, matching Throne/NekoRay), HTTP only, or SOCKS5 only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SystemProxyMode {
     #[default]
+    Both,
     Http,
     Socks5,
-    Both,
 }
 
 impl SystemProxyMode {
     pub const ALL: [SystemProxyMode; 3] = [
+        SystemProxyMode::Both,
         SystemProxyMode::Http,
         SystemProxyMode::Socks5,
-        SystemProxyMode::Both,
     ];
 }
 
@@ -271,7 +271,7 @@ impl Default for GuiSettings {
             allow_lan: false,
             system_tun: false,
             system_proxy: false,
-            system_proxy_mode: SystemProxyMode::Http,
+            system_proxy_mode: SystemProxyMode::Both,
             routing_mode: RoutingMode::RuleBypassIran,
             custom_direct_domains: String::new(),
             custom_proxy_domains: String::new(),
@@ -1019,66 +1019,32 @@ pub fn generate_runtime_config(profile: &Profile, settings: &GuiSettings) -> Res
     }
 }
 
-fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) -> Result<String> {
-    // If profile is already raw sing-box JSON, inject log/inbounds overrides cleanly.
-    if profile.raw.trim().starts_with('{') {
-        let mut root: Value = serde_json::from_str(profile.raw.trim())?;
-        if let Some(obj) = root.as_object_mut() {
-            let listen = settings.listen_host();
-            let inbounds = obj
-                .entry("inbounds")
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if let Some(arr) = inbounds.as_array_mut() {
-                if arr.is_empty() {
-                    arr.push(json!({
-                        "type": "socks",
-                        "tag": "socks-in",
-                        "listen": listen,
-                        "listen_port": settings.socks_port,
-                    }));
-                    arr.push(json!({
-                        "type": "http",
-                        "tag": "http-in",
-                        "listen": listen,
-                        "listen_port": settings.http_port,
-                    }));
-                }
-                if settings.system_tun {
-                    let has_tun = arr
-                        .iter()
-                        .any(|i| i.get("type").and_then(|t| t.as_str()) == Some("tun"));
-                    if !has_tun {
-                        arr.push(json!({
-                            "type": "tun",
-                            "tag": "tun-in",
-                            "interface_name": "rcore0",
-                            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-                            "mtu": 1500,
-                            "auto_route": true,
-                            "strict_route": true,
-                        }));
-                    }
-                }
-            }
-        }
-        return Ok(serde_json::to_string_pretty(&root)?);
-    }
-
+fn build_gui_singbox_inbounds(settings: &GuiSettings) -> Vec<Value> {
     let listen = settings.listen_host();
-    let mut inbounds = vec![
-        json!({
+    let mut inbounds = Vec::new();
+    if settings.socks_port == settings.http_port {
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": listen,
+            "listen_port": settings.socks_port,
+        }));
+    } else {
+        inbounds.push(json!({
             "type": "socks",
             "tag": "socks-in",
             "listen": listen,
             "listen_port": settings.socks_port,
-        }),
-        json!({
-            "type": "http",
+        }));
+        // Use `mixed` on `http_port` so both HTTP/HTTPS proxy and SOCKS5 clients
+        // (including Telegram / browsers / Windows System Proxy) work seamlessly on it.
+        inbounds.push(json!({
+            "type": "mixed",
             "tag": "http-in",
             "listen": listen,
             "listen_port": settings.http_port,
-        }),
-    ];
+        }));
+    }
     if settings.system_tun {
         inbounds.push(json!({
             "type": "tun",
@@ -1090,13 +1056,10 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
             "strict_route": true,
         }));
     }
+    inbounds
+}
 
-    let proxy_ob = share_link_to_singbox_outbound(&profile.raw)?;
-    let outbounds = vec![
-        proxy_ob,
-        json!({ "type": "direct", "tag": "direct" }),
-    ];
-
+fn build_gui_singbox_route(settings: &GuiSettings) -> Value {
     let mut rules = vec![json!({ "action": "sniff" })];
     if settings.system_tun {
         rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
@@ -1176,6 +1139,69 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
         route.insert("rule_set".into(), Value::Array(rule_sets));
     }
     route.insert("final".into(), json!(final_ob));
+    Value::Object(route)
+}
+
+fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) -> Result<String> {
+    let inbounds = build_gui_singbox_inbounds(settings);
+
+    // If profile is already raw sing-box JSON, ALWAYS replace `inbounds` with the GUI's
+    // configured SOCKS/HTTP(Mixed)/TUN ports so HTTP & System Proxy always match GUI settings.
+    if profile.raw.trim().starts_with('{') {
+        let mut root: Value = serde_json::from_str(profile.raw.trim())?;
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert(
+                "log".into(),
+                json!({ "level": settings.log_level, "timestamp": true }),
+            );
+            obj.insert("inbounds".into(), Value::Array(inbounds));
+
+            if settings.system_tun && !obj.contains_key("dns") {
+                obj.insert(
+                    "dns".into(),
+                    json!({
+                        "servers": [
+                            { "tag": "remote-dns", "type": "tcp", "server": "1.1.1.1", "detour": "proxy" },
+                            { "tag": "local-dns", "type": "udp", "server": "1.1.1.1" }
+                        ],
+                        "final": "remote-dns",
+                    }),
+                );
+            }
+
+            let has_custom_rules = obj
+                .get("route")
+                .and_then(|r| r.get("rules"))
+                .and_then(|r| r.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            let has_proxy_tag = obj
+                .get("outbounds")
+                .and_then(|o| o.as_array())
+                .map(|a| a.iter().any(|x| x.get("tag").and_then(|t| t.as_str()) == Some("proxy")))
+                .unwrap_or(false)
+                || obj
+                    .get("endpoints")
+                    .and_then(|e| e.as_array())
+                    .map(|a| a.iter().any(|x| x.get("tag").and_then(|t| t.as_str()) == Some("proxy")))
+                    .unwrap_or(false);
+
+            if !has_custom_rules && has_proxy_tag {
+                obj.insert("route".into(), build_gui_singbox_route(settings));
+            } else if settings.system_tun {
+                if let Some(rt) = obj.get_mut("route").and_then(|r| r.as_object_mut()) {
+                    rt.insert("auto_detect_interface".into(), json!(true));
+                }
+            }
+        }
+        return Ok(serde_json::to_string_pretty(&root)?);
+    }
+
+    let proxy_ob = share_link_to_singbox_outbound(&profile.raw)?;
+    let outbounds = vec![
+        proxy_ob,
+        json!({ "type": "direct", "tag": "direct" }),
+    ];
 
     let mut root = Map::new();
     root.insert(
@@ -1196,7 +1222,7 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
     }
     root.insert("inbounds".into(), Value::Array(inbounds));
     root.insert("outbounds".into(), Value::Array(outbounds));
-    root.insert("route".into(), Value::Object(route));
+    root.insert("route".into(), build_gui_singbox_route(settings));
 
     Ok(serde_json::to_string_pretty(&Value::Object(root))?)
 }
@@ -1437,6 +1463,34 @@ mod tests {
 
         let cfg = generate_runtime_config(&nodes[0], &GuiSettings::default()).unwrap();
         assert!(cfg.contains("\"type\": \"socks\""));
-        assert!(cfg.contains("\"type\": \"http\""));
+        assert!(cfg.contains("\"type\": \"mixed\""));
+        assert!(cfg.contains("\"tag\": \"http-in\""));
+    }
+
+    #[test]
+    fn raw_singbox_json_profile_uses_gui_configured_ports() {
+        let provider_json = r#"{
+            "inbounds": [
+                { "type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"] },
+                { "type": "mixed", "tag": "old-mixed", "listen": "127.0.0.1", "listen_port": 2080 }
+            ],
+            "outbounds": [
+                { "type": "vless", "tag": "proxy", "server": "a.example.com", "server_port": 443, "uuid": "00000000-0000-4000-8000-000000000001" },
+                { "type": "direct", "tag": "direct" }
+            ],
+            "route": { "final": "proxy" }
+        }"#;
+        let prof = parse_profile_input(provider_json, "Sub1", 1).unwrap();
+        let mut settings = GuiSettings::default();
+        settings.socks_port = 1080;
+        settings.http_port = 8080;
+        settings.system_tun = false;
+
+        let cfg = generate_runtime_config(&prof, &settings).unwrap();
+        assert!(!cfg.contains("\"type\": \"tun\""));
+        assert!(!cfg.contains("2080"));
+        assert!(cfg.contains("\"listen_port\": 1080"));
+        assert!(cfg.contains("\"listen_port\": 8080"));
+        assert!(cfg.contains("\"type\": \"mixed\""));
     }
 }

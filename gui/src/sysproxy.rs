@@ -1,23 +1,31 @@
 //! Cross-platform OS System Proxy management supporting selectable
-//! HTTP-only, SOCKS5-only, or Both (HTTP + SOCKS5) proxy modes on Linux & Windows.
+//! HTTP + SOCKS5 (default, matching Throne/NekoRay/v2rayN), HTTP-only, or SOCKS5-only
+//! modes on Linux (GNOME `gsettings` + KDE Plasma 5/6 `kioslaverc` + D-Bus reload)
+//! and Windows (WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION` + refresh).
 
 use anyhow::Result;
 
 use crate::profile::SystemProxyMode;
 
-/// Apply OS-level System Proxy settings for the chosen mode (`Http`, `Socks5`, or `Both`).
-pub fn enable(mode: SystemProxyMode, http_port: u16, socks_port: u16) -> Result<String> {
+/// Apply OS-level System Proxy settings for the chosen mode (`Both`, `Http`, or `Socks5`).
+/// When `http_is_mixed` is true (rcore / sing-box), `http_port` accepts both HTTP and SOCKS5.
+pub fn enable(
+    mode: SystemProxyMode,
+    http_port: u16,
+    socks_port: u16,
+    http_is_mixed: bool,
+) -> Result<String> {
     #[cfg(windows)]
     {
-        enable_windows(mode, http_port, socks_port)
+        enable_windows(mode, http_port, socks_port, http_is_mixed)
     }
     #[cfg(target_os = "linux")]
     {
-        enable_linux(mode, http_port, socks_port)
+        enable_linux(mode, http_port, socks_port, http_is_mixed)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (mode, http_port, socks_port);
+        let _ = (mode, http_port, socks_port, http_is_mixed);
         Ok("System proxy toggle is not supported on this OS".into())
     }
 }
@@ -44,108 +52,142 @@ fn to_wide(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn wininet_refresh() {
-    use windows_sys::Win32::Networking::WinInet::{
-        InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
-    };
-    unsafe {
-        InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null(), 0);
-        InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null(), 0);
-    }
-}
-
-#[cfg(windows)]
-fn enable_windows(mode: SystemProxyMode, http_port: u16, socks_port: u16) -> Result<String> {
+fn enable_windows(
+    mode: SystemProxyMode,
+    http_port: u16,
+    socks_port: u16,
+    http_is_mixed: bool,
+) -> Result<String> {
     use anyhow::bail;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
-        REG_DWORD, REG_SZ,
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Networking::WinInet::{
+        InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
+        INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTIONW,
+        INTERNET_PER_CONN_OPTION_LISTW, INTERNET_PER_CONN_PROXY_BYPASS,
+        INTERNET_PER_CONN_PROXY_SERVER, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
     };
 
+    // Plain `127.0.0.1:PORT` when using a mixed port (like Throne/NekoRay/v2rayN/sing-box)
+    // works across WinINet, WinHTTP, Edge/Chrome, and Telegram Desktop ("Use system proxy").
     let proxy_server = match mode {
-        SystemProxyMode::Http => format!("http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}"),
-        SystemProxyMode::Socks5 => format!("socks=127.0.0.1:{socks_port}"),
+        SystemProxyMode::Both if http_is_mixed || http_port == socks_port => {
+            format!("127.0.0.1:{http_port}")
+        }
         SystemProxyMode::Both => format!(
             "http=127.0.0.1:{http_port};https=127.0.0.1:{http_port};socks=127.0.0.1:{socks_port}"
         ),
+        SystemProxyMode::Http => format!("http=127.0.0.1:{http_port};https=127.0.0.1:{http_port}"),
+        SystemProxyMode::Socks5 => format!("socks=127.0.0.1:{socks_port}"),
     };
-    let proxy_override = "localhost;127.*;10.*;172.16.*;192.168.*;<local>";
+    let proxy_override = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
 
-    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let st = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
-    if st != 0 {
-        bail!("RegOpenKeyExW failed with error code {st}");
-    }
-
-    let enable_val: u32 = 1;
-    let v_enable = to_wide("ProxyEnable");
-    let v_server = to_wide("ProxyServer");
-    let v_override = to_wide("ProxyOverride");
-    let w_server = to_wide(&proxy_server);
-    let w_override = to_wide(proxy_override);
+    let mut w_server = to_wide(&proxy_server);
+    let mut w_bypass = to_wide(proxy_override);
 
     unsafe {
-        RegSetValueExW(
-            hkey,
-            v_enable.as_ptr(),
-            0,
-            REG_DWORD,
-            &enable_val as *const u32 as *const u8,
-            std::mem::size_of::<u32>() as u32,
+        let mut options: [INTERNET_PER_CONN_OPTIONW; 3] = std::mem::zeroed();
+        options[0].dwOption = INTERNET_PER_CONN_FLAGS;
+        options[0].Value.dwValue = PROXY_TYPE_PROXY | PROXY_TYPE_DIRECT;
+
+        options[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+        options[1].Value.pszValue = w_server.as_mut_ptr();
+
+        options[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS;
+        options[2].Value.pszValue = w_bypass.as_mut_ptr();
+
+        let mut list: INTERNET_PER_CONN_OPTION_LISTW = std::mem::zeroed();
+        list.dwSize = std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32;
+        list.pszConnection = std::ptr::null_mut();
+        list.dwOptionCount = options.len() as u32;
+        list.pOptions = options.as_mut_ptr();
+
+        let ok = InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            &list as *const _ as *const _,
+            list.dwSize,
         );
-        RegSetValueExW(
-            hkey,
-            v_server.as_ptr(),
+        if ok == 0 {
+            bail!(
+                "InternetSetOptionW(PER_CONNECTION_OPTION) failed with Win32 error {}",
+                GetLastError()
+            );
+        }
+
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null(),
             0,
-            REG_SZ,
-            w_server.as_ptr() as *const u8,
-            (w_server.len() * 2) as u32,
         );
-        RegSetValueExW(
-            hkey,
-            v_override.as_ptr(),
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null(),
             0,
-            REG_SZ,
-            w_override.as_ptr() as *const u8,
-            (w_override.len() * 2) as u32,
         );
-        RegCloseKey(hkey);
     }
-    wininet_refresh();
+
     Ok(format!("Windows system proxy enabled ({proxy_server})"))
 }
 
 #[cfg(windows)]
 fn disable_windows() -> Result<String> {
     use anyhow::bail;
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
-        REG_DWORD,
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Networking::WinInet::{
+        InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
+        INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTIONW,
+        INTERNET_PER_CONN_OPTION_LISTW, PROXY_TYPE_DIRECT,
     };
 
-    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let st = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
-    if st != 0 {
-        bail!("RegOpenKeyExW failed with error code {st}");
-    }
-    let enable_val: u32 = 0;
-    let v_enable = to_wide("ProxyEnable");
     unsafe {
-        RegSetValueExW(
-            hkey,
-            v_enable.as_ptr(),
-            0,
-            REG_DWORD,
-            &enable_val as *const u32 as *const u8,
-            std::mem::size_of::<u32>() as u32,
+        let mut options: [INTERNET_PER_CONN_OPTIONW; 1] = std::mem::zeroed();
+        options[0].dwOption = INTERNET_PER_CONN_FLAGS;
+        options[0].Value.dwValue = PROXY_TYPE_DIRECT;
+
+        let mut list: INTERNET_PER_CONN_OPTION_LISTW = std::mem::zeroed();
+        list.dwSize = std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32;
+        list.pszConnection = std::ptr::null_mut();
+        list.dwOptionCount = 1;
+        list.pOptions = options.as_mut_ptr();
+
+        let ok = InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            &list as *const _ as *const _,
+            list.dwSize,
         );
-        RegCloseKey(hkey);
+        if ok == 0 {
+            bail!(
+                "InternetSetOptionW(disable) failed with Win32 error {}",
+                GetLastError()
+            );
+        }
+
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null(),
+            0,
+        );
+        InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null(),
+            0,
+        );
     }
-    wininet_refresh();
+
     Ok("Windows system proxy disabled".into())
 }
+
+#[cfg(target_os = "linux")]
+const LINUX_IGNORE_HOSTS_GSETTINGS: &str =
+    "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']";
+#[cfg(target_os = "linux")]
+const LINUX_NO_PROXY_KDE: &str =
+    "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
 
 #[cfg(target_os = "linux")]
 fn run_cmd_ok(bin: &str, args: &[&str]) -> bool {
@@ -159,59 +201,242 @@ fn run_cmd_ok(bin: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn enable_linux(mode: SystemProxyMode, http_port: u16, socks_port: u16) -> Result<String> {
-    let mut applied = Vec::new();
-    let http_p = http_port.to_string();
-    let socks_p = socks_port.to_string();
+fn notify_kde_reload() {
+    let _ = run_cmd_ok(
+        "dbus-send",
+        &[
+            "--type=signal",
+            "/KIO/Scheduler",
+            "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+            "string:",
+        ],
+    );
+    let _ = run_cmd_ok(
+        "dbus-send",
+        &[
+            "--type=signal",
+            "--dest=org.kde.kded6",
+            "/kded",
+            "org.kde.kded6.reloadConfiguration",
+        ],
+    );
+    let _ = run_cmd_ok(
+        "dbus-send",
+        &[
+            "--type=signal",
+            "--dest=org.kde.kded5",
+            "/kded",
+            "org.kde.kded5.reloadConfiguration",
+        ],
+    );
+}
 
-    // 1. GNOME / Cinnamon / Budgie (`gsettings`)
-    if run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy", "mode", "'manual'"]) {
-        match mode {
-            SystemProxyMode::Http => {
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.http", "host", "'127.0.0.1'"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.http", "port", &http_p]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.https", "host", "'127.0.0.1'"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.https", "port", &http_p]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.socks", "host", "''"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.socks", "port", "0"]);
+#[cfg(target_os = "linux")]
+fn write_kioslaverc_fallback(entries: &[(&str, &str)]) -> bool {
+    let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let Some(cfg_dir) = cfg_dir else {
+        return false;
+    };
+    let path = cfg_dir.join("kioslaverc");
+    if !path.exists() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+
+    let mut out = Vec::new();
+    let mut in_proxy_section = false;
+    let mut seen_section = false;
+    let mut written = std::collections::HashSet::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_proxy_section {
+                for (k, v) in entries {
+                    if !written.contains(*k) {
+                        out.push(format!("{k}={v}"));
+                    }
+                }
             }
-            SystemProxyMode::Socks5 => {
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.http", "host", "''"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.http", "port", "0"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.https", "host", "''"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.https", "port", "0"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.socks", "host", "'127.0.0.1'"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.socks", "port", &socks_p]);
+            in_proxy_section = trimmed == "[Proxy Settings]";
+            if in_proxy_section {
+                seen_section = true;
             }
-            SystemProxyMode::Both => {
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.http", "host", "'127.0.0.1'"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.http", "port", &http_p]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.https", "host", "'127.0.0.1'"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.https", "port", &http_p]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.socks", "host", "'127.0.0.1'"]);
-                let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy.socks", "port", &socks_p]);
+            out.push(line.to_string());
+            continue;
+        }
+        if in_proxy_section {
+            if let Some((k, _)) = line.split_once('=') {
+                let k_trim = k.trim();
+                if let Some((_, new_val)) = entries.iter().find(|(ek, _)| *ek == k_trim) {
+                    out.push(format!("{k_trim}={new_val}"));
+                    written.insert(k_trim);
+                    continue;
+                }
             }
+        }
+        out.push(line.to_string());
+    }
+
+    if in_proxy_section {
+        for (k, v) in entries {
+            if !written.contains(*k) {
+                out.push(format!("{k}={v}"));
+            }
+        }
+    } else if !seen_section {
+        out.push(String::new());
+        out.push("[Proxy Settings]".into());
+        for (k, v) in entries {
+            out.push(format!("{k}={v}"));
+        }
+    }
+
+    let mut text = out.join("\n");
+    text.push('\n');
+    std::fs::write(&path, text).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn enable_linux(
+    mode: SystemProxyMode,
+    http_port: u16,
+    socks_port: u16,
+    _http_is_mixed: bool,
+) -> Result<String> {
+    let mut applied = Vec::new();
+
+    let (eff_http, eff_socks) = match mode {
+        SystemProxyMode::Both => (Some(http_port), Some(socks_port)),
+        SystemProxyMode::Http => (Some(http_port), None),
+        SystemProxyMode::Socks5 => (None, Some(socks_port)),
+    };
+
+    // 1. GNOME / Cinnamon / Budgie / GTK / GIO / Firefox / Chromium (`gsettings`)
+    if run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy", "mode", "manual"]) {
+        let same_port = eff_http.is_some() && eff_http == eff_socks;
+        let _ = run_cmd_ok(
+            "gsettings",
+            &[
+                "set",
+                "org.gnome.system.proxy",
+                "use-same-proxy",
+                if same_port { "true" } else { "false" },
+            ],
+        );
+        let _ = run_cmd_ok(
+            "gsettings",
+            &[
+                "set",
+                "org.gnome.system.proxy",
+                "ignore-hosts",
+                LINUX_IGNORE_HOSTS_GSETTINGS,
+            ],
+        );
+
+        if let Some(hp) = eff_http {
+            let hp_s = hp.to_string();
+            for proto in [
+                "org.gnome.system.proxy.http",
+                "org.gnome.system.proxy.https",
+                "org.gnome.system.proxy.ftp",
+            ] {
+                let _ = run_cmd_ok("gsettings", &["set", proto, "host", "127.0.0.1"]);
+                let _ = run_cmd_ok("gsettings", &["set", proto, "port", &hp_s]);
+            }
+        } else {
+            for proto in [
+                "org.gnome.system.proxy.http",
+                "org.gnome.system.proxy.https",
+                "org.gnome.system.proxy.ftp",
+            ] {
+                let _ = run_cmd_ok("gsettings", &["set", proto, "host", ""]);
+                let _ = run_cmd_ok("gsettings", &["set", proto, "port", "0"]);
+            }
+        }
+
+        if let Some(sp) = eff_socks {
+            let sp_s = sp.to_string();
+            let _ = run_cmd_ok(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"],
+            );
+            let _ = run_cmd_ok(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.socks", "port", &sp_s],
+            );
+        } else {
+            let _ = run_cmd_ok(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.socks", "host", ""],
+            );
+            let _ = run_cmd_ok(
+                "gsettings",
+                &["set", "org.gnome.system.proxy.socks", "port", "0"],
+            );
         }
         applied.push("GNOME");
     }
 
-    // 2. KDE Plasma (`kwriteconfig6` or `kwriteconfig5`)
+    // 2. KDE Plasma 5 & 6 (`kwriteconfig6` / `kwriteconfig5` + `kioslaverc` + D-Bus reload)
+    let http_val = eff_http
+        .map(|p| format!("http://127.0.0.1:{p}"))
+        .unwrap_or_default();
+    let socks_val = eff_socks
+        .map(|p| format!("socks://127.0.0.1:{p}"))
+        .unwrap_or_default();
+    let kde_entries: [(&str, &str); 7] = [
+        ("ProxyType", "1"),
+        ("httpProxy", &http_val),
+        ("httpsProxy", &http_val),
+        ("ftpProxy", &http_val),
+        ("socksProxy", &socks_val),
+        ("NoProxyFor", LINUX_NO_PROXY_KDE),
+        ("ReversedException", "false"),
+    ];
+
+    let mut kde_ok = false;
     for kwrite in ["kwriteconfig6", "kwriteconfig5"] {
-        if run_cmd_ok(kwrite, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]) {
-            let http_val = match mode {
-                SystemProxyMode::Http | SystemProxyMode::Both => format!("http://127.0.0.1:{http_port}"),
-                SystemProxyMode::Socks5 => String::new(),
-            };
-            let socks_val = match mode {
-                SystemProxyMode::Socks5 | SystemProxyMode::Both => format!("socks://127.0.0.1:{socks_port}"),
-                SystemProxyMode::Http => String::new(),
-            };
-            let _ = run_cmd_ok(kwrite, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_val]);
-            let _ = run_cmd_ok(kwrite, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_val]);
-            let _ = run_cmd_ok(kwrite, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_val]);
-            applied.push("KDE");
+        if run_cmd_ok(
+            kwrite,
+            &[
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+                "1",
+            ],
+        ) {
+            for (k, v) in &kde_entries[1..] {
+                let _ = run_cmd_ok(
+                    kwrite,
+                    &[
+                        "--file",
+                        "kioslaverc",
+                        "--group",
+                        "Proxy Settings",
+                        "--key",
+                        k,
+                        v,
+                    ],
+                );
+            }
+            kde_ok = true;
             break;
         }
+    }
+    if !kde_ok {
+        kde_ok = write_kioslaverc_fallback(&kde_entries);
+    }
+    if kde_ok {
+        notify_kde_reload();
+        applied.push("KDE");
     }
 
     if applied.is_empty() {
@@ -228,11 +453,31 @@ fn enable_linux(mode: SystemProxyMode, http_port: u16, socks_port: u16) -> Resul
 
 #[cfg(target_os = "linux")]
 fn disable_linux() -> Result<String> {
-    let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy", "mode", "'none'"]);
+    let _ = run_cmd_ok("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+
+    let mut kde_ok = false;
     for kwrite in ["kwriteconfig6", "kwriteconfig5"] {
-        if run_cmd_ok(kwrite, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]) {
+        if run_cmd_ok(
+            kwrite,
+            &[
+                "--file",
+                "kioslaverc",
+                "--group",
+                "Proxy Settings",
+                "--key",
+                "ProxyType",
+                "0",
+            ],
+        ) {
+            kde_ok = true;
             break;
         }
+    }
+    if !kde_ok {
+        kde_ok = write_kioslaverc_fallback(&[("ProxyType", "0")]);
+    }
+    if kde_ok {
+        notify_kde_reload();
     }
     Ok("Linux system proxy disabled".into())
 }

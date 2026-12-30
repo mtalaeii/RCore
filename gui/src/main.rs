@@ -514,11 +514,13 @@ impl App {
     }
 
     fn apply_system_proxy(&self, enable: bool) {
+        let http_is_mixed = self.state.settings.core != CoreEngine::Xray;
         let res = if enable {
             sysproxy::enable(
                 self.state.settings.system_proxy_mode,
                 self.state.settings.http_port,
                 self.state.settings.socks_port,
+                http_is_mixed,
             )
         } else {
             sysproxy::disable()
@@ -1396,6 +1398,9 @@ impl App {
                     self.apply_system_proxy(enabled);
                 } else if !enabled {
                     self.apply_system_proxy(false);
+                    self.status_note = "System Proxy disabled".into();
+                } else {
+                    self.status_note = "System Proxy enabled (will activate when core starts)".into();
                 }
                 Task::none()
             }
@@ -2313,13 +2318,26 @@ impl App {
             self.status_note.clone()
         };
 
-        let mid_str = format!(
-            "SOCKS: {}:{}  |  HTTP: {}:{}",
-            self.state.settings.listen_host(),
-            self.state.settings.socks_port,
-            self.state.settings.listen_host(),
-            self.state.settings.http_port
-        );
+        let mid_str = if self.state.settings.socks_port == self.state.settings.http_port {
+            format!(
+                "Mixed: {}:{}",
+                self.state.settings.listen_host(),
+                self.state.settings.socks_port,
+            )
+        } else {
+            format!(
+                "SOCKS: {}:{}  |  HTTP/Mixed: {}:{}",
+                self.state.settings.listen_host(),
+                self.state.settings.socks_port,
+                self.state.settings.listen_host(),
+                self.state.settings.http_port,
+            )
+        };
+        let mid_str = if running && self.state.settings.system_proxy {
+            format!("{mid_str}  [SysProxy]")
+        } else {
+            mid_str
+        };
 
         let right_str = if running {
             format!(

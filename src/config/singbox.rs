@@ -1742,10 +1742,15 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         ALLOWED_PROXY_INBOUND_KEYS,
                         &format!("socks inbound '{tag}'"),
                     )?;
+                    let set_system_proxy = ib
+                        .get("set_system_proxy")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     inbounds.push(InboundConfig::Socks {
                         tag: tag.clone(),
                         listen: parse_listen_addr(ib, &tag)?,
                         auth,
+                        set_system_proxy,
                     });
                 }
                 "http" => {
@@ -1755,10 +1760,15 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         ALLOWED_PROXY_INBOUND_KEYS,
                         &format!("http inbound '{tag}'"),
                     )?;
+                    let set_system_proxy = ib
+                        .get("set_system_proxy")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     inbounds.push(InboundConfig::Http {
                         tag: tag.clone(),
                         listen: parse_listen_addr(ib, &tag)?,
                         auth,
+                        set_system_proxy,
                     });
                 }
                 "mixed" => {
@@ -1768,10 +1778,15 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                         ALLOWED_PROXY_INBOUND_KEYS,
                         &format!("mixed inbound '{tag}'"),
                     )?;
+                    let set_system_proxy = ib
+                        .get("set_system_proxy")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     inbounds.push(InboundConfig::Mixed {
                         tag: tag.clone(),
                         listen: parse_listen_addr(ib, &tag)?,
                         auth,
+                        set_system_proxy,
                     });
                 }
                 "tun" => {
@@ -2120,9 +2135,24 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
     let mut inbounds_out = Vec::with_capacity(cfg.inbounds.len());
     for ib in &cfg.inbounds {
         match ib {
-            InboundConfig::Socks { tag, listen, auth }
-            | InboundConfig::Http { tag, listen, auth }
-            | InboundConfig::Mixed { tag, listen, auth } => {
+            InboundConfig::Socks {
+                tag,
+                listen,
+                auth,
+                set_system_proxy,
+            }
+            | InboundConfig::Http {
+                tag,
+                listen,
+                auth,
+                set_system_proxy,
+            }
+            | InboundConfig::Mixed {
+                tag,
+                listen,
+                auth,
+                set_system_proxy,
+            } => {
                 let ty = match ib {
                     InboundConfig::Socks { .. } => "socks",
                     InboundConfig::Http { .. } => "http",
@@ -2134,6 +2164,9 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 obj.insert("tag".into(), Value::String(tag.clone()));
                 obj.insert("listen".into(), Value::String(listen.ip().to_string()));
                 obj.insert("listen_port".into(), json!(listen.port()));
+                if *set_system_proxy {
+                    obj.insert("set_system_proxy".into(), json!(true));
+                }
                 if let Some(a) = auth {
                     obj.insert(
                         "users".into(),

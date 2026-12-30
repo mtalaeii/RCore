@@ -59,10 +59,11 @@ gui/                         Separate Cargo workspace package (`rcore-gui`, Iced
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache
   inbound/
-    mod.rs                   Core runtime + graceful Ctrl-C / SIGTERM shutdown
+    mod.rs                   Core runtime + graceful Ctrl-C / SIGTERM shutdown + RAII OS System Proxy
     socks5.rs                Pure-Rust SOCKS5 server (RFC 1928 TCP CONNECT + UDP ASSOCIATE + RFC 1929 auth)
     http.rs                  Pure-Rust HTTP/HTTPS proxy (CONNECT tunnel + plain HTTP forwarding + Basic auth)
     mixed.rs                 Single-port auto-detecting SOCKS5 + HTTP proxy
+    sysproxy.rs              Cross-platform OS System Proxy (`--system-proxy` / `set_system_proxy`: Windows WinINet `INTERNET_OPTION_PER_CONNECTION_OPTION`, Linux GNOME `gsettings` + KDE Plasma 5/6 `kioslaverc` + D-Bus reload, RAII cleanup)
     tun/
       mod.rs                 Cross-platform TUN inbound orchestrator (Linux + Windows)
       device.rs              Linux `/dev/net/tun` (ioctl TUNSETIFF + tokio AsyncFd)

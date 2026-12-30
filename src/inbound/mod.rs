@@ -4,6 +4,7 @@
 pub mod http;
 pub mod mixed;
 pub mod socks5;
+pub mod sysproxy;
 pub mod tun;
 
 use std::collections::HashMap;
@@ -202,6 +203,8 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         direct_tag,
     )?);
 
+    let sysproxy_target = sysproxy::SystemProxyTarget::from_inbounds(&cfg.inbounds);
+
     let (sd_tx, sd_rx) = watch::channel(false);
     let mut handles = Vec::new();
     let dns_cfg = cfg.dns.clone();
@@ -268,8 +271,25 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         }
     }
 
+    let _sysproxy_guard = if !sysproxy_target.is_empty() {
+        match sysproxy::SystemProxyGuard::enable(sysproxy_target) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                log_warn!(
+                    "sysproxy",
+                    "failed to enable OS system proxy: {}",
+                    format_error_chain(&e)
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     log_info!("core", "rcore running — press Ctrl-C to stop");
     wait_shutdown_signal().await;
+    drop(_sysproxy_guard);
     log_info!("core", "shutdown signal received, stopping inbounds...");
     let _ = sd_tx.send(true);
     for h in handles {
