@@ -53,8 +53,9 @@ gui/                         Separate Cargo workspace package (`rcore-gui`, Iced
     graph.rs                 Real-time OS throughput sampler (`/proc/net/dev` Linux, `GetProcessIoCounters` Windows) + Throne-style `iced::widget::canvas` Traffic Graph (`1m/2m/5m/10m`, solid Down / dashed Up, hatched `Stopped` overlay)
     theme.rs                 Throne / KDE Breeze Dark & Light charcoal styling (`#1B1E20`, `#232629`, `#151719`, toolbar buttons, flat tabs, floating dropdown/context menus)
     profile.rs               Persistent state, share-link & multi-node sing-box JSON parser (all 6 protocols), per-profile traffic counters, sing-box JSON & Xray JSON generators
-    core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), Windows `CREATE_NO_WINDOW`, live log ring buffer, full `rcore` CLI diagnostics (`real-delay`, `ws`, `tcping`, `ping`, `loss`, `all`, `info`)
-    sysproxy.rs              Cross-platform OS System Proxy (Windows WinINet Registry + Linux GNOME/KDE) with selectable HTTP / SOCKS5 / Both modes
+    core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), one-time Linux `setcap` TUN capability grant, Windows `CREATE_NO_WINDOW`, live log ring buffer, full `rcore` CLI diagnostics (`real-delay`, `ws`, `tcping`, `ping`, `loss`, `all`, `info`)
+    sysproxy.rs              Cross-platform OS System Proxy (Windows WinINet + Linux GNOME/KDE D-Bus) with selectable HTTP+SOCKS5 / HTTP / SOCKS5 modes
+    tray.rs                  Throne-style cross-platform System Tray & taskbar crown icon (Linux pure-Rust `ksni` D-Bus SNI + Windows native `tray-icon`), close-to-tray, live status color, and complete Exit
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache

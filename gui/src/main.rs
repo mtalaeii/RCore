@@ -6,6 +6,7 @@ mod graph;
 mod profile;
 mod sysproxy;
 mod theme;
+mod tray;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ use profile::{
     generate_runtime_config, parse_bulk_profiles, AppTheme, CoreEngine, PersistedState, Profile,
     RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
 };
+use tray::{build_app_icon_rgba, TrayAction, TrayController, TrayIconState, TrayState};
 
 fn build_window_settings() -> window::Settings {
     #[cfg(target_os = "linux")]
@@ -44,10 +46,18 @@ fn build_window_settings() -> window::Settings {
     #[cfg(not(target_os = "linux"))]
     let platform_specific = Default::default();
 
+    let icon = window::icon::from_rgba(
+        build_app_icon_rgba(TrayIconState::ConnectedProxy),
+        32,
+        32,
+    )
+    .ok();
+
     window::Settings {
         size: Size::new(1120.0, 760.0),
         min_size: Some(Size::new(840.0, 560.0)),
         exit_on_close_request: false,
+        icon,
         platform_specific,
         ..Default::default()
     }
@@ -143,12 +153,18 @@ struct App {
     cursor_pos: Point,
     window_size: Size,
     running_profile_id: Option<u64>,
+    tray: Option<TrayController>,
+    main_window_id: Option<window::Id>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
-    CloseRequested,
+    MainWindowId(Option<window::Id>),
+    WindowCloseRequested(window::Id),
+    ShowWindow,
+    HideToTray,
+    ExitApp,
     CursorMoved(Point),
     WindowResized(Size),
     ToggleTopMenu(TopMenu),
@@ -293,6 +309,16 @@ impl App {
         let sb_p = state.settings.singbox_path.clone();
         let xray_p = state.settings.xray_path.clone();
 
+        let initial_tray_state = TrayState {
+            running: false,
+            system_proxy: state.settings.system_proxy,
+            system_tun: state.settings.system_tun,
+            allow_lan: state.settings.allow_lan,
+            routing_mode: state.settings.routing_mode,
+            active_profile: None,
+        };
+        let tray = TrayController::spawn(initial_tray_state);
+
         let app = Self {
             state,
             runtime,
@@ -328,9 +354,12 @@ impl App {
             cursor_pos: Point::new(260.0, 200.0),
             window_size: Size::new(1120.0, 760.0),
             running_profile_id: None,
+            tray,
+            main_window_id: None,
         };
 
         let init_tasks = Task::batch([
+            window::oldest().map(Message::MainWindowId),
             Task::perform(check_core_version(CoreEngine::Rcore, rcore_p), |(e, v)| {
                 Message::CoreVersionResult(e, v)
             }),
@@ -367,8 +396,8 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            time::every(Duration::from_millis(250)).map(|_| Message::Tick),
-            window::close_requests().map(|_| Message::CloseRequested),
+            time::every(Duration::from_millis(200)).map(|_| Message::Tick),
+            window::close_requests().map(Message::WindowCloseRequested),
             event::listen_with(|ev, status, _id| match ev {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::CursorMoved(position))
@@ -465,6 +494,60 @@ impl App {
             .collect()
     }
 
+    fn sync_tray(&mut self) {
+        let running = self.runtime.is_running();
+        let active_profile = if running {
+            self.running_profile_id
+                .and_then(|rid| self.state.profiles.iter().find(|p| p.id == rid))
+                .map(|p| p.name.clone())
+        } else {
+            None
+        };
+        let tray_state = TrayState {
+            running,
+            system_proxy: self.state.settings.system_proxy,
+            system_tun: self.state.settings.system_tun,
+            allow_lan: self.state.settings.allow_lan,
+            routing_mode: self.state.settings.routing_mode,
+            active_profile,
+        };
+        if let Some(ref mut tray) = self.tray {
+            tray.update(tray_state);
+        }
+    }
+
+    fn exit_completely(&mut self) -> Task<Message> {
+        self.runtime.stop_and_wait();
+        let _ = sysproxy::disable();
+        self.save_state();
+        if let Some(tray) = self.tray.take() {
+            tray.shutdown();
+        }
+        iced::exit()
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) -> Task<Message> {
+        match action {
+            TrayAction::ShowWindow => self.update(Message::ShowWindow),
+            TrayAction::ToggleConnect => self.update(Message::ToggleConnect),
+            TrayAction::ToggleSystemProxy => {
+                let next = !self.state.settings.system_proxy;
+                self.update(Message::ToggleSystemProxy(next))
+            }
+            TrayAction::ToggleTun => {
+                let next = !self.state.settings.system_tun;
+                self.update(Message::ToggleTun(next))
+            }
+            TrayAction::ToggleAllowLan => {
+                let next = !self.state.settings.allow_lan;
+                self.update(Message::ToggleAllowLan(next))
+            }
+            TrayAction::SelectRouting(mode) => self.update(Message::RoutingModeSelected(mode)),
+            TrayAction::RestartCore => self.update(Message::RestartCore),
+            TrayAction::Exit => self.update(Message::ExitApp),
+        }
+    }
+
     fn start_selected(&mut self) {
         let Some(profile) = self.selected_profile().cloned() else {
             self.status_note = "Select or paste (Ctrl+V) a profile first".into();
@@ -492,6 +575,7 @@ impl App {
                 if self.state.settings.system_proxy {
                     self.apply_system_proxy(true);
                 }
+                self.sync_tray();
             }
             Err(e) => {
                 self.running_profile_id = None;
@@ -499,6 +583,7 @@ impl App {
                 self.status_note = msg.clone();
                 self.runtime
                     .push_log(LogLevelTag::Error, format!("[gui] {msg}"));
+                self.sync_tray();
             }
         }
     }
@@ -511,6 +596,7 @@ impl App {
         }
         self.status_note = "Not Running".into();
         self.save_state();
+        self.sync_tray();
     }
 
     fn apply_system_proxy(&self, enable: bool) {
@@ -630,14 +716,58 @@ impl App {
                         self.apply_system_proxy(false);
                     }
                 }
+                self.sync_tray();
+                let tray_actions = self
+                    .tray
+                    .as_ref()
+                    .map(|t| t.poll_actions())
+                    .unwrap_or_default();
+                if !tray_actions.is_empty() {
+                    let mut tasks = Vec::with_capacity(tray_actions.len());
+                    for act in tray_actions {
+                        tasks.push(self.handle_tray_action(act));
+                    }
+                    return Task::batch(tasks);
+                }
                 Task::none()
             }
-            Message::CloseRequested => {
-                self.runtime.stop();
-                let _ = sysproxy::disable();
-                self.save_state();
-                iced::exit()
+            Message::MainWindowId(id) => {
+                if id.is_some() {
+                    self.main_window_id = id;
+                }
+                Task::none()
             }
+            Message::WindowCloseRequested(id) => {
+                self.main_window_id = Some(id);
+                if self.tray.is_some() {
+                    self.open_menu = None;
+                    self.context_menu = None;
+                    window::set_mode(id, window::Mode::Hidden)
+                } else {
+                    self.exit_completely()
+                }
+            }
+            Message::ShowWindow => {
+                if let Some(id) = self.main_window_id {
+                    Task::batch([
+                        window::set_mode(id, window::Mode::Windowed),
+                        window::gain_focus(id),
+                    ])
+                } else {
+                    window::oldest().map(Message::MainWindowId)
+                }
+            }
+            Message::HideToTray => {
+                self.open_menu = None;
+                self.context_menu = None;
+                if let Some(id) = self.main_window_id {
+                    if self.tray.is_some() {
+                        return window::set_mode(id, window::Mode::Hidden);
+                    }
+                }
+                Task::none()
+            }
+            Message::ExitApp => self.exit_completely(),
             Message::CursorMoved(p) => {
                 self.cursor_pos = p;
                 Task::none()
@@ -2424,7 +2554,8 @@ impl App {
                 rule::horizontal(1),
                 Self::menu_row_btn("Core Manager / Download Core...", "", Message::OpenModal(Modal::CoreManager), false),
                 Self::menu_row_btn("Restart Core", "", Message::RestartCore, false),
-                Self::menu_row_btn("Exit", "", Message::CloseRequested, true),
+                Self::menu_row_btn("Hide to Tray", "", Message::HideToTray, false),
+                Self::menu_row_btn("Exit", "", Message::ExitApp, true),
             ]
             .spacing(2)
             .into(),

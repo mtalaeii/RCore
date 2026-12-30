@@ -177,7 +177,12 @@ impl CoreRuntime {
             .with_context(|| format!("writing runtime config '{}'", cfg_path.display()))?;
 
         let cfg_str = cfg_path.to_string_lossy().to_string();
-        let mut cmd = build_core_command(&bin, engine, &cfg_str, settings);
+        #[cfg(target_os = "linux")]
+        let use_pkexec_exec = prepare_linux_tun_privileges(&bin, engine, settings, &self.logs)?;
+        #[cfg(not(target_os = "linux"))]
+        let use_pkexec_exec = false;
+
+        let mut cmd = build_core_command(&bin, engine, &cfg_str, settings, use_pkexec_exec);
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
@@ -234,8 +239,25 @@ impl CoreRuntime {
         tokio::spawn(async move {
             tokio::select! {
                 _ = &mut krx => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    // Send SIGTERM first on Unix so `rcore` TUN cleanly restores routes & /etc/resolv.conf.
+                    #[cfg(unix)]
+                    if let Some(p) = child.id() {
+                        let _ = Command::new("kill")
+                            .args(["-TERM", &p.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                        if tokio::time::timeout(Duration::from_millis(1200), child.wait()).await.is_err() {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
                     push_log_to(&logs_exit, LogLevelTag::Info, format!("[gui] stopped {engine_label}"));
                 }
                 status = child.wait() => {
@@ -278,6 +300,48 @@ impl CoreRuntime {
             *g = None;
         }
     }
+
+    /// Stop the core and wait briefly for the child process to exit cleanly
+    /// (used when completely exiting the application so TUN/proxy shuts down cleanly).
+    pub fn stop_and_wait(&self) {
+        let pid = self.core_pid();
+        self.stop();
+        if let Some(p) = pid {
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &p.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            for _ in 0..35 {
+                if self.core_pid().is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &p.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", &p.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
 }
 
 fn push_log_to(logs: &Arc<Mutex<VecDeque<LogEntry>>>, level: LogLevelTag, text: String) {
@@ -294,14 +358,8 @@ fn build_core_command(
     engine: CoreEngine,
     cfg_path: &str,
     settings: &GuiSettings,
+    use_pkexec: bool,
 ) -> Command {
-    // On Linux, elevate via `pkexec` (Polkit native desktop dialog) when System TUN is requested
-    // and the GUI is running as a normal unprivileged user.
-    #[cfg(target_os = "linux")]
-    let use_pkexec = settings.system_tun && !is_linux_root() && has_pkexec();
-    #[cfg(not(target_os = "linux"))]
-    let use_pkexec = false;
-
     let mut args: Vec<String> = match engine {
         CoreEngine::Rcore => vec![
             "run".into(),
@@ -329,6 +387,117 @@ fn build_core_command(
 }
 
 #[cfg(target_os = "linux")]
+fn find_linux_sys_bin(name: &str) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let cand = Path::new(dir).join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn has_tun_caps(bin: &Path, engine: CoreEngine) -> bool {
+    let Some(getcap) = find_linux_sys_bin("getcap") else {
+        return false;
+    };
+    let target = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let Ok(out) = std::process::Command::new(getcap).arg(&target).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let has_net_admin = text.contains("cap_net_admin");
+    match engine {
+        // rcore also updates /etc/resolv.conf & /run backup for anti-poisoning DNS hijack.
+        CoreEngine::Rcore => has_net_admin && text.contains("cap_dac_override"),
+        _ => has_net_admin,
+    }
+}
+
+/// Ensure Linux TUN privileges once via `pkexec setcap` (like Throne / NekoRay / v2rayN)
+/// so the user is only prompted for a password on the FIRST TUN run, never again.
+/// Returns `Ok(true)` only if `setcap` is unavailable and per-run `pkexec` fallback is required.
+#[cfg(target_os = "linux")]
+fn prepare_linux_tun_privileges(
+    bin: &Path,
+    engine: CoreEngine,
+    settings: &GuiSettings,
+    logs: &Arc<Mutex<VecDeque<LogEntry>>>,
+) -> Result<bool> {
+    if !settings.system_tun || is_linux_root() {
+        return Ok(false);
+    }
+    let target = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    if has_tun_caps(&target, engine) {
+        return Ok(false);
+    }
+
+    let pkexec = find_linux_sys_bin("pkexec");
+    let setcap = find_linux_sys_bin("setcap");
+
+    if let (Some(pkexec_bin), Some(setcap_bin)) = (pkexec.as_ref(), setcap.as_ref()) {
+        let caps = match engine {
+            CoreEngine::Rcore => "cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep",
+            _ => "cap_net_admin,cap_net_bind_service,cap_net_raw=ep",
+        };
+        push_log_to(
+            logs,
+            LogLevelTag::Info,
+            format!(
+                "[gui] granting one-time Linux TUN capabilities (setcap) to {} — future TUN runs will not ask for a password",
+                target.display()
+            ),
+        );
+        let status = std::process::Command::new(pkexec_bin)
+            .arg(setcap_bin)
+            .arg(caps)
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        match status {
+            Ok(s) if s.success() && has_tun_caps(&target, engine) => {
+                push_log_to(
+                    logs,
+                    LogLevelTag::Info,
+                    format!(
+                        "[gui] TUN capabilities granted permanently to {}",
+                        target.display()
+                    ),
+                );
+                return Ok(false);
+            }
+            Ok(s) if matches!(s.code(), Some(126) | Some(127)) => {
+                bail!("TUN authorization cancelled by user");
+            }
+            _ => {
+                push_log_to(
+                    logs,
+                    LogLevelTag::Warn,
+                    "[gui] setcap did not apply (filesystem may not support xattrs); falling back to pkexec".into(),
+                );
+            }
+        }
+    }
+
+    Ok(pkexec.is_some())
+}
+
+#[cfg(target_os = "linux")]
 fn is_linux_root() -> bool {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -339,18 +508,6 @@ fn is_linux_root() -> bool {
                 .map(|euid| euid == "0")
         })
         .unwrap_or(false)
-}
-
-#[cfg(target_os = "linux")]
-fn has_pkexec() -> bool {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.join("pkexec").is_file() {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

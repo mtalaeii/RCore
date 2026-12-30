@@ -139,8 +139,25 @@ mod platform {
         Ok(Some(status.code().unwrap_or(1)))
     }
 
+    /// Returns `true` if the current process already has effective `CAP_NET_ADMIN`
+    /// (e.g., granted once via `setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep`).
+    fn has_cap_net_admin() -> bool {
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        for line in status.lines() {
+            if let Some(hex_str) = line.strip_prefix("CapEff:") {
+                if let Ok(caps) = u64::from_str_radix(hex_str.trim(), 16) {
+                    // Linux CAP_NET_ADMIN = bit 12
+                    return (caps & (1u64 << 12)) != 0;
+                }
+            }
+        }
+        false
+    }
+
     pub fn ensure_tun_privileges() -> Result<Option<i32>> {
-        if unsafe { libc::geteuid() } == 0 {
+        if unsafe { libc::geteuid() } == 0 || has_cap_net_admin() {
             return Ok(None);
         }
         if std::env::var_os("RCORE_ELEVATED").is_some() {
