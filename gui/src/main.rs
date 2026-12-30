@@ -6,6 +6,7 @@ mod graph;
 mod icons;
 mod proc_apps;
 mod profile;
+mod qr;
 mod sysproxy;
 mod theme;
 mod tray;
@@ -123,6 +124,7 @@ enum Modal {
     TunSettings,
     GroupsManager,
     NewProfile,
+    QrCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +160,10 @@ struct App {
     show_search: bool,
     search_query: String,
     new_profile_input: String,
+    qr_modal_title: String,
+    qr_modal_payload: String,
+    qr_modal_matrix: Option<qr::QrMatrix>,
+    qr_modal_error: Option<String>,
     sub_name_input: String,
     sub_url_input: String,
     sub_header_input: String,
@@ -232,6 +238,15 @@ enum Message {
     SubmitNewProfile,
     BrowseImportFile,
     ImportFileLoaded(Option<(String, String)>),
+    ShowProfileQr(u64),
+    ShowSelectedQr,
+    ShowSubscriptionQr(usize),
+    ExportQrPng,
+    QrPngExported(Option<Result<String, String>>),
+    ImportQrImage,
+    ScanScreenQr,
+    QrDecoded(Result<Vec<String>, String>),
+    CopyQrPayload,
     SubNameChanged(String),
     SubUrlChanged(String),
     SubHeaderChanged(String),
@@ -403,6 +418,10 @@ impl App {
             show_search: false,
             search_query: String::new(),
             new_profile_input: String::new(),
+            qr_modal_title: String::new(),
+            qr_modal_payload: String::new(),
+            qr_modal_matrix: None,
+            qr_modal_error: None,
             sub_name_input: String::new(),
             sub_url_input: String::new(),
             sub_header_input: "xray".into(),
@@ -1140,6 +1159,10 @@ impl App {
                     self.save_state();
                 }
                 self.editing_sub_idx = None;
+                self.qr_modal_matrix = None;
+                self.qr_modal_payload.clear();
+                self.qr_modal_title.clear();
+                self.qr_modal_error = None;
                 self.active_modal = None;
                 Task::none()
             }
@@ -1270,6 +1293,173 @@ impl App {
                     );
                     if n > 0 && self.active_modal == Some(Modal::NewProfile) {
                         self.active_modal = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::ShowProfileQr(id) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                let Some(p) = self.state.profiles.iter().find(|x| x.id == id).cloned() else {
+                    return Task::none();
+                };
+                self.open_qr_modal(format!("{} [{}]", p.name, p.protocol), p.raw);
+                Task::none()
+            }
+            Message::ShowSelectedQr => {
+                self.open_menu = None;
+                self.context_menu = None;
+                let Some(p) = self.selected_profile().cloned() else {
+                    self.status_note = "Select a profile first to show its QR code".into();
+                    return Task::none();
+                };
+                self.open_qr_modal(format!("{} [{}]", p.name, p.protocol), p.raw);
+                Task::none()
+            }
+            Message::ShowSubscriptionQr(idx) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                let Some(sub) = self.state.subscriptions.get(idx).cloned() else {
+                    return Task::none();
+                };
+                if sub.url.trim().is_empty() {
+                    self.status_note = format!("Group '{}' has no subscription URL", sub.name);
+                    return Task::none();
+                }
+                self.open_qr_modal(format!("Subscription: {}", sub.name), sub.url);
+                Task::none()
+            }
+            Message::ExportQrPng => {
+                let Some(matrix) = self.qr_modal_matrix.clone() else {
+                    return Task::none();
+                };
+                let default_name = sanitize_filename(&self.qr_modal_title);
+                Task::perform(
+                    async move {
+                        let handle = rfd::AsyncFileDialog::new()
+                            .set_title("Export QR Code as PNG")
+                            .set_file_name(&format!("{default_name}.png"))
+                            .add_filter("PNG Image", &["png"])
+                            .save_file()
+                            .await?;
+                        let path = handle.path().to_path_buf();
+                        let res = tokio::task::spawn_blocking(move || {
+                            qr::export_qr_png(&matrix, &path)
+                                .map(|()| path.display().to_string())
+                                .map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        Some(res)
+                    },
+                    Message::QrPngExported,
+                )
+            }
+            Message::QrPngExported(opt) => {
+                if let Some(res) = opt {
+                    match res {
+                        Ok(path) => {
+                            self.status_note = format!("Exported QR PNG to {path}");
+                            self.runtime
+                                .push_log(LogLevelTag::Info, format!("[qr] {}", self.status_note));
+                        }
+                        Err(e) => {
+                            self.status_note = format!("QR export failed: {e}");
+                            self.runtime
+                                .push_log(LogLevelTag::Error, format!("[qr] {}", self.status_note));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CopyQrPayload => {
+                if !self.qr_modal_payload.is_empty() {
+                    self.status_note = "Copied QR payload to clipboard".into();
+                    return clipboard::write(self.qr_modal_payload.clone());
+                }
+                Task::none()
+            }
+            Message::ImportQrImage => {
+                self.open_menu = None;
+                self.context_menu = None;
+                Task::perform(
+                    async {
+                        let Some(handle) = rfd::AsyncFileDialog::new()
+                            .set_title("Import QR Code from Image")
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
+                            .pick_file()
+                            .await
+                        else {
+                            return Ok(Vec::new());
+                        };
+                        let path = handle.path().to_path_buf();
+                        tokio::task::spawn_blocking(move || {
+                            let bytes = std::fs::read(&path)
+                                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                            qr::decode_qr_from_bytes(&bytes).map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::QrDecoded,
+                )
+            }
+            Message::ScanScreenQr => {
+                self.open_menu = None;
+                self.context_menu = None;
+                self.status_note = "Scanning screen for QR code...".into();
+                Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| {
+                            qr::scan_screen_qr().map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::QrDecoded,
+                )
+            }
+            Message::QrDecoded(res) => {
+                match res {
+                    Ok(items) if items.is_empty() => {
+                        // User cancelled file dialog
+                    }
+                    Ok(items) => {
+                        let joined = items.join("\n");
+                        let grp = self.selected_group.clone();
+                        let added = self.import_text_into_group(&joined, &grp);
+                        if added > 0 {
+                            self.status_note =
+                                format!("Imported {added} profile(s) from QR code into '{grp}'");
+                            self.runtime
+                                .push_log(LogLevelTag::Info, format!("[qr] {}", self.status_note));
+                            if self.active_modal == Some(Modal::NewProfile) {
+                                self.active_modal = None;
+                            }
+                        } else if let Some(sub_url) = items
+                            .iter()
+                            .find(|s| s.starts_with("http://") || s.starts_with("https://"))
+                        {
+                            self.sub_url_input = sub_url.clone();
+                            self.active_modal = Some(Modal::GroupsManager);
+                            self.status_note =
+                                "QR decoded subscription URL — click + Add to import".into();
+                            self.runtime.push_log(
+                                LogLevelTag::Info,
+                                format!("[qr] decoded subscription URL: {sub_url}"),
+                            );
+                        } else {
+                            self.status_note =
+                                "QR code decoded, but did not contain a supported proxy link or URL"
+                                    .into();
+                            self.runtime
+                                .push_log(LogLevelTag::Warn, format!("[qr] {}", self.status_note));
+                        }
+                    }
+                    Err(e) => {
+                        self.status_note = format!("QR scan failed: {e}");
+                        self.runtime
+                            .push_log(LogLevelTag::Warn, format!("[qr] {}", self.status_note));
                     }
                 }
                 Task::none()
@@ -2492,6 +2682,7 @@ impl App {
                 pill("Speed", Message::RunSpeedTest, false),
                 pill("All", Message::RunDiagnostic(pid, DiagnosticKind::All), false),
                 pill("Info", Message::RunDiagnostic(pid, DiagnosticKind::Info), false),
+                pill("QR", Message::ShowProfileQr(pid), false),
                 pill("Copy", Message::CopyProfileLink(pid), false),
                 pill("Menu ▾", Message::OpenRowMenu(pid), false),
             ]
@@ -3638,6 +3829,8 @@ impl App {
                 Self::menu_row_btn("New profile", "Ctrl+N", Message::OpenModal(Modal::NewProfile), false),
                 Self::menu_row_btn("Add profile from clipboard", "Ctrl+V", Message::RequestClipboardPaste, false),
                 Self::menu_row_btn("Add profile from File(s)", "Ctrl+O", Message::BrowseImportFile, false),
+                Self::menu_row_btn("Scan QR from Screen", "", Message::ScanScreenQr, false),
+                Self::menu_row_btn("Import QR from Image...", "", Message::ImportQrImage, false),
                 rule::horizontal(1),
                 Self::menu_row_btn(
                     if self.state.settings.allow_lan {
@@ -3730,6 +3923,10 @@ impl App {
                 Self::menu_row_btn("Check Exit IP & Unlocks (Active)", "", Message::CheckExitAndUnlocks, false),
                 Self::menu_row_btn("Speed Test (Active Proxy)", "", Message::RunSpeedTest, false),
                 rule::horizontal(1),
+                Self::menu_row_btn("Show / Export QR Code", "", Message::ShowSelectedQr, false),
+                Self::menu_row_btn("Scan QR from Screen", "", Message::ScanScreenQr, false),
+                Self::menu_row_btn("Import QR from Image...", "", Message::ImportQrImage, false),
+                rule::horizontal(1),
                 Self::menu_row_btn("Connections", "", Message::SwitchBottomTab(BottomTab::Connections), false),
                 Self::menu_row_btn("Traffic Graph", "", Message::SwitchBottomTab(BottomTab::TrafficGraph), false),
                 Self::menu_row_btn("Runtime Stats", "", Message::SwitchBottomTab(BottomTab::RuntimeStats), false),
@@ -3763,7 +3960,7 @@ impl App {
     /// Floating Throne Row Context Menu positioned at the click cursor (clamped inside window).
     fn view_context_menu_overlay(&self, pid: u64, pos: Point) -> Element<'_, Message> {
         let menu_w = 248.0f32;
-        let menu_h = 448.0f32;
+        let menu_h = 480.0f32;
         let left = pos.x.clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
         let top = pos.y.clamp(58.0, (self.window_size.height - menu_h - 12.0).max(58.0));
 
@@ -3782,6 +3979,7 @@ impl App {
             Self::menu_row_btn("Check Exit IP & Unlocks", "", Message::CheckExitAndUnlocks, false),
             Self::menu_row_btn("Run Speed Test", "", Message::RunSpeedTest, false),
             rule::horizontal(1),
+            Self::menu_row_btn("Show / Export QR Code", "", Message::ShowProfileQr(pid), false),
             Self::menu_row_btn("Copy Share Link", "", Message::CopyProfileLink(pid), false),
             Self::menu_row_btn("Paste Profile", "Ctrl+V", Message::RequestClipboardPaste, false),
             Self::menu_row_btn("Delete Profile", "Del", Message::DeleteProfile(pid), true),
@@ -3820,6 +4018,7 @@ impl App {
             Modal::TunSettings => self.view_tun_modal(),
             Modal::GroupsManager => self.view_groups_modal(),
             Modal::NewProfile => self.view_new_profile_modal(),
+            Modal::QrCode => self.view_qr_modal(),
         };
 
         let card = opaque(
@@ -4294,22 +4493,35 @@ impl App {
                 }
             }
 
-            let actions = row![
+            let mut actions = row![
                 button(text("Edit").size(11))
                     .padding([4, 10])
                     .style(|t, s| theme::action_pill(t, s, false))
                     .on_press(Message::StartEditSubscription(idx)),
-                button(text(if updating { "Updating..." } else { "↻ Update" }).size(11))
-                    .padding([4, 10])
-                    .style(|t, s| theme::range_button(t, s, true))
-                    .on_press(Message::UpdateSubscription(idx)),
-                button(text("Delete").size(11))
-                    .padding([4, 10])
-                    .style(|t, s| theme::menu_item(t, s, true))
-                    .on_press(Message::DeleteSubscription(idx)),
             ]
             .spacing(5)
             .align_y(Alignment::Center);
+            if !sub.url.trim().is_empty() {
+                actions = actions.push(
+                    button(text("QR").size(11))
+                        .padding([4, 9])
+                        .style(|t, s| theme::action_pill(t, s, false))
+                        .on_press(Message::ShowSubscriptionQr(idx)),
+                );
+            }
+            actions = actions
+                .push(
+                    button(text(if updating { "Updating..." } else { "↻ Update" }).size(11))
+                        .padding([4, 10])
+                        .style(|t, s| theme::range_button(t, s, true))
+                        .on_press(Message::UpdateSubscription(idx)),
+                )
+                .push(
+                    button(text("Delete").size(11))
+                        .padding([4, 10])
+                        .style(|t, s| theme::menu_item(t, s, true))
+                        .on_press(Message::DeleteSubscription(idx)),
+                );
 
             list = list.push(
                 container(
@@ -4394,14 +4606,22 @@ impl App {
                 .size(12)
                 .padding([8, 10]),
             row![
-                button(text("Paste from Clipboard (Ctrl+V)").size(12))
-                    .padding([6, 12])
+                button(text("Paste (Ctrl+V)").size(12))
+                    .padding([6, 10])
                     .style(|t, s| theme::action_pill(t, s, false))
                     .on_press(Message::RequestClipboardPaste),
-                button(text("Import from File... (Ctrl+O)").size(12))
-                    .padding([6, 12])
+                button(text("Import File...").size(12))
+                    .padding([6, 10])
                     .style(|t, s| theme::action_pill(t, s, false))
                     .on_press(Message::BrowseImportFile),
+                button(text("Import QR Image...").size(12))
+                    .padding([6, 10])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::ImportQrImage),
+                button(text("Scan Screen QR").size(12))
+                    .padding([6, 10])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::ScanScreenQr),
                 space::horizontal(),
                 button(text("Cancel").size(12))
                     .padding([6, 12])
@@ -4412,11 +4632,113 @@ impl App {
                     .style(|t, s| theme::action_pill(t, s, true))
                     .on_press(Message::SubmitNewProfile),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         ]
         .spacing(12)
         .into()
+    }
+
+    fn open_qr_modal(&mut self, title: String, payload: String) {
+        self.qr_modal_title = title;
+        self.qr_modal_payload = payload.clone();
+        match qr::encode_qr(&payload) {
+            Ok(matrix) => {
+                self.qr_modal_matrix = Some(matrix);
+                self.qr_modal_error = None;
+            }
+            Err(e) => {
+                self.qr_modal_matrix = None;
+                self.qr_modal_error = Some(format!("{e:#}"));
+            }
+        }
+        self.active_modal = Some(Modal::QrCode);
+    }
+
+    fn view_qr_modal(&self) -> Element<'_, Message> {
+        let body: Element<'_, Message> = if let Some(ref matrix) = self.qr_modal_matrix {
+            container(qr::qr_canvas(matrix))
+                .padding(8)
+                .center_x(Length::Fill)
+                .into()
+        } else {
+            let err = self
+                .qr_modal_error
+                .as_deref()
+                .unwrap_or("Unable to generate QR code for this entry.");
+            container(
+                text(err)
+                    .size(12.5)
+                    .color(Color::from_rgb(0.95, 0.46, 0.46)),
+            )
+            .padding(20)
+            .center_x(Length::Fill)
+            .into()
+        };
+
+        let mut footer = row![
+            button(text("Copy Share Link").size(12))
+                .padding([6, 12])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CopyQrPayload),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if self.qr_modal_matrix.is_some() {
+            footer = footer.push(
+                button(text("Export PNG...").size(12))
+                    .padding([6, 14])
+                    .style(|t, s| theme::action_pill(t, s, true))
+                    .on_press(Message::ExportQrPng),
+            );
+        }
+        footer = footer.push(
+            button(text("Close").size(12))
+                .padding([6, 14])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CloseModal),
+        );
+
+        column![
+            row![
+                text(format!("QR Code — {}", self.qr_modal_title)).size(16),
+                space::horizontal(),
+                button(text("×").size(14))
+                    .padding([2, 8])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::CloseModal),
+            ]
+            .align_y(Alignment::Center),
+            rule::horizontal(1),
+            body,
+            text(truncate_middle(&self.qr_modal_payload, 86))
+                .size(11)
+                .color(Color::from_rgb(0.66, 0.72, 0.79)),
+            footer,
+        ]
+        .spacing(10)
+        .into()
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() {
+        "rcore-qr".into()
+    } else {
+        trimmed.chars().take(48).collect()
     }
 }
 
