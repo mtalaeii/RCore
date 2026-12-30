@@ -127,8 +127,17 @@ impl fmt::Display for TargetAddr {
     }
 }
 
+/// Linux `SO_MARK` value attached to outbound sockets when TUN is active so
+/// `rtnetlink` policy routing (`fwmark -> bypass table`) routes all `[direct]`
+/// and proxy-server connections directly through the physical WAN gateway
+/// instead of hitting split `/1` TUN routes in `RT_TABLE_MAIN`.
+#[cfg(target_os = "linux")]
+pub const BYPASS_FWMARK: u32 = 0x5243;
+
 /// Bind a raw socket to a specific Linux network interface (`SO_BINDTODEVICE`)
-/// so outbound traffic bypasses the TUN device even when default routes point to TUN.
+/// and attach `SO_MARK` (`BYPASS_FWMARK`) so outbound traffic bypasses the TUN
+/// device and resolves via the physical WAN routing table even when split `/1`
+/// TUN routes are active in `RT_TABLE_MAIN`.
 #[cfg(target_os = "linux")]
 pub fn bind_to_device<F: AsRawFd>(sock: &F, iface: &str) -> Result<()> {
     let c_iface = std::ffi::CString::new(iface)?;
@@ -145,6 +154,24 @@ pub fn bind_to_device<F: AsRawFd>(sock: &F, iface: &str) -> Result<()> {
     if ret != 0 {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("SO_BINDTODEVICE({iface})"));
+    }
+
+    let mark: u32 = BYPASS_FWMARK;
+    let mret = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            &mark as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if mret != 0 {
+        crate::log_debug!(
+            "net",
+            "SO_MARK({mark:#x}) failed on {iface}: {}",
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }

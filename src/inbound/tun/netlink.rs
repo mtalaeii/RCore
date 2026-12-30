@@ -465,8 +465,34 @@ pub fn configure_tun_interface(
     Ok(ipv6_ok)
 }
 
+/// Dedicated routing table for `SO_MARK`ed physical-WAN bypass traffic (direct
+/// rules like `geosite-ir`/`geoip-ir` and proxy server dials).
+const RT_TABLE_BYPASS: u8 = 210;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const FR_ACT_TO_TBL: u8 = 1;
+const FRA_PRIORITY: u16 = 6;
+const FRA_FWMARK: u16 = 10;
+const BYPASS_RULE_PRIO: u32 = 9000;
+
+/// Linux `<linux/fib_rules.h>` `struct fib_rule_hdr` (12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FibRuleHdr {
+    family: u8,
+    dst_len: u8,
+    src_len: u8,
+    tos: u8,
+    table: u8,
+    res1: u8,
+    res2: u8,
+    action: u8,
+    flags: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ManagedRoute {
+    table: u8,
     dst: IpAddr,
     prefix: u8,
     oif: u32,
@@ -481,11 +507,65 @@ fn ip_bytes(ip: IpAddr) -> Vec<u8> {
     }
 }
 
-fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<bool> {
+fn apply_fwmark_rule(sock: &mut NetlinkSocket, add: bool, family: u8) -> Result<bool> {
     let (msg_type, flags) = if add {
         (
-            libc::RTM_NEWROUTE,
+            RTM_NEWRULE,
             (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_EXCL) as u16,
+        )
+    } else {
+        (RTM_DELRULE, (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16)
+    };
+
+    let seq = sock.next_seq();
+    let mut b = NlMsgBuilder::new(msg_type, flags, seq);
+    let hdr = FibRuleHdr {
+        family,
+        dst_len: 0,
+        src_len: 0,
+        tos: 0,
+        table: RT_TABLE_BYPASS,
+        res1: 0,
+        res2: 0,
+        action: FR_ACT_TO_TBL,
+        flags: 0,
+    };
+    b.push_struct(&hdr);
+    b.push_attr(FRA_PRIORITY, &BYPASS_RULE_PRIO.to_ne_bytes());
+    b.push_attr(FRA_FWMARK, &crate::common::BYPASS_FWMARK.to_ne_bytes());
+
+    let err = sock.send_and_ack(&b.finish())?;
+    let op = if add { "RTM_NEWRULE" } else { "RTM_DELRULE" };
+    if err == 0 {
+        log_debug!(
+            "tun/netlink",
+            "{op} family={family} prio={BYPASS_RULE_PRIO} fwmark={:#x} table={RT_TABLE_BYPASS} ok",
+            crate::common::BYPASS_FWMARK
+        );
+        Ok(true)
+    } else if add && err == libc::EEXIST {
+        Ok(false)
+    } else if !add && (err == libc::ESRCH || err == libc::ENOENT) {
+        Ok(false)
+    } else {
+        bail!(
+            "{op} (family={family} fwmark={:#x} table={RT_TABLE_BYPASS}) failed: {}",
+            crate::common::BYPASS_FWMARK,
+            describe_os_error(err)
+        );
+    }
+}
+
+fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<bool> {
+    let (msg_type, flags) = if add {
+        let create_flags = if r.table == RT_TABLE_BYPASS {
+            libc::NLM_F_CREATE | libc::NLM_F_REPLACE
+        } else {
+            libc::NLM_F_CREATE | libc::NLM_F_EXCL
+        };
+        (
+            libc::RTM_NEWROUTE,
+            (libc::NLM_F_REQUEST | libc::NLM_F_ACK | create_flags) as u16,
         )
     } else {
         (
@@ -504,7 +584,7 @@ fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<b
         libc::AF_INET as u8
     };
     rtm.rtm_dst_len = r.prefix;
-    rtm.rtm_table = libc::RT_TABLE_MAIN;
+    rtm.rtm_table = r.table;
     rtm.rtm_protocol = libc::RTPROT_BOOT;
     rtm.rtm_scope = if is_v6 || r.gateway.is_some() {
         libc::RT_SCOPE_UNIVERSE
@@ -514,7 +594,9 @@ fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<b
     rtm.rtm_type = libc::RTN_UNICAST;
     b.push_struct(&rtm);
 
-    b.push_attr(libc::RTA_DST, &ip_bytes(r.dst));
+    if r.prefix > 0 {
+        b.push_attr(libc::RTA_DST, &ip_bytes(r.dst));
+    }
     b.push_attr(libc::RTA_OIF, &r.oif.to_ne_bytes());
     if let Some(gw) = r.gateway {
         b.push_attr(libc::RTA_GATEWAY, &ip_bytes(gw));
@@ -528,9 +610,10 @@ fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<b
     if err == 0 {
         log_debug!(
             "tun/netlink",
-            "{op} {}/{} oif={} gw={:?} src={:?} ok",
+            "{op} {}/{} table={} oif={} gw={:?} src={:?} ok",
             r.dst,
             r.prefix,
+            r.table,
             r.oif,
             r.gateway,
             r.prefsrc
@@ -543,9 +626,10 @@ fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<b
         Ok(false)
     } else {
         bail!(
-            "{op} ({}/{} oif={} gw={:?} src={:?}) failed: {}",
+            "{op} ({}/{} table={} oif={} gw={:?} src={:?}) failed: {}",
             r.dst,
             r.prefix,
+            r.table,
             r.oif,
             r.gateway,
             r.prefsrc,
@@ -554,9 +638,11 @@ fn apply_route(sock: &mut NetlinkSocket, add: bool, r: ManagedRoute) -> Result<b
     }
 }
 
-/// RAII guard for system IPv4 + IPv6 routes installed by TUN auto-route.
+/// RAII guard for system IPv4 + IPv6 routes and `fwmark` bypass policy rules
+/// installed by TUN auto-route.
 pub struct RouteGuard {
     installed: Vec<ManagedRoute>,
+    installed_rules: Vec<u8>,
 }
 
 impl RouteGuard {
@@ -569,7 +655,54 @@ impl RouteGuard {
         bypass_ips: &[IpAddr],
     ) -> Result<Self> {
         let mut sock = NetlinkSocket::open()?;
-        let mut guard = Self { installed: Vec::new() };
+        let mut guard = Self {
+            installed: Vec::new(),
+            installed_rules: Vec::new(),
+        };
+
+        // 0. Policy routing bypass table (table 210 + fwmark 0x5243 -> physical WAN gateway)
+        //    so ALL `[direct]` rules (e.g. geosite-ir / geoip-ir) and proxy dials bypass
+        //    split `/1` TUN routes cleanly without triggering `EHOSTUNREACH` (os error 113).
+        if let Some(def4) = default_route4 {
+            let bypass_def4 = ManagedRoute {
+                table: RT_TABLE_BYPASS,
+                dst: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix: 0,
+                oif: def4.oif,
+                gateway: def4.gateway,
+                prefsrc: None,
+            };
+            match apply_route(&mut sock, true, bypass_def4) {
+                Ok(true) => guard.installed.push(bypass_def4),
+                Ok(false) => {}
+                Err(e) => log_warn!("tun/netlink", "IPv4 bypass table route skipped: {e:#}"),
+            }
+            match apply_fwmark_rule(&mut sock, true, libc::AF_INET as u8) {
+                Ok(true) => guard.installed_rules.push(libc::AF_INET as u8),
+                Ok(false) => {}
+                Err(e) => log_warn!("tun/netlink", "IPv4 fwmark policy rule skipped: {e:#}"),
+            }
+        }
+        if let Some(def6) = default_route6 {
+            let bypass_def6 = ManagedRoute {
+                table: RT_TABLE_BYPASS,
+                dst: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                prefix: 0,
+                oif: def6.oif,
+                gateway: def6.gateway,
+                prefsrc: None,
+            };
+            match apply_route(&mut sock, true, bypass_def6) {
+                Ok(true) => guard.installed.push(bypass_def6),
+                Ok(false) => {}
+                Err(e) => log_warn!("tun/netlink", "IPv6 bypass table route skipped: {e:#}"),
+            }
+            match apply_fwmark_rule(&mut sock, true, libc::AF_INET6 as u8) {
+                Ok(true) => guard.installed_rules.push(libc::AF_INET6 as u8),
+                Ok(false) => {}
+                Err(e) => log_warn!("tun/netlink", "IPv6 fwmark policy rule skipped: {e:#}"),
+            }
+        }
 
         // 1. Bypass routes for proxy server IPv4/IPv6 addresses via original gateways.
         for &ip in bypass_ips {
@@ -580,6 +713,7 @@ impl RouteGuard {
                 IpAddr::V4(_) => {
                     if let Some(def) = default_route4 {
                         let r = ManagedRoute {
+                            table: libc::RT_TABLE_MAIN,
                             dst: ip,
                             prefix: 32,
                             oif: def.oif,
@@ -594,6 +728,7 @@ impl RouteGuard {
                 IpAddr::V6(_) => {
                     if let Some(def) = default_route6 {
                         let r = ManagedRoute {
+                            table: libc::RT_TABLE_MAIN,
                             dst: ip,
                             prefix: 128,
                             oif: def.oif,
@@ -611,6 +746,7 @@ impl RouteGuard {
         // 2. IPv4 split default routes (0.0.0.0/1 + 128.0.0.0/1) -> TUN.
         for dst in [Ipv4Addr::new(0, 0, 0, 0), Ipv4Addr::new(128, 0, 0, 0)] {
             let r = ManagedRoute {
+                table: libc::RT_TABLE_MAIN,
                 dst: IpAddr::V4(dst),
                 prefix: 1,
                 oif: tun_ifindex,
@@ -629,6 +765,7 @@ impl RouteGuard {
                 Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0),
             ] {
                 let r = ManagedRoute {
+                    table: libc::RT_TABLE_MAIN,
                     dst: IpAddr::V6(dst),
                     prefix: 1,
                     oif: tun_ifindex,
@@ -648,8 +785,8 @@ impl RouteGuard {
         Ok(guard)
     }
 
-    /// Re-install `/32` and `/128` proxy bypass routes after a WAN interface flaps
-    /// (e.g. USB Ethernet `enu1u1` re-enumerates with a new ifindex).
+    /// Re-install bypass table defaults and `/32` & `/128` proxy bypass routes
+    /// after a WAN interface flaps (e.g. USB Ethernet re-enumerates with a new ifindex).
     pub fn refresh_bypass_routes(
         &mut self,
         default_route4: Option<&DefaultRoute>,
@@ -658,12 +795,43 @@ impl RouteGuard {
     ) -> Result<usize> {
         let mut sock = NetlinkSocket::open()?;
         let mut added = 0usize;
+
+        if let Some(def4) = default_route4 {
+            let bypass_def4 = ManagedRoute {
+                table: RT_TABLE_BYPASS,
+                dst: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                prefix: 0,
+                oif: def4.oif,
+                gateway: def4.gateway,
+                prefsrc: None,
+            };
+            if let Ok(true) = apply_route(&mut sock, true, bypass_def4) {
+                self.installed.push(bypass_def4);
+                added += 1;
+            }
+        }
+        if let Some(def6) = default_route6 {
+            let bypass_def6 = ManagedRoute {
+                table: RT_TABLE_BYPASS,
+                dst: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                prefix: 0,
+                oif: def6.oif,
+                gateway: def6.gateway,
+                prefsrc: None,
+            };
+            if let Ok(true) = apply_route(&mut sock, true, bypass_def6) {
+                self.installed.push(bypass_def6);
+                added += 1;
+            }
+        }
+
         for &ip in bypass_ips {
             if ip.is_loopback() {
                 continue;
             }
             let route = match ip {
                 IpAddr::V4(_) => default_route4.map(|def| ManagedRoute {
+                    table: libc::RT_TABLE_MAIN,
                     dst: ip,
                     prefix: 32,
                     oif: def.oif,
@@ -671,6 +839,7 @@ impl RouteGuard {
                     prefsrc: None,
                 }),
                 IpAddr::V6(_) => default_route6.map(|def| ManagedRoute {
+                    table: libc::RT_TABLE_MAIN,
                     dst: ip,
                     prefix: 128,
                     oif: def.oif,
@@ -689,14 +858,18 @@ impl RouteGuard {
     }
 
     pub fn restore(&mut self) {
-        if self.installed.is_empty() {
+        if self.installed.is_empty() && self.installed_rules.is_empty() {
             return;
         }
         if let Ok(mut sock) = NetlinkSocket::open() {
+            for family in self.installed_rules.drain(..).rev() {
+                let _ = apply_fwmark_rule(&mut sock, false, family);
+            }
             for r in self.installed.drain(..).rev() {
                 let _ = apply_route(&mut sock, false, r);
             }
         } else {
+            self.installed_rules.clear();
             self.installed.clear();
         }
     }

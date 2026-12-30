@@ -1681,7 +1681,10 @@ impl App {
                 Task::none()
             }
             Message::LogEditorAction(action) => {
-                if !matches!(action, text_editor::Action::Edit(_)) {
+                if !matches!(
+                    action,
+                    text_editor::Action::Edit(_) | text_editor::Action::Scroll { .. }
+                ) {
                     self.log_editor.perform(action);
                 }
                 Task::none()
@@ -1705,7 +1708,10 @@ impl App {
                 Task::none()
             }
             Message::DiagEditorAction(action) => {
-                if !matches!(action, text_editor::Action::Edit(_)) {
+                if !matches!(
+                    action,
+                    text_editor::Action::Edit(_) | text_editor::Action::Scroll { .. }
+                ) {
                     self.diag_editor.perform(action);
                 }
                 Task::none()
@@ -2487,14 +2493,19 @@ impl App {
             .font(Font::MONOSPACE)
             .size(11.5)
             .padding(6)
-            .height(Length::Fill);
+            .height(Length::Shrink);
 
         column![
             toolbar,
-            container(editor)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(theme::terminal_box),
+            container(
+                scrollable(editor)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(theme::terminal_box),
         ]
         .spacing(6)
         .into()
@@ -2546,15 +2557,20 @@ impl App {
         .align_y(Alignment::Center);
 
         let output_box = container(
-            text_editor(&self.diag_editor)
-                .on_action(Message::DiagEditorAction)
-                .font(Font::MONOSPACE)
-                .size(11.5)
-                .padding(8)
-                .height(Length::Fill),
+            scrollable(
+                text_editor(&self.diag_editor)
+                    .on_action(Message::DiagEditorAction)
+                    .font(Font::MONOSPACE)
+                    .size(11.5)
+                    .padding(8)
+                    .height(Length::Shrink),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .clip(true)
         .style(theme::terminal_box);
 
         column![controls, output_box].spacing(6).into()
