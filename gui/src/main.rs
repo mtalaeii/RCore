@@ -2786,7 +2786,7 @@ impl App {
     /// Floating Throne Row Context Menu positioned at the click cursor (clamped inside window).
     fn view_context_menu_overlay(&self, pid: u64, pos: Point) -> Element<'_, Message> {
         let menu_w = 248.0f32;
-        let menu_h = 340.0f32;
+        let menu_h = 400.0f32;
         let left = pos.x.clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
         let top = pos.y.clamp(58.0, (self.window_size.height - menu_h - 12.0).max(58.0));
 

@@ -4,7 +4,7 @@
 //! and clean table row highlights.
 
 use iced::widget::{button, container};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme};
 
 fn is_light(theme: &Theme) -> bool {
     matches!(theme, Theme::Light)
@@ -220,22 +220,20 @@ pub fn terminal_box(theme: &Theme) -> container::Style {
 
 pub fn popup_menu(theme: &Theme) -> container::Style {
     let (bg, border) = if is_light(theme) {
-        (Color::from_rgb(0.98, 0.98, 0.99), Color::from_rgb(0.72, 0.75, 0.80))
+        (Color::from_rgb(0.98, 0.98, 0.99), Color::from_rgb(0.62, 0.66, 0.72))
     } else {
-        (Color::from_rgb(0.110, 0.122, 0.133), Color::from_rgb(0.255, 0.275, 0.298))
+        (Color::from_rgb(0.118, 0.130, 0.145), Color::from_rgb(0.320, 0.350, 0.388))
     };
+    // Avoid `Shadow` blur_radius > 0 on `tiny-skia`: iced_tiny_skia composites blurred
+    // container shadows over stacked popups on damage redraws.
     container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
             color: border,
-            width: 1.0,
+            width: 1.5,
             radius: 5.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
@@ -249,22 +247,18 @@ pub fn modal_backdrop(_theme: &Theme) -> container::Style {
 
 pub fn modal_card(theme: &Theme) -> container::Style {
     let (bg, border) = if is_light(theme) {
-        (Color::WHITE, Color::from_rgb(0.72, 0.75, 0.80))
+        (Color::WHITE, Color::from_rgb(0.62, 0.66, 0.72))
     } else {
-        (Color::from_rgb(0.133, 0.145, 0.157), Color::from_rgb(0.275, 0.298, 0.325))
+        (Color::from_rgb(0.133, 0.145, 0.157), Color::from_rgb(0.340, 0.370, 0.405))
     };
     container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
             color: border,
-            width: 1.0,
+            width: 1.5,
             radius: 8.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
+        shadow: Shadow::default(),
         ..Default::default()
     }
 }
