@@ -270,6 +270,7 @@ pub struct SpeedGraph<'a> {
     pub history: &'a VecDeque<TrafficPoint>,
     pub window: GraphWindow,
     pub is_light: bool,
+    pub opacity: f32,
 }
 
 impl<'a, Message> Program<Message> for SpeedGraph<'a> {
@@ -290,11 +291,12 @@ impl<'a, Message> Program<Message> for SpeedGraph<'a> {
             return vec![frame.into_geometry()];
         }
 
-        // Background
+        // Translucent background matching the glassmorphic window
+        let bg_a = (self.opacity.clamp(0.35, 1.0) * 0.62).clamp(0.22, 0.94);
         let bg = if self.is_light {
-            Color::from_rgb(0.97, 0.975, 0.985)
+            Color::from_rgba(0.97, 0.975, 0.985, bg_a)
         } else {
-            Color::from_rgb(0.082, 0.090, 0.098) // #151719
+            Color::from_rgba(0.075, 0.084, 0.094, bg_a)
         };
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), bg);
 

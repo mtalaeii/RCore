@@ -47,15 +47,17 @@ src/
 
 gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + `tiny-skia` software renderer + canvas, zero `wgpu`/Vulkan bloat, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest
+  assets/                    Embedded custom V2/Rust shield app & tray icon RGBA assets (`icon_64.rgba`, `icon_32.rgba`)
   src/
-    main.rs                  Throne 1.4.1-faithful desktop UI (Program/Settings/Groups/Routing/Tools dropdowns, Start/Stop circle, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with left/double/right click & global Ctrl+V paste, bottom Logs/Diagnostics/Traffic Graph tabs, floating modals)
-    downloader.rs            Pure-Rust GitHub Releases auto-downloader (`rcore`, `sing-box`, `xray`) + live HTTP(S) subscription fetcher
-    graph.rs                 Real-time OS throughput sampler (`/proc/net/dev` Linux, `GetProcessIoCounters` Windows) + Throne-style `iced::widget::canvas` Traffic Graph (`1m/2m/5m/10m`, solid Down / dashed Up, hatched `Stopped` overlay)
-    theme.rs                 Throne / KDE Breeze Dark & Light charcoal styling (`#1B1E20`, `#232629`, `#151719`, toolbar buttons, flat tabs, floating dropdown/context menus)
-    profile.rs               Persistent state, share-link & multi-node sing-box JSON parser (all 6 protocols), per-profile traffic counters, sing-box JSON & Xray JSON generators
+    main.rs                  Throne 1.4.7-faithful translucent glass desktop UI (colored vector toolbar icons, Start/Stop circle, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with `# | Type | Address | Name | Latency | Exit IP (unlock badges) | Speed | Traffic`, bottom Logs / Connections / Diagnostics / Traffic Graph / Runtime Stats tabs, Exit Country/City status bar, window opacity slider)
+    icons.rs                 Pure-Rust `iced::widget::canvas` minimalist colored toolbar & filter icons (`Program`, `Settings`, `Groups`, `Routing`, `Tools`, `Filter`)
+    downloader.rs            Pure-Rust GitHub Releases auto-downloader (`rcore`, `sing-box`, `xray`), live HTTP(S) subscription fetcher + header info parser, proxied Exit GeoIP lookup, AI/streaming Unlock checker, and Cloudflare download Speed Test
+    graph.rs                 Real-time OS throughput sampler (`/proc/net/dev` Linux, `GetProcessIoCounters` Windows) + translucent Throne-style `iced::widget::canvas` Traffic Graph (`1m/2m/5m/10m`, solid Down / dashed Up, hatched `Stopped` overlay)
+    theme.rs                 Translucent glass Throne / KDE Breeze Dark & Light charcoal styling with adjustable window opacity, color-coded unlock badges, toolbar buttons, flat tabs, and shadow-free floating menus (`tiny-skia` safe)
+    profile.rs               Persistent state, share-link & multi-node sing-box JSON parser (all 6 protocols), per-profile traffic/exit/unlock/speed metadata, sing-box JSON & Xray JSON generators
     core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), one-time Linux `setcap` TUN capability grant, Windows `CREATE_NO_WINDOW`, live log ring buffer, full `rcore` CLI diagnostics (`real-delay`, `ws`, `tcping`, `ping`, `loss`, `all`, `info`)
     sysproxy.rs              Cross-platform OS System Proxy (Windows WinINet + Linux GNOME/KDE D-Bus) with selectable HTTP+SOCKS5 / HTTP / SOCKS5 modes
-    tray.rs                  Throne-style cross-platform System Tray & taskbar crown icon (Linux pure-Rust `ksni` D-Bus SNI + Windows native `tray-icon`), close-to-tray, live status color, and complete Exit
+    tray.rs                  Throne-style cross-platform System Tray & taskbar icon (Linux pure-Rust `ksni` D-Bus SNI + Windows native `tray-icon`) using the custom embedded app icon + live status dot, close-to-tray, and complete Exit
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache

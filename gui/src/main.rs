@@ -3,6 +3,7 @@
 mod core;
 mod downloader;
 mod graph;
+mod icons;
 mod profile;
 mod sysproxy;
 mod theme;
@@ -18,7 +19,7 @@ use iced::keyboard;
 use iced::mouse;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
-    scrollable, space, stack, text, text_editor, text_input,
+    scrollable, slider, space, stack, text, text_editor, text_input,
 };
 use iced::{
     clipboard, time, window, Alignment, Color, Element, Font, Length, Padding, Point, Size,
@@ -29,13 +30,17 @@ use core::{
     check_core_version, probe_profile_latency, resolve_core_binary, run_rcore_diagnostic,
     CoreRuntime, DiagnosticKind, LogEntry, LogLevelTag,
 };
-use downloader::{download_core, fetch_subscription_http, FetchedSubscription};
+use downloader::{
+    download_core, fetch_exit_geoip, fetch_subscription_http, probe_service_unlocks,
+    run_speed_test, ExitGeoInfo, FetchedSubscription,
+};
 use graph::{format_speed, format_total_bytes, GraphWindow, SpeedGraph, TrafficTracker};
+use icons::{filter_icon, toolbar_icon, ToolbarGlyph};
 use profile::{
     generate_runtime_config, parse_bulk_profiles, AppTheme, CoreEngine, PersistedState, Profile,
     RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
 };
-use tray::{build_app_icon_rgba, TrayAction, TrayController, TrayIconState, TrayState};
+use tray::{build_window_icon_rgba, TrayAction, TrayController, TrayState};
 
 fn build_window_settings() -> window::Settings {
     #[cfg(target_os = "linux")]
@@ -46,18 +51,14 @@ fn build_window_settings() -> window::Settings {
     #[cfg(not(target_os = "linux"))]
     let platform_specific = Default::default();
 
-    let icon = window::icon::from_rgba(
-        build_app_icon_rgba(TrayIconState::ConnectedProxy),
-        32,
-        32,
-    )
-    .ok();
+    let icon = window::icon::from_rgba(build_window_icon_rgba(), 64, 64).ok();
 
     window::Settings {
-        size: Size::new(1120.0, 760.0),
+        size: Size::new(1180.0, 760.0),
         min_size: None,
         max_size: None,
         resizable: true,
+        transparent: true,
         exit_on_close_request: false,
         icon,
         platform_specific,
@@ -70,6 +71,7 @@ pub fn main() -> iced::Result {
         .title(App::title)
         .subscription(App::subscription)
         .theme(App::theme)
+        .style(App::window_style)
         .window(build_window_settings())
         .run()
 }
@@ -86,8 +88,20 @@ enum TopMenu {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BottomTab {
     Logs,
+    Connections,
     Diagnostics,
     TrafficGraph,
+    RuntimeStats,
+}
+
+#[derive(Debug, Clone)]
+struct ConnectionEntry {
+    destination: String,
+    protocol: String,
+    outbound: String,
+    hits: u32,
+    last_seen: String,
+    failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +163,15 @@ struct App {
     log_editor_dirty: bool,
     diag_editor: text_editor::Content,
     diag_busy: bool,
+    connections: Vec<ConnectionEntry>,
+    conn_filter: String,
+    last_parsed_log_text: Option<String>,
+    active_exit_info: Option<ExitGeoInfo>,
+    checking_exit_ids: BTreeSet<u64>,
+    checking_unlock_ids: BTreeSet<u64>,
+    testing_speed_ids: BTreeSet<u64>,
+    peak_down_bps: f64,
+    peak_up_bps: f64,
     bottom_panel_ratio: f32,
     dragging_splitter: bool,
     core_versions: [(CoreEngine, String); 3],
@@ -246,10 +269,18 @@ enum Message {
     CustomProxyChanged(String),
     CustomBlockChanged(String),
     ThemeSelected(AppTheme),
+    WindowOpacityChanged(f32),
     LogFilterChanged(LogFilter),
     LogEditorAction(text_editor::Action),
     CopyLogs,
     ClearLogs,
+    ConnFilterChanged(String),
+    ClearConnections,
+    CheckExitAndUnlocks,
+    ExitGeoFinished(u64, Result<ExitGeoInfo, String>),
+    UnlocksFinished(u64, Result<Vec<String>, String>),
+    RunSpeedTest,
+    SpeedTestFinished(u64, Result<f32, String>),
     DiagEditorAction(text_editor::Action),
     CopyDiag,
     ClearDiag,
@@ -369,6 +400,15 @@ impl App {
             log_editor_dirty: false,
             diag_editor: text_editor::Content::with_text(&initial_diag),
             diag_busy: false,
+            connections: Vec::new(),
+            conn_filter: String::new(),
+            last_parsed_log_text: None,
+            active_exit_info: None,
+            checking_exit_ids: BTreeSet::new(),
+            checking_unlock_ids: BTreeSet::new(),
+            testing_speed_ids: BTreeSet::new(),
+            peak_down_bps: 0.0,
+            peak_up_bps: 0.0,
             bottom_panel_ratio: 0.44,
             dragging_splitter: false,
             core_versions,
@@ -377,7 +417,7 @@ impl App {
             testing_ids: BTreeSet::new(),
             status_note: "Not Running".into(),
             cursor_pos: Point::new(260.0, 200.0),
-            window_size: Size::new(1120.0, 760.0),
+            window_size: Size::new(1180.0, 760.0),
             running_profile_id: None,
             tray,
             main_window_id: None,
@@ -417,6 +457,13 @@ impl App {
             AppTheme::TokyoNight => Theme::Dark,
             AppTheme::Dark => Theme::Dark,
             AppTheme::Light => Theme::Light,
+        }
+    }
+
+    fn window_style(&self, theme: &Theme) -> iced::theme::Style {
+        iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: theme.palette().text,
         }
     }
 
@@ -577,12 +624,12 @@ impl App {
         }
     }
 
-    fn start_selected(&mut self) {
+    fn start_selected(&mut self) -> Task<Message> {
         let Some(profile) = self.selected_profile().cloned() else {
             self.status_note = "Select or paste (Ctrl+V) a profile first".into();
             self.runtime
                 .push_log(LogLevelTag::Warn, "[gui] no profile selected");
-            return;
+            return Task::none();
         };
 
         let json_cfg = match generate_runtime_config(&profile, &self.state.settings) {
@@ -592,11 +639,17 @@ impl App {
                 self.status_note = msg.clone();
                 self.runtime
                     .push_log(LogLevelTag::Error, format!("[gui] {msg}"));
-                return;
+                return Task::none();
             }
         };
 
         self.traffic.reset_session();
+        self.peak_down_bps = 0.0;
+        self.peak_up_bps = 0.0;
+        self.active_exit_info = None;
+        self.connections.clear();
+        self.last_parsed_log_text = None;
+
         match self.runtime.start(&profile, &self.state.settings, &json_cfg) {
             Ok(_) => {
                 self.running_profile_id = Some(profile.id);
@@ -605,6 +658,18 @@ impl App {
                     self.apply_system_proxy(true);
                 }
                 self.sync_tray();
+                let pid = profile.id;
+                let http_port = self.state.settings.http_port;
+                self.checking_exit_ids.insert(pid);
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(1800)).await;
+                        fetch_exit_geoip(http_port)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::ExitGeoFinished(pid, res),
+                )
             }
             Err(e) => {
                 self.running_profile_id = None;
@@ -613,6 +678,7 @@ impl App {
                 self.runtime
                     .push_log(LogLevelTag::Error, format!("[gui] {msg}"));
                 self.sync_tray();
+                Task::none()
             }
         }
     }
@@ -620,6 +686,7 @@ impl App {
     fn stop_active(&mut self) {
         self.runtime.stop();
         self.running_profile_id = None;
+        self.active_exit_info = None;
         if self.state.settings.system_proxy {
             self.apply_system_proxy(false);
         }
@@ -714,6 +781,51 @@ impl App {
         }
     }
 
+    fn sync_connections_from_logs(&mut self) {
+        let new_lines: Vec<String> = {
+            let Ok(q) = self.runtime.logs.lock() else {
+                return;
+            };
+            let Some(back) = q.back() else {
+                return;
+            };
+            if self.last_parsed_log_text.as_deref() == Some(back.text.as_str()) {
+                return;
+            }
+            let mut collected = Vec::new();
+            for entry in q.iter().rev() {
+                if self.last_parsed_log_text.as_deref() == Some(entry.text.as_str()) {
+                    break;
+                }
+                collected.push(entry.text.clone());
+            }
+            collected.reverse();
+            self.last_parsed_log_text = Some(back.text.clone());
+            collected
+        };
+
+        for line in new_lines {
+            if let Some(parsed) = parse_connection_log(&line) {
+                if let Some(pos) = self.connections.iter().position(|c| {
+                    c.destination == parsed.destination
+                        && c.protocol == parsed.protocol
+                        && c.outbound == parsed.outbound
+                }) {
+                    let mut existing = self.connections.remove(pos);
+                    existing.hits = existing.hits.saturating_add(1);
+                    existing.last_seen = parsed.last_seen;
+                    existing.failed = parsed.failed;
+                    self.connections.insert(0, existing);
+                } else {
+                    self.connections.insert(0, parsed);
+                    if self.connections.len() > 200 {
+                        self.connections.truncate(200);
+                    }
+                }
+            }
+        }
+    }
+
     fn set_diag_output(&mut self, out: String) {
         self.diag_editor = text_editor::Content::with_text(&out);
     }
@@ -743,6 +855,7 @@ impl App {
         match msg {
             Message::Tick => {
                 self.sync_logs_if_visible();
+                self.sync_connections_from_logs();
                 let running = self.runtime.is_running();
                 if self.last_traffic_tick.elapsed() >= Duration::from_secs(1) {
                     self.last_traffic_tick = Instant::now();
@@ -751,6 +864,14 @@ impl App {
                         self.state.settings.system_tun,
                         self.runtime.core_pid(),
                     );
+                    if running {
+                        if self.traffic.current_down_bps > self.peak_down_bps {
+                            self.peak_down_bps = self.traffic.current_down_bps;
+                        }
+                        if self.traffic.current_up_bps > self.peak_up_bps {
+                            self.peak_up_bps = self.traffic.current_up_bps;
+                        }
+                    }
                     if running && (d_down > 0 || d_up > 0) {
                         if let Some(rid) = self.running_profile_id {
                             if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == rid) {
@@ -762,6 +883,7 @@ impl App {
                 }
                 if !running && self.running_profile_id.is_some() {
                     self.running_profile_id = None;
+                    self.active_exit_info = None;
                     self.status_note = "Not Running".into();
                     if self.state.settings.system_proxy {
                         self.apply_system_proxy(false);
@@ -914,8 +1036,7 @@ impl App {
                 self.context_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.save_state();
-                self.start_selected();
-                Task::none()
+                self.start_selected()
             }
             Message::RowRightClick(id) | Message::OpenRowMenu(id) => {
                 self.open_menu = None;
@@ -1307,8 +1428,7 @@ impl App {
                 self.context_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.save_state();
-                self.start_selected();
-                Task::none()
+                self.start_selected()
             }
             Message::StopCore => {
                 self.open_menu = None;
@@ -1319,18 +1439,17 @@ impl App {
             Message::RestartCore => {
                 self.open_menu = None;
                 self.context_menu = None;
-                self.start_selected();
-                Task::none()
+                self.start_selected()
             }
             Message::ToggleConnect => {
                 self.open_menu = None;
                 self.context_menu = None;
                 if self.runtime.is_running() {
                     self.stop_active();
+                    Task::none()
                 } else {
-                    self.start_selected();
+                    self.start_selected()
                 }
-                Task::none()
             }
             Message::DeleteProfile(id) => {
                 self.context_menu = None;
@@ -1474,7 +1593,7 @@ impl App {
                     format!("[core] switched core to {}", engine.short_label()),
                 );
                 if self.runtime.is_running() {
-                    self.start_selected();
+                    return self.start_selected();
                 }
                 Task::none()
             }
@@ -1581,7 +1700,7 @@ impl App {
                 self.state.settings.routing_mode = mode;
                 self.save_state();
                 if self.runtime.is_running() {
-                    self.start_selected();
+                    return self.start_selected();
                 }
                 Task::none()
             }
@@ -1589,7 +1708,7 @@ impl App {
                 self.state.settings.system_tun = enabled;
                 self.save_state();
                 if self.runtime.is_running() {
-                    self.start_selected();
+                    return self.start_selected();
                 }
                 Task::none()
             }
@@ -1675,6 +1794,11 @@ impl App {
                 self.save_state();
                 Task::none()
             }
+            Message::WindowOpacityChanged(val) => {
+                self.state.settings.window_opacity = val.clamp(0.45, 1.0);
+                self.save_state();
+                Task::none()
+            }
             Message::LogFilterChanged(f) => {
                 self.log_filter = f;
                 self.rebuild_log_editor();
@@ -1704,7 +1828,164 @@ impl App {
             Message::ClearLogs => {
                 self.runtime.clear_logs();
                 self.log_snapshot.clear();
+                self.last_parsed_log_text = None;
                 self.rebuild_log_editor();
+                Task::none()
+            }
+            Message::ConnFilterChanged(v) => {
+                self.conn_filter = v;
+                Task::none()
+            }
+            Message::ClearConnections => {
+                self.connections.clear();
+                Task::none()
+            }
+            Message::CheckExitAndUnlocks => {
+                self.open_menu = None;
+                self.context_menu = None;
+                let Some(pid) = self.running_profile_id else {
+                    self.status_note = "Connect to a profile first to check Exit IP & Unlocks".into();
+                    return Task::none();
+                };
+                if !self.runtime.is_running() {
+                    self.status_note = "Connect to a profile first to check Exit IP & Unlocks".into();
+                    return Task::none();
+                }
+                let http_port = self.state.settings.http_port;
+                self.checking_exit_ids.insert(pid);
+                self.checking_unlock_ids.insert(pid);
+                self.status_note = "Checking Exit IP & AI/Streaming unlocks...".into();
+                Task::batch([
+                    Task::perform(
+                        async move {
+                            fetch_exit_geoip(http_port)
+                                .await
+                                .map_err(|e| format!("{e:#}"))
+                        },
+                        move |res| Message::ExitGeoFinished(pid, res),
+                    ),
+                    Task::perform(
+                        async move {
+                            probe_service_unlocks(http_port)
+                                .await
+                                .map_err(|e| format!("{e:#}"))
+                        },
+                        move |res| Message::UnlocksFinished(pid, res),
+                    ),
+                ])
+            }
+            Message::ExitGeoFinished(pid, res) => {
+                self.checking_exit_ids.remove(&pid);
+                match res {
+                    Ok(info) => {
+                        if self.running_profile_id == Some(pid) {
+                            self.active_exit_info = Some(info.clone());
+                        }
+                        if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
+                            p.exit_ip = Some(info.ip.clone());
+                            p.exit_location = Some(info.location.clone());
+                        }
+                        self.runtime.push_log(
+                            LogLevelTag::Info,
+                            format!(
+                                "[exit] {} ({}) — {}",
+                                info.location,
+                                info.ip,
+                                if info.isp.is_empty() { "unknown ISP" } else { &info.isp }
+                            ),
+                        );
+                        self.save_state();
+                    }
+                    Err(e) => {
+                        self.runtime.push_log(
+                            LogLevelTag::Warn,
+                            format!("[exit] GeoIP lookup failed: {e}"),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::UnlocksFinished(pid, res) => {
+                self.checking_unlock_ids.remove(&pid);
+                match res {
+                    Ok(tags) => {
+                        if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
+                            p.unlocks = tags.clone();
+                        }
+                        let summary = if tags.is_empty() {
+                            "none detected".to_string()
+                        } else {
+                            tags.join(", ")
+                        };
+                        self.status_note = format!("Unlocks: {summary}");
+                        self.runtime.push_log(
+                            LogLevelTag::Info,
+                            format!("[unlocks] {summary}"),
+                        );
+                        self.save_state();
+                    }
+                    Err(e) => {
+                        self.status_note = format!("Unlock check failed: {e}");
+                        self.runtime.push_log(
+                            LogLevelTag::Warn,
+                            format!("[unlocks] check failed: {e}"),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::RunSpeedTest => {
+                self.open_menu = None;
+                self.context_menu = None;
+                let Some(pid) = self.running_profile_id else {
+                    self.status_note = "Connect to a profile first to run Speed Test".into();
+                    return Task::none();
+                };
+                if !self.runtime.is_running() {
+                    self.status_note = "Connect to a profile first to run Speed Test".into();
+                    return Task::none();
+                }
+                if self.testing_speed_ids.contains(&pid) {
+                    return Task::none();
+                }
+                let http_port = self.state.settings.http_port;
+                self.testing_speed_ids.insert(pid);
+                self.status_note = "Running download speed test via proxy...".into();
+                self.runtime.push_log(
+                    LogLevelTag::Info,
+                    "[speed] measuring download speed via active proxy...",
+                );
+                Task::perform(
+                    async move {
+                        run_speed_test(http_port)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    move |res| Message::SpeedTestFinished(pid, res),
+                )
+            }
+            Message::SpeedTestFinished(pid, res) => {
+                self.testing_speed_ids.remove(&pid);
+                match res {
+                    Ok(mbps) => {
+                        if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
+                            p.speed_mbps = Some(mbps);
+                        }
+                        self.status_note = format!("Speed Test: {mbps:.1} Mbps");
+                        self.runtime.push_log(
+                            LogLevelTag::Info,
+                            format!("[speed] download speed: {mbps:.1} Mbps"),
+                        );
+                        self.save_state();
+                    }
+                    Err(e) => {
+                        self.status_note = format!("Speed Test failed: {e}");
+                        self.runtime.push_log(
+                            LogLevelTag::Warn,
+                            format!("[speed] failed: {e}"),
+                        );
+                    }
+                }
                 Task::none()
             }
             Message::DiagEditorAction(action) => {
@@ -1761,7 +2042,7 @@ impl App {
                 }
                 GlobalKeyAction::ConnectSelected => {
                     if self.active_modal.is_none() {
-                        self.start_selected();
+                        return self.start_selected();
                     }
                     Task::none()
                 }
@@ -1793,6 +2074,7 @@ impl App {
         .interaction(mouse::Interaction::ResizingVertically)
         .on_press(Message::StartSplitterDrag);
 
+        let opacity = self.state.settings.window_opacity;
         let base = container(
             column![
                 self.view_toolbar(),
@@ -1807,7 +2089,7 @@ impl App {
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::app_surface);
+        .style(move |t| theme::app_surface(t, opacity));
 
         let mut layers = stack![base];
 
@@ -1829,14 +2111,16 @@ impl App {
         layers.into()
     }
 
-    /// Exact Throne 1.4.1 top toolbar:
+    /// Throne 1.4.7 top toolbar with colored minimalist vector icons:
     /// [Program ▾] [Settings ▾] [Groups ▾] [Routing ▾] [Tools ▾]  (▶)  [☐ Tun Mode / ☐ System Proxy [HTTP ▾]]   [Core pill]
     fn view_toolbar(&self) -> Element<'_, Message> {
-        let tool_btn = |icon: &'static str, label: &'static str, menu: TopMenu| {
+        let is_light = self.state.settings.theme == AppTheme::Light;
+        let opacity = self.state.settings.window_opacity;
+        let tool_btn = |glyph: ToolbarGlyph, label: &'static str, menu: TopMenu| {
             let is_open = self.open_menu == Some(menu);
             button(
                 column![
-                    text(icon).size(17),
+                    toolbar_icon(glyph, is_light),
                     text(format!("{label} ▾")).size(11),
                 ]
                 .spacing(2)
@@ -1907,11 +2191,11 @@ impl App {
 
         container(
             row![
-                tool_btn("▤", "Program", TopMenu::Program),
-                tool_btn("⚙", "Settings", TopMenu::Settings),
-                tool_btn("☰", "Groups", TopMenu::Groups),
-                tool_btn("⇄", "Routing", TopMenu::Routing),
-                tool_btn("✦", "Tools", TopMenu::Tools),
+                tool_btn(ToolbarGlyph::Program, "Program", TopMenu::Program),
+                tool_btn(ToolbarGlyph::Settings, "Settings", TopMenu::Settings),
+                tool_btn(ToolbarGlyph::Groups, "Groups", TopMenu::Groups),
+                tool_btn(ToolbarGlyph::Routing, "Routing", TopMenu::Routing),
+                tool_btn(ToolbarGlyph::Tools, "Tools", TopMenu::Tools),
                 space::horizontal().width(Length::Fixed(4.0)),
                 power_btn,
                 space::horizontal().width(Length::Fixed(6.0)),
@@ -1924,12 +2208,13 @@ impl App {
         )
         .padding([6, 10])
         .width(Length::Fill)
-        .style(theme::toolbar_surface)
+        .style(move |t| theme::toolbar_surface(t, opacity))
         .into()
     }
 
-    /// Throne Group Tabs Strip (`[ Default ] [ Sub1 ] [ + ] ... [ search ] [ ⏷ ]`).
+    /// Throne Group Tabs Strip (`[ Default ] [ Sub1 ] [ + ] ... [ search ] [ filter ]`).
     fn view_group_bar(&self) -> Element<'_, Message> {
+        let is_light = self.state.settings.theme == AppTheme::Light;
         let mut tabs = row![].spacing(2).align_y(Alignment::Center);
         for g in self.groups_list() {
             let active = self.selected_group == g;
@@ -1965,8 +2250,8 @@ impl App {
                 .on_press(Message::RequestClipboardPaste),
         );
         bar = bar.push(
-            button(text("⏷").size(12))
-                .padding([4, 9])
+            button(filter_icon(is_light))
+                .padding([5, 8])
                 .style(move |t, s| theme::range_button(t, s, self.show_search))
                 .on_press(Message::ToggleSearch),
         );
@@ -2020,6 +2305,8 @@ impl App {
                 pill("TCPing", Message::RunDiagnostic(pid, DiagnosticKind::Tcping), false),
                 pill("Ping", Message::RunDiagnostic(pid, DiagnosticKind::Ping), false),
                 pill("Loss", Message::RunDiagnostic(pid, DiagnosticKind::Loss), false),
+                pill("Unlocks", Message::CheckExitAndUnlocks, false),
+                pill("Speed", Message::RunSpeedTest, false),
                 pill("All", Message::RunDiagnostic(pid, DiagnosticKind::All), false),
                 pill("Info", Message::RunDiagnostic(pid, DiagnosticKind::Info), false),
                 pill("Copy", Message::CopyProfileLink(pid), false),
@@ -2033,24 +2320,27 @@ impl App {
         .into()
     }
 
-    /// Throne 1.4.1 Server Table (`# | Type | Address | Name | Test Result | Traffic`).
+    /// Throne 1.4.7 Server Table (`# | Type | Address | Name | Latency | Exit IP | Speed | Traffic`).
     /// Supports left-click select, double left-click connect, and right-click context menu!
     fn view_server_table(&self, height_portion: u16) -> Element<'_, Message> {
+        let opacity = self.state.settings.window_opacity;
         let header = container(
             row![
-                text("#").width(Length::Fixed(34.0)).size(11),
-                text("Type").width(Length::Fixed(78.0)).size(11),
-                text("Address").width(Length::FillPortion(3)).size(11),
-                text("Name").width(Length::FillPortion(4)).size(11),
-                text("Test Result").width(Length::Fixed(120.0)).size(11),
-                text("Traffic").width(Length::Fixed(158.0)).size(11),
+                text("#").width(Length::Fixed(30.0)).size(11),
+                text("Type").width(Length::Fixed(64.0)).size(11),
+                text("Address").width(Length::FillPortion(2)).size(11),
+                text("Name").width(Length::FillPortion(3)).size(11),
+                text("Latency").width(Length::Fixed(92.0)).size(11),
+                text("Exit IP").width(Length::Fixed(196.0)).size(11),
+                text("Speed").width(Length::Fixed(78.0)).size(11),
+                text("Traffic").width(Length::Fixed(118.0)).size(11),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([5, 10])
         .width(Length::Fill)
-        .style(theme::table_header);
+        .style(move |t| theme::table_header(t, opacity));
 
         let visible = self.visible_profiles();
         let running = self.runtime.is_running();
@@ -2077,6 +2367,9 @@ impl App {
                 let selected = self.state.selected_profile_id == Some(p.id);
                 let running_this = running && self.running_profile_id == Some(p.id);
                 let is_testing = self.testing_ids.contains(&p.id);
+                let is_checking_exit = self.checking_exit_ids.contains(&p.id)
+                    || self.checking_unlock_ids.contains(&p.id);
+                let is_testing_speed = self.testing_speed_ids.contains(&p.id);
 
                 let test_text = if is_testing {
                     "Testing...".to_string()
@@ -2110,9 +2403,71 @@ impl App {
                     Color::from_rgb(0.68, 0.73, 0.80)
                 };
 
+                let exit_cell: Element<'_, Message> = if is_checking_exit {
+                    text("Checking...")
+                        .size(11)
+                        .color(Color::from_rgb(0.45, 0.75, 0.98))
+                        .width(Length::Fixed(196.0))
+                        .into()
+                } else if !p.unlocks.is_empty() {
+                    let mut badges = row![].spacing(3).align_y(Alignment::Center);
+                    let max_show = 5usize;
+                    for tag in p.unlocks.iter().take(max_show) {
+                        let col = unlock_badge_color(tag);
+                        badges = badges.push(
+                            container(text(tag.as_str()).size(9.5).color(col))
+                                .padding([1, 4])
+                                .style(move |_| theme::unlock_badge(col)),
+                        );
+                    }
+                    if p.unlocks.len() > max_show {
+                        badges = badges.push(
+                            text(format!("+{}", p.unlocks.len() - max_show))
+                                .size(9.5)
+                                .color(Color::from_rgb(0.68, 0.73, 0.80)),
+                        );
+                    }
+                    container(badges)
+                        .width(Length::Fixed(196.0))
+                        .clip(true)
+                        .into()
+                } else if let Some(ref loc) = p.exit_location {
+                    text(truncate_middle(loc, 26))
+                        .size(11)
+                        .color(Color::from_rgb(0.76, 0.82, 0.88))
+                        .width(Length::Fixed(196.0))
+                        .into()
+                } else if let Some(ref ip) = p.exit_ip {
+                    text(ip.as_str())
+                        .size(11)
+                        .color(Color::from_rgb(0.76, 0.82, 0.88))
+                        .width(Length::Fixed(196.0))
+                        .into()
+                } else {
+                    text("")
+                        .width(Length::Fixed(196.0))
+                        .size(11)
+                        .into()
+                };
+
+                let (speed_str, speed_col) = if is_testing_speed {
+                    ("Testing...".to_string(), Color::from_rgb(0.45, 0.75, 0.98))
+                } else if let Some(mbps) = p.speed_mbps {
+                    let col = if mbps >= 20.0 {
+                        Color::from_rgb(0.28, 0.84, 0.52)
+                    } else if mbps >= 5.0 {
+                        Color::from_rgb(0.96, 0.76, 0.25)
+                    } else {
+                        Color::from_rgb(0.95, 0.50, 0.35)
+                    };
+                    (format!("{mbps:.1} Mbps"), col)
+                } else {
+                    (String::new(), Color::from_rgb(0.68, 0.73, 0.80))
+                };
+
                 let traffic_str = if p.tx_bytes > 0 || p.rx_bytes > 0 {
                     format!(
-                        "{}↑  {}↓",
+                        "{}↑ {}↓",
                         format_total_bytes(p.tx_bytes),
                         format_total_bytes(p.rx_bytes)
                     )
@@ -2129,33 +2484,38 @@ impl App {
                 let row_inner = container(
                     row![
                         text(idx_str)
-                            .width(Length::Fixed(34.0))
+                            .width(Length::Fixed(30.0))
                             .size(12)
                             .color(if running_this {
                                 Color::from_rgb(0.28, 0.86, 0.50)
                             } else {
                                 Color::from_rgb(0.68, 0.72, 0.78)
                             }),
-                        text(&p.protocol).width(Length::Fixed(78.0)).size(12),
+                        text(&p.protocol).width(Length::Fixed(64.0)).size(11.5),
                         text(format!("{}:{}", p.address, p.port))
-                            .width(Length::FillPortion(3))
-                            .size(12),
-                        text(&p.name).width(Length::FillPortion(4)).size(12),
+                            .width(Length::FillPortion(2))
+                            .size(11.5),
+                        text(&p.name).width(Length::FillPortion(3)).size(12),
                         text(test_text)
-                            .width(Length::Fixed(120.0))
-                            .size(12)
+                            .width(Length::Fixed(92.0))
+                            .size(11.5)
                             .color(test_color),
-                        text(traffic_str)
-                            .width(Length::Fixed(158.0))
+                        exit_cell,
+                        text(speed_str)
+                            .width(Length::Fixed(78.0))
                             .size(11)
+                            .color(speed_col),
+                        text(traffic_str)
+                            .width(Length::Fixed(118.0))
+                            .size(10.5)
                             .color(Color::from_rgb(0.75, 0.79, 0.84)),
                     ]
-                    .spacing(8)
+                    .spacing(6)
                     .align_y(Alignment::Center),
                 )
                 .padding([5, 10])
                 .width(Length::Fill)
-                .style(move |t| theme::table_row(t, idx, selected, running_this));
+                .style(move |t| theme::table_row(t, idx, selected, running_this, opacity));
 
                 let pid = p.id;
                 let clickable_row = mouse_area(row_inner)
@@ -2188,7 +2548,7 @@ impl App {
             container(table_col)
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(theme::table_surface),
+                .style(move |t| theme::table_surface(t, opacity)),
         )
         .padding([0, 10])
         .width(Length::Fill)
@@ -2313,15 +2673,17 @@ impl App {
                 .on_press(Message::UpdateSubscription(sub_idx)),
         );
 
+        let opacity = self.state.settings.window_opacity;
         container(bar)
             .padding([5, 12])
             .width(Length::Fill)
-            .style(theme::sub_info_bar)
+            .style(move |t| theme::sub_info_bar(t, opacity))
             .into()
     }
 
-    /// Throne Bottom Tabbed Panel: `[ Logs ] [ Diagnostics ] [ Traffic Graph ]`.
+    /// Throne 1.4.7 Bottom Tabbed Panel: `[ Logs ] [ Connections ] [ Diagnostics ] [ Traffic Graph ] [ Runtime Stats ]`.
     fn view_bottom_panel(&self, height_portion: u16) -> Element<'_, Message> {
+        let opacity = self.state.settings.window_opacity;
         let btab = |label: &'static str, tab: BottomTab| {
             let active = self.bottom_tab == tab;
             button(text(label).size(12))
@@ -2332,8 +2694,10 @@ impl App {
 
         let tab_bar = row![
             btab("Logs", BottomTab::Logs),
+            btab("Connections", BottomTab::Connections),
             btab("Diagnostics", BottomTab::Diagnostics),
             btab("Traffic Graph", BottomTab::TrafficGraph),
+            btab("Runtime Stats", BottomTab::RuntimeStats),
             space::horizontal(),
         ]
         .spacing(2)
@@ -2342,7 +2706,9 @@ impl App {
         let body: Element<'_, Message> = match self.bottom_tab {
             BottomTab::TrafficGraph => self.view_traffic_graph_tab(),
             BottomTab::Logs => self.view_logs_tab(),
+            BottomTab::Connections => self.view_connections_tab(),
             BottomTab::Diagnostics => self.view_diagnostics_tab(),
+            BottomTab::RuntimeStats => self.view_runtime_stats_tab(),
         };
 
         container(
@@ -2352,7 +2718,7 @@ impl App {
                     .padding(8)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .style(theme::panel),
+                    .style(move |t| theme::panel(t, opacity)),
             ]
             .spacing(0),
         )
@@ -2372,6 +2738,7 @@ impl App {
     /// Right 22%: `[ 1m ] [ 2m ] [ 5m ] [ 10m ]`, `— ↓ Down  -- ↑ Up`, `● Proxy`, `● Session`
     fn view_traffic_graph_tab(&self) -> Element<'_, Message> {
         let is_light = self.state.settings.theme == AppTheme::Light;
+        let opacity = self.state.settings.window_opacity;
         let running = self.runtime.is_running();
 
         let chart = container(
@@ -2379,13 +2746,14 @@ impl App {
                 history: &self.traffic.history,
                 window: self.graph_window,
                 is_light,
+                opacity,
             })
             .width(Length::Fill)
             .height(Length::Fill),
         )
         .width(Length::FillPortion(8))
         .height(Length::Fill)
-        .style(theme::terminal_box);
+        .style(move |t| theme::terminal_box(t, opacity));
 
         let mut range_row = row![].spacing(4).align_y(Alignment::Center);
         for w in GraphWindow::ALL {
@@ -2488,6 +2856,7 @@ impl App {
         .spacing(4)
         .align_y(Alignment::Center);
 
+        let opacity = self.state.settings.window_opacity;
         let editor = text_editor(&self.log_editor)
             .on_action(Message::LogEditorAction)
             .font(Font::MONOSPACE)
@@ -2505,9 +2874,326 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
-            .style(theme::terminal_box),
+            .style(move |t| theme::terminal_box(t, opacity)),
         ]
         .spacing(6)
+        .into()
+    }
+
+    /// Throne 1.4.7 Connections Tab: live parsed destinations, protocols, outbounds, and hit counts.
+    fn view_connections_tab(&self) -> Element<'_, Message> {
+        let opacity = self.state.settings.window_opacity;
+        let q = self.conn_filter.trim().to_ascii_lowercase();
+        let filtered: Vec<&ConnectionEntry> = self
+            .connections
+            .iter()
+            .filter(|c| {
+                q.is_empty()
+                    || c.destination.to_ascii_lowercase().contains(&q)
+                    || c.outbound.to_ascii_lowercase().contains(&q)
+                    || c.protocol.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        let toolbar = row![
+            text_input("Filter destination / outbound / protocol...", &self.conn_filter)
+                .on_input(Message::ConnFilterChanged)
+                .width(Length::Fixed(280.0))
+                .size(11.5)
+                .padding([3, 8]),
+            text(format!("{} tracked", filtered.len()))
+                .size(11)
+                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+            space::horizontal(),
+            button(text("Clear").size(11))
+                .padding([2, 9])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::ClearConnections),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let header = container(
+            row![
+                text("Time").width(Length::Fixed(72.0)).size(11),
+                text("Proto").width(Length::Fixed(80.0)).size(11),
+                text("Destination").width(Length::Fill).size(11),
+                text("Outbound").width(Length::Fixed(100.0)).size(11),
+                text("Hits").width(Length::Fixed(52.0)).size(11),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8])
+        .width(Length::Fill)
+        .style(move |t| theme::table_header(t, opacity));
+
+        let mut list = column![].spacing(0);
+        if filtered.is_empty() {
+            list = list.push(
+                container(
+                    text("No connections captured yet. Connect a profile and browse to see live routes ([proxy] / [direct] / [block]).")
+                        .size(11.5)
+                        .color(Color::from_rgb(0.58, 0.63, 0.70)),
+                )
+                .padding(14),
+            );
+        } else {
+            for (idx, c) in filtered.iter().enumerate() {
+                let ob_col = if c.failed {
+                    Color::from_rgb(0.95, 0.44, 0.44)
+                } else if c.outbound.eq_ignore_ascii_case("direct") {
+                    Color::from_rgb(0.28, 0.84, 0.52)
+                } else if c.outbound.eq_ignore_ascii_case("block")
+                    || c.outbound.eq_ignore_ascii_case("reject")
+                {
+                    Color::from_rgb(0.95, 0.48, 0.44)
+                } else {
+                    Color::from_rgb(0.38, 0.72, 0.98)
+                };
+                let ob_label = if c.failed {
+                    format!("{} (err)", c.outbound)
+                } else {
+                    c.outbound.clone()
+                };
+                list = list.push(
+                    container(
+                        row![
+                            text(c.last_seen.as_str())
+                                .width(Length::Fixed(72.0))
+                                .size(11)
+                                .color(Color::from_rgb(0.60, 0.66, 0.73)),
+                            text(c.protocol.as_str())
+                                .width(Length::Fixed(80.0))
+                                .size(11)
+                                .color(Color::from_rgb(0.75, 0.80, 0.86)),
+                            text(c.destination.as_str())
+                                .width(Length::Fill)
+                                .size(11.5),
+                            text(ob_label)
+                                .width(Length::Fixed(100.0))
+                                .size(11)
+                                .color(ob_col),
+                            text(c.hits.to_string())
+                                .width(Length::Fixed(52.0))
+                                .size(11)
+                                .color(Color::from_rgb(0.66, 0.72, 0.78)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 8])
+                    .width(Length::Fill)
+                    .style(move |t| theme::table_row(t, idx, false, false, opacity)),
+                );
+            }
+        }
+
+        column![
+            toolbar,
+            container(column![header, scrollable(list).height(Length::Fill)].spacing(0))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |t| theme::terminal_box(t, opacity)),
+        ]
+        .spacing(6)
+        .into()
+    }
+
+    /// Throne 1.4.7 Runtime Stats Tab: live engine, Exit GeoIP, Unlocks, Speed, RSS memory, and traffic totals.
+    fn view_runtime_stats_tab(&self) -> Element<'_, Message> {
+        let opacity = self.state.settings.window_opacity;
+        let running = self.runtime.is_running();
+        let active_prof = self
+            .running_profile_id
+            .and_then(|rid| self.state.profiles.iter().find(|p| p.id == rid))
+            .or_else(|| self.selected_profile());
+
+        let uptime_str = if running {
+            let s = self.runtime.uptime_secs();
+            format!("Running ({:02}:{:02}:{:02})", s / 3600, (s % 3600) / 60, s % 60)
+        } else {
+            "Stopped".into()
+        };
+
+        let gui_rss = read_process_rss_mb(None)
+            .map(|mb| format!("{mb:.1} MiB"))
+            .unwrap_or_else(|| "N/A".into());
+        let core_rss = self
+            .runtime
+            .core_pid()
+            .and_then(|pid| read_process_rss_mb(Some(pid)))
+            .map(|mb| format!("{mb:.1} MiB"))
+            .unwrap_or_else(|| if running { "Active".into() } else { "—".into() });
+
+        let kv = |k: &'static str, v: String, val_col: Option<Color>| {
+            row![
+                text(k)
+                    .width(Length::Fixed(128.0))
+                    .size(11.5)
+                    .color(Color::from_rgb(0.62, 0.68, 0.75)),
+                text(v).size(11.5).color(val_col.unwrap_or(Color::from_rgb(0.88, 0.91, 0.95))),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+        };
+
+        let left_card = container(
+            column![
+                text("Core & Inbound Runtime").size(12.5),
+                rule::horizontal(1),
+                kv("Core Engine:", self.state.settings.core.short_label().into(), None),
+                kv(
+                    "Status:",
+                    uptime_str,
+                    Some(if running {
+                        Color::from_rgb(0.28, 0.86, 0.50)
+                    } else {
+                        Color::from_rgb(0.75, 0.79, 0.84)
+                    }),
+                ),
+                kv(
+                    "Active Profile:",
+                    active_prof
+                        .map(|p| format!("[{}] {}", p.group, p.name))
+                        .unwrap_or_else(|| "None".into()),
+                    None,
+                ),
+                kv("Routing Mode:", self.state.settings.routing_mode.to_string(), None),
+                kv(
+                    "Tunnel / Proxy:",
+                    format!(
+                        "TUN: {}  •  SysProxy: {} ({})",
+                        if self.state.settings.system_tun { "ON" } else { "OFF" },
+                        if self.state.settings.system_proxy { "ON" } else { "OFF" },
+                        self.state.settings.system_proxy_mode
+                    ),
+                    None,
+                ),
+                kv(
+                    "Inbound Ports:",
+                    format!(
+                        "SOCKS5 {}:{}  •  HTTP/Mixed {}:{}",
+                        self.state.settings.listen_host(),
+                        self.state.settings.socks_port,
+                        self.state.settings.listen_host(),
+                        self.state.settings.http_port
+                    ),
+                    None,
+                ),
+                kv("Memory (RSS):", format!("GUI: {gui_rss}  •  Core: {core_rss}"), None),
+            ]
+            .spacing(5),
+        )
+        .padding(10)
+        .width(Length::FillPortion(1))
+        .style(move |t| theme::terminal_box(t, opacity));
+
+        let exit_ip = self
+            .active_exit_info
+            .as_ref()
+            .map(|e| e.ip.clone())
+            .or_else(|| active_prof.and_then(|p| p.exit_ip.clone()))
+            .unwrap_or_else(|| "—".into());
+        let exit_loc = self
+            .active_exit_info
+            .as_ref()
+            .map(|e| e.location.clone())
+            .or_else(|| active_prof.and_then(|p| p.exit_location.clone()))
+            .unwrap_or_else(|| "—".into());
+        let exit_isp = self
+            .active_exit_info
+            .as_ref()
+            .map(|e| e.isp.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "—".into());
+        let speed_str = active_prof
+            .and_then(|p| p.speed_mbps)
+            .map(|m| format!("{m:.1} Mbps"))
+            .unwrap_or_else(|| "—".into());
+
+        let mut unlock_row = row![
+            text("Service Unlocks:")
+                .width(Length::Fixed(128.0))
+                .size(11.5)
+                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let unlocks = active_prof.map(|p| p.unlocks.as_slice()).unwrap_or(&[]);
+        if unlocks.is_empty() {
+            unlock_row = unlock_row.push(
+                text("Not checked")
+                    .size(11)
+                    .color(Color::from_rgb(0.58, 0.64, 0.70)),
+            );
+        } else {
+            for tag in unlocks {
+                let col = unlock_badge_color(tag);
+                unlock_row = unlock_row.push(
+                    container(text(tag.as_str()).size(10).color(col))
+                        .padding([1, 5])
+                        .style(move |_| theme::unlock_badge(col)),
+                );
+            }
+        }
+
+        let right_card = container(
+            column![
+                row![
+                    text("Exit IP, Unlocks & Throughput").size(12.5),
+                    space::horizontal(),
+                    button(text("Check Exit & Unlocks").size(11))
+                        .padding([3, 8])
+                        .style(|t, s| theme::action_pill(t, s, false))
+                        .on_press(Message::CheckExitAndUnlocks),
+                    button(text("Speed Test").size(11))
+                        .padding([3, 8])
+                        .style(|t, s| theme::action_pill(t, s, false))
+                        .on_press(Message::RunSpeedTest),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                rule::horizontal(1),
+                kv("Exit IP / Geo:", format!("{exit_ip}  ({exit_loc})"), None),
+                kv("Exit ISP:", exit_isp, None),
+                unlock_row,
+                kv("Speed Test:", speed_str, Some(Color::from_rgb(0.28, 0.84, 0.52))),
+                kv(
+                    "Live / Peak Speed:",
+                    format!(
+                        "↓ {} (peak {})  •  ↑ {} (peak {})",
+                        format_speed(self.traffic.current_down_bps),
+                        format_speed(self.peak_down_bps),
+                        format_speed(self.traffic.current_up_bps),
+                        format_speed(self.peak_up_bps)
+                    ),
+                    None,
+                ),
+                kv(
+                    "Session Traffic:",
+                    format!(
+                        "↓ {}  •  ↑ {}  •  Connections: {}",
+                        format_total_bytes(self.traffic.total_down),
+                        format_total_bytes(self.traffic.total_up),
+                        self.connections.len()
+                    ),
+                    None,
+                ),
+            ]
+            .spacing(5),
+        )
+        .padding(10)
+        .width(Length::FillPortion(1))
+        .style(move |t| theme::terminal_box(t, opacity));
+
+        scrollable(
+            row![left_card, right_card]
+                .spacing(8)
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
         .into()
     }
 
@@ -2556,6 +3242,7 @@ impl App {
         .spacing(4)
         .align_y(Alignment::Center);
 
+        let opacity = self.state.settings.window_opacity;
         let output_box = container(
             scrollable(
                 text_editor(&self.diag_editor)
@@ -2571,24 +3258,58 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
-        .style(theme::terminal_box);
+        .style(move |t| theme::terminal_box(t, opacity));
 
         column![controls, output_box].spacing(6).into()
     }
 
-    /// Exact Throne bottom status strip (`Not Running` | `SOCKS / HTTP` | `Proxy: ...`).
+    /// Throne 1.4.7 bottom status strip:
+    /// Left: `[Group] Profile (uptime)` + Exit IP Country/City  |  Center: `SOCKS / HTTP`  |  Right: `Proxy: ↓ ... ↑ ...`
     fn view_status_bar(&self) -> Element<'_, Message> {
+        let opacity = self.state.settings.window_opacity;
         let running = self.runtime.is_running();
-        let left_str = if running {
+        let active_prof = self
+            .running_profile_id
+            .and_then(|rid| self.state.profiles.iter().find(|p| p.id == rid))
+            .or_else(|| self.selected_profile());
+
+        let left_line1 = if running {
             let s = self.runtime.uptime_secs();
-            let name = self
-                .selected_profile()
-                .map(|p| p.name.as_str())
-                .unwrap_or("Active");
-            format!("Running: {name}  ({:02}:{:02}:{:02})", s / 3600, (s % 3600) / 60, s % 60)
+            let label = active_prof
+                .map(|p| format!("[{}] {}", p.group, p.name))
+                .unwrap_or_else(|| "Active".into());
+            format!(
+                "Running: {label}  ({:02}:{:02}:{:02})",
+                s / 3600,
+                (s % 3600) / 60,
+                s % 60
+            )
         } else {
             self.status_note.clone()
         };
+
+        let exit_subline = if running {
+            self.active_exit_info
+                .as_ref()
+                .map(|e| e.location.clone())
+                .or_else(|| active_prof.and_then(|p| p.exit_location.clone()))
+        } else {
+            None
+        };
+
+        let mut left_col = column![text(left_line1).size(11.5).color(if running {
+            Color::from_rgb(0.28, 0.86, 0.50)
+        } else {
+            Color::from_rgb(0.75, 0.79, 0.84)
+        })]
+        .spacing(1);
+        if let Some(loc) = exit_subline {
+            left_col = left_col.push(
+                text(loc)
+                    .size(10.5)
+                    .color(Color::from_rgb(0.68, 0.76, 0.84)),
+            );
+        }
 
         let mid_str = if self.state.settings.socks_port == self.state.settings.http_port {
             format!(
@@ -2623,13 +3344,7 @@ impl App {
 
         container(
             row![
-                text(left_str)
-                    .size(11.5)
-                    .color(if running {
-                        Color::from_rgb(0.28, 0.86, 0.50)
-                    } else {
-                        Color::from_rgb(0.75, 0.79, 0.84)
-                    }),
+                left_col,
                 space::horizontal(),
                 text(mid_str).size(11.5).color(Color::from_rgb(0.78, 0.82, 0.86)),
                 space::horizontal(),
@@ -2637,9 +3352,9 @@ impl App {
             ]
             .align_y(Alignment::Center),
         )
-        .padding([5, 12])
+        .padding([4, 12])
         .width(Length::Fill)
-        .style(theme::status_bar)
+        .style(move |t| theme::status_bar(t, opacity))
         .into()
     }
 
@@ -2771,7 +3486,12 @@ impl App {
                 Self::menu_row_btn("Full Diagnostics (All)", "", Message::RunDiagnosticCurrent(DiagnosticKind::All), false),
                 Self::menu_row_btn("Inspect Profile Info", "", Message::RunDiagnosticCurrent(DiagnosticKind::Info), false),
                 rule::horizontal(1),
+                Self::menu_row_btn("Check Exit IP & Unlocks (Active)", "", Message::CheckExitAndUnlocks, false),
+                Self::menu_row_btn("Speed Test (Active Proxy)", "", Message::RunSpeedTest, false),
+                rule::horizontal(1),
+                Self::menu_row_btn("Connections", "", Message::SwitchBottomTab(BottomTab::Connections), false),
                 Self::menu_row_btn("Traffic Graph", "", Message::SwitchBottomTab(BottomTab::TrafficGraph), false),
+                Self::menu_row_btn("Runtime Stats", "", Message::SwitchBottomTab(BottomTab::RuntimeStats), false),
             ]
             .spacing(2)
             .into(),
@@ -2802,7 +3522,7 @@ impl App {
     /// Floating Throne Row Context Menu positioned at the click cursor (clamped inside window).
     fn view_context_menu_overlay(&self, pid: u64, pos: Point) -> Element<'_, Message> {
         let menu_w = 248.0f32;
-        let menu_h = 400.0f32;
+        let menu_h = 448.0f32;
         let left = pos.x.clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
         let top = pos.y.clamp(58.0, (self.window_size.height - menu_h - 12.0).max(58.0));
 
@@ -2817,6 +3537,9 @@ impl App {
             Self::menu_row_btn("Packet Loss Test", "", Message::RunDiagnostic(pid, DiagnosticKind::Loss), false),
             Self::menu_row_btn("Full Diagnostics (All)", "", Message::RunDiagnostic(pid, DiagnosticKind::All), false),
             Self::menu_row_btn("Inspect Info", "", Message::RunDiagnostic(pid, DiagnosticKind::Info), false),
+            rule::horizontal(1),
+            Self::menu_row_btn("Check Exit IP & Unlocks", "", Message::CheckExitAndUnlocks, false),
+            Self::menu_row_btn("Run Speed Test", "", Message::RunSpeedTest, false),
             rule::horizontal(1),
             Self::menu_row_btn("Copy Share Link", "", Message::CopyProfileLink(pid), false),
             Self::menu_row_btn("Paste Profile", "Ctrl+V", Message::RequestClipboardPaste, false),
@@ -2962,10 +3685,12 @@ impl App {
             )
             .padding(12)
             .width(Length::Fill)
-            .style(if selected {
-                theme::selected_card
-            } else {
-                theme::panel
+            .style(move |t| {
+                if selected {
+                    theme::selected_card(t)
+                } else {
+                    theme::panel(t, 0.96)
+                }
             });
             cards = cards.push(card);
         }
@@ -3067,6 +3792,27 @@ impl App {
                     Message::ThemeSelected,
                 )
                 .text_size(12),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                text("Window Opacity:").width(Length::Fixed(120.0)).size(12),
+                slider(
+                    0.45f32..=1.0f32,
+                    self.state.settings.window_opacity,
+                    Message::WindowOpacityChanged,
+                )
+                .step(0.01f32)
+                .width(Length::Fixed(200.0)),
+                text(format!(
+                    "{:.0}%",
+                    (self.state.settings.window_opacity * 100.0).round()
+                ))
+                .size(12)
+                .width(Length::Fixed(44.0)),
+                text("(translucent glass window)")
+                    .size(11)
+                    .color(Color::from_rgb(0.60, 0.66, 0.73)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -3332,7 +4078,7 @@ impl App {
                 )
                 .padding(8)
                 .width(Length::Fill)
-                .style(theme::panel),
+                .style(|t| theme::panel(t, 0.96)),
             );
         }
 
@@ -3570,4 +4316,140 @@ fn open_external_url(url: &str) -> Result<(), String> {
         Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "unsupported OS"));
 
     res.map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn unlock_badge_color(tag: &str) -> Color {
+    match tag {
+        "GPT" => Color::from_rgb(0.24, 0.84, 0.56),
+        "CLD" => Color::from_rgb(0.95, 0.64, 0.28),
+        "GEM" => Color::from_rgb(0.45, 0.68, 0.98),
+        "YT" => Color::from_rgb(0.95, 0.36, 0.38),
+        "NF" => Color::from_rgb(0.92, 0.26, 0.34),
+        "SPT" => Color::from_rgb(0.24, 0.82, 0.42),
+        "TT" => Color::from_rgb(0.28, 0.84, 0.92),
+        "GH" => Color::from_rgb(0.76, 0.62, 0.96),
+        _ => Color::from_rgb(0.66, 0.76, 0.86),
+    }
+}
+
+/// Parse live connection log lines from `rcore` (e.g. `09:32:10.299 [INFO] [tun/tcp] src -> dst (host) [direct]`)
+/// or `sing-box` (`inbound connection to ...` / `outbound connection to ...`).
+fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let time_tok = trimmed
+        .split_whitespace()
+        .next()
+        .filter(|t| t.len() >= 8 && t.as_bytes().get(2) == Some(&b':'))
+        .map(|t| t.chars().take(8).collect::<String>())
+        .unwrap_or_else(|| "--:--:--".into());
+
+    let failed = trimmed.contains("[ERROR]") || trimmed.contains("failed:");
+
+    // Pattern 1: rcore log format: `... [tun/tcp] 172.19.0.1:123 -> 1.2.3.4:443 (host) [proxy]`
+    if let Some((_, rhs)) = trimmed.split_once("->") {
+        let proto = ["tun/tcp", "tun/udp", "socks5", "http", "mixed", "dns"]
+            .iter()
+            .find(|p| trimmed.contains(&format!("[{p}]")))
+            .copied()
+            .unwrap_or("tcp");
+
+        let rhs = rhs.trim();
+        let rhs_clean = rhs.strip_prefix("CONNECT ").unwrap_or(rhs).trim();
+        let mut tokens = rhs_clean.split_whitespace();
+        let raw_addr = tokens.next().unwrap_or("");
+        if raw_addr.is_empty() {
+            return None;
+        }
+
+        // Prefer sniffed domain inside parentheses if present: `198.51.100.10:443 (example.com)`
+        let mut destination = raw_addr.to_string();
+        if let Some(open) = rhs_clean.find('(') {
+            if let Some(close) = rhs_clean[open + 1..].find(')') {
+                let host = rhs_clean[open + 1..open + 1 + close].trim();
+                if !host.is_empty() && !host.contains(' ') {
+                    if let Some((_, port)) = raw_addr.rsplit_once(':') {
+                        destination = format!("{host}:{port}");
+                    } else {
+                        destination = host.to_string();
+                    }
+                }
+            }
+        }
+
+        let outbound = if rhs_clean.contains("[direct]") {
+            "direct"
+        } else if rhs_clean.contains("[block]") || rhs_clean.contains("[reject]") {
+            "block"
+        } else if rhs_clean.contains("[proxy]") {
+            "proxy"
+        } else if let Some(bstart) = rhs_clean.rfind('[') {
+            rhs_clean[bstart + 1..]
+                .split(']')
+                .next()
+                .filter(|s| !s.is_empty() && s.len() <= 20)
+                .unwrap_or("proxy")
+        } else {
+            "proxy"
+        };
+
+        return Some(ConnectionEntry {
+            destination,
+            protocol: proto.to_string(),
+            outbound: outbound.to_string(),
+            hits: 1,
+            last_seen: time_tok,
+            failed,
+        });
+    }
+
+    // Pattern 2: sing-box log format: `outbound/vless[proxy]: outbound connection to example.com:443`
+    if let Some((_, dst_part)) = trimmed.split_once("connection to ") {
+        let dest = dst_part.split_whitespace().next()?.trim().to_string();
+        if dest.is_empty() {
+            return None;
+        }
+        let outbound = if trimmed.contains("[direct]") {
+            "direct"
+        } else if trimmed.contains("[block]") {
+            "block"
+        } else {
+            "proxy"
+        };
+        let proto = if trimmed.contains("udp") { "udp" } else { "tcp" };
+        return Some(ConnectionEntry {
+            destination: dest,
+            protocol: proto.to_string(),
+            outbound: outbound.to_string(),
+            hits: 1,
+            last_seen: time_tok,
+            failed,
+        });
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_rss_mb(pid: Option<u32>) -> Option<f64> {
+    let path = match pid {
+        Some(p) => format!("/proc/{p}/status"),
+        None => "/proc/self/status".to_string(),
+    };
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_rss_mb(_pid: Option<u32>) -> Option<f64> {
+    None
 }

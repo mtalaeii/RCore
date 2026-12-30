@@ -145,6 +145,14 @@ pub struct Profile {
     pub tx_bytes: u64,
     #[serde(default)]
     pub rx_bytes: u64,
+    #[serde(default)]
+    pub exit_ip: Option<String>,
+    #[serde(default)]
+    pub exit_location: Option<String>,
+    #[serde(default)]
+    pub unlocks: Vec<String>,
+    #[serde(default)]
+    pub speed_mbps: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -240,6 +248,8 @@ pub struct GuiSettings {
     pub ws_url: String,
     #[serde(default)]
     pub theme: AppTheme,
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: f32,
 }
 
 fn default_socks_port() -> u16 {
@@ -256,6 +266,9 @@ fn default_diag_url() -> String {
 }
 fn default_ws_url() -> String {
     "wss://echo.websocket.org/".into()
+}
+fn default_window_opacity() -> f32 {
+    0.82
 }
 
 impl Default for GuiSettings {
@@ -280,6 +293,7 @@ impl Default for GuiSettings {
             diag_url: default_diag_url(),
             ws_url: default_ws_url(),
             theme: AppTheme::TokyoNight,
+            window_opacity: default_window_opacity(),
         }
     }
 }
@@ -357,6 +371,11 @@ impl PersistedState {
         if state.settings.ws_url.trim() == "wss://echo.websocket.events" {
             state.settings.ws_url = default_ws_url();
         }
+        if !state.settings.window_opacity.is_finite() {
+            state.settings.window_opacity = default_window_opacity();
+        } else {
+            state.settings.window_opacity = state.settings.window_opacity.clamp(0.45, 1.0);
+        }
         state
     }
 
@@ -432,6 +451,10 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             test_result: None,
             tx_bytes: 0,
             rx_bytes: 0,
+            exit_ip: None,
+            exit_location: None,
+            unlocks: Vec::new(),
+            speed_mbps: None,
         });
     }
 
@@ -464,6 +487,10 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             test_result: None,
             tx_bytes: 0,
             rx_bytes: 0,
+            exit_ip: None,
+            exit_location: None,
+            unlocks: Vec::new(),
+            speed_mbps: None,
         });
     }
 
@@ -497,6 +524,10 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             test_result: None,
             tx_bytes: 0,
             rx_bytes: 0,
+            exit_ip: None,
+            exit_location: None,
+            unlocks: Vec::new(),
+            speed_mbps: None,
         });
     }
 
@@ -541,6 +572,10 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
         test_result: None,
         tx_bytes: 0,
         rx_bytes: 0,
+        exit_ip: None,
+        exit_location: None,
+        unlocks: Vec::new(),
+        speed_mbps: None,
     })
 }
 
@@ -660,6 +695,10 @@ pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Pr
                             test_result: None,
                             tx_bytes: 0,
                             rx_bytes: 0,
+                            exit_ip: None,
+                            exit_location: None,
+                            unlocks: Vec::new(),
+                            speed_mbps: None,
                         });
                     }
                 }

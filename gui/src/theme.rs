@@ -10,11 +10,16 @@ fn is_light(theme: &Theme) -> bool {
     matches!(theme, Theme::Light)
 }
 
-pub fn app_surface(theme: &Theme) -> container::Style {
+fn clamp_alpha(opacity: f32, mult: f32) -> f32 {
+    (opacity.clamp(0.35, 1.0) * mult).clamp(0.20, 1.0)
+}
+
+pub fn app_surface(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.96);
     let bg = if is_light(theme) {
-        Color::from_rgb(0.94, 0.95, 0.96)
+        Color::from_rgba(0.94, 0.95, 0.96, a)
     } else {
-        Color::from_rgb(0.106, 0.118, 0.125) // #1B1E20 Throne matte charcoal
+        Color::from_rgba(0.095, 0.106, 0.118, a) // Translucent Throne charcoal glass
     };
     container::Style {
         background: Some(Background::Color(bg)),
@@ -22,11 +27,12 @@ pub fn app_surface(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn toolbar_surface(theme: &Theme) -> container::Style {
+pub fn toolbar_surface(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.92);
     let (bg, border) = if is_light(theme) {
-        (Color::from_rgb(0.96, 0.97, 0.98), Color::from_rgb(0.80, 0.82, 0.85))
+        (Color::from_rgba(0.96, 0.97, 0.98, a), Color::from_rgba(0.75, 0.78, 0.82, 0.75))
     } else {
-        (Color::from_rgb(0.137, 0.149, 0.161), Color::from_rgb(0.220, 0.235, 0.251)) // #232629 / #383C40
+        (Color::from_rgba(0.130, 0.142, 0.156, a), Color::from_rgba(0.26, 0.28, 0.31, 0.70))
     };
     container::Style {
         background: Some(Background::Color(bg)),
@@ -39,28 +45,12 @@ pub fn toolbar_surface(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn table_surface(theme: &Theme) -> container::Style {
+pub fn table_surface(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.72);
     let (bg, border) = if is_light(theme) {
-        (Color::WHITE, Color::from_rgb(0.78, 0.80, 0.84))
+        (Color::from_rgba(1.0, 1.0, 1.0, a), Color::from_rgba(0.75, 0.78, 0.82, 0.75))
     } else {
-        (Color::from_rgb(0.082, 0.090, 0.098), Color::from_rgb(0.220, 0.235, 0.251)) // #151719
-    };
-    container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: 2.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn panel(theme: &Theme) -> container::Style {
-    let (bg, border) = if is_light(theme) {
-        (Color::WHITE, Color::from_rgb(0.78, 0.80, 0.84))
-    } else {
-        (Color::from_rgb(0.118, 0.129, 0.141), Color::from_rgb(0.220, 0.235, 0.251)) // #1E2124
+        (Color::from_rgba(0.075, 0.084, 0.094, a), Color::from_rgba(0.26, 0.28, 0.31, 0.65))
     };
     container::Style {
         background: Some(Background::Color(bg)),
@@ -73,11 +63,30 @@ pub fn panel(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn status_bar(theme: &Theme) -> container::Style {
+pub fn panel(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.82);
     let (bg, border) = if is_light(theme) {
-        (Color::from_rgb(0.93, 0.94, 0.96), Color::from_rgb(0.78, 0.80, 0.84))
+        (Color::from_rgba(1.0, 1.0, 1.0, a), Color::from_rgba(0.76, 0.79, 0.84, 0.75))
     } else {
-        (Color::from_rgb(0.122, 0.133, 0.145), Color::from_rgb(0.200, 0.215, 0.231))
+        (Color::from_rgba(0.112, 0.124, 0.138, a), Color::from_rgba(0.26, 0.28, 0.31, 0.65))
+    };
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn status_bar(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.92);
+    let (bg, border) = if is_light(theme) {
+        (Color::from_rgba(0.93, 0.94, 0.96, a), Color::from_rgba(0.76, 0.79, 0.84, 0.75))
+    } else {
+        (Color::from_rgba(0.114, 0.125, 0.138, a), Color::from_rgba(0.24, 0.26, 0.29, 0.65))
     };
     container::Style {
         background: Some(Background::Color(bg)),
@@ -90,11 +99,12 @@ pub fn status_bar(theme: &Theme) -> container::Style {
     }
 }
 
-pub fn table_header(theme: &Theme) -> container::Style {
+pub fn table_header(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.92);
     let (bg, border) = if is_light(theme) {
-        (Color::from_rgb(0.92, 0.93, 0.95), Color::from_rgb(0.78, 0.80, 0.84))
+        (Color::from_rgba(0.92, 0.93, 0.95, a), Color::from_rgba(0.76, 0.79, 0.84, 0.75))
     } else {
-        (Color::from_rgb(0.149, 0.165, 0.180), Color::from_rgb(0.235, 0.251, 0.270)) // #262A2E
+        (Color::from_rgba(0.145, 0.160, 0.178, a), Color::from_rgba(0.26, 0.28, 0.31, 0.65))
     };
     container::Style {
         background: Some(Background::Color(bg)),
@@ -108,11 +118,12 @@ pub fn table_header(theme: &Theme) -> container::Style {
 }
 
 /// Throne-style subscription info banner directly above the server table header.
-pub fn sub_info_bar(theme: &Theme) -> container::Style {
+pub fn sub_info_bar(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.88);
     let (bg, border) = if is_light(theme) {
-        (Color::from_rgb(0.95, 0.96, 0.98), Color::from_rgb(0.78, 0.80, 0.84))
+        (Color::from_rgba(0.95, 0.96, 0.98, a), Color::from_rgba(0.76, 0.79, 0.84, 0.75))
     } else {
-        (Color::from_rgb(0.125, 0.137, 0.149), Color::from_rgb(0.220, 0.235, 0.251)) // #202326
+        (Color::from_rgba(0.120, 0.132, 0.146, a), Color::from_rgba(0.26, 0.28, 0.31, 0.65))
     };
     container::Style {
         background: Some(Background::Color(bg)),
@@ -154,30 +165,38 @@ pub fn progress_fill(color: Color) -> container::Style {
     }
 }
 
-pub fn table_row(theme: &Theme, idx: usize, selected: bool, running_this: bool) -> container::Style {
+pub fn table_row(
+    theme: &Theme,
+    idx: usize,
+    selected: bool,
+    running_this: bool,
+    opacity: f32,
+) -> container::Style {
     let light = is_light(theme);
+    let a_row = clamp_alpha(opacity, 0.56);
+    let a_hi = clamp_alpha(opacity, 0.82);
     let bg = if running_this {
         if light {
-            Color::from_rgb(0.84, 0.95, 0.88)
+            Color::from_rgba(0.84, 0.95, 0.88, a_hi)
         } else {
-            Color::from_rgb(0.102, 0.215, 0.155) // subtle active green
+            Color::from_rgba(0.102, 0.245, 0.175, a_hi)
         }
     } else if selected {
         if light {
-            Color::from_rgb(0.82, 0.90, 0.98)
+            Color::from_rgba(0.82, 0.90, 0.98, a_hi)
         } else {
-            Color::from_rgb(0.145, 0.275, 0.410) // KDE Breeze Dark selection blue
+            Color::from_rgba(0.145, 0.295, 0.440, a_hi)
         }
     } else if idx % 2 == 0 {
         if light {
-            Color::WHITE
+            Color::from_rgba(1.0, 1.0, 1.0, a_row)
         } else {
-            Color::from_rgb(0.086, 0.094, 0.102)
+            Color::from_rgba(0.086, 0.094, 0.106, a_row)
         }
     } else if light {
-        Color::from_rgb(0.965, 0.970, 0.978)
+        Color::from_rgba(0.95, 0.96, 0.98, a_row)
     } else {
-        Color::from_rgb(0.102, 0.112, 0.122)
+        Color::from_rgba(0.115, 0.126, 0.140, a_row)
     };
 
     let border_color = if running_this {
@@ -185,9 +204,9 @@ pub fn table_row(theme: &Theme, idx: usize, selected: bool, running_this: bool) 
     } else if selected {
         Color::from_rgb(0.24, 0.56, 0.88)
     } else if light {
-        Color::from_rgb(0.90, 0.91, 0.93)
+        Color::from_rgba(0.85, 0.87, 0.90, 0.50)
     } else {
-        Color::from_rgb(0.145, 0.157, 0.173)
+        Color::from_rgba(0.20, 0.22, 0.25, 0.45)
     };
 
     container::Style {
@@ -201,18 +220,34 @@ pub fn table_row(theme: &Theme, idx: usize, selected: bool, running_this: bool) 
     }
 }
 
-pub fn terminal_box(theme: &Theme) -> container::Style {
+pub fn terminal_box(theme: &Theme, opacity: f32) -> container::Style {
+    let a = clamp_alpha(opacity, 0.76);
     let (bg, border) = if is_light(theme) {
-        (Color::from_rgb(0.97, 0.97, 0.98), Color::from_rgb(0.80, 0.82, 0.85))
+        (Color::from_rgba(0.97, 0.97, 0.98, a), Color::from_rgba(0.76, 0.79, 0.84, 0.75))
     } else {
-        (Color::from_rgb(0.075, 0.082, 0.090), Color::from_rgb(0.200, 0.215, 0.231))
+        (Color::from_rgba(0.068, 0.075, 0.084, a), Color::from_rgba(0.24, 0.26, 0.29, 0.65))
     };
     container::Style {
         background: Some(Background::Color(bg)),
         border: Border {
             color: border,
             width: 1.0,
-            radius: 2.0.into(),
+            radius: 3.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Compact pill badge for unlocked AI / streaming services (GPT, CLD, GEM, YT, NF, SPT, TT, GH).
+pub fn unlock_badge(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            color.r, color.g, color.b, 0.20,
+        ))),
+        border: Border {
+            color: Color::from_rgba(color.r, color.g, color.b, 0.75),
+            width: 1.0,
+            radius: 4.0.into(),
         },
         ..Default::default()
     }

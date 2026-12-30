@@ -70,77 +70,53 @@ pub enum TrayAction {
     Exit,
 }
 
-/// Generate a crisp 32x32 Throne-style crown RGBA icon for both the window taskbar icon
-/// and the OS system tray icon.
+const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+const ICON_32_RGBA: &[u8] = include_bytes!("../assets/icon_32.rgba");
+
+/// Returns the crisp 64x64 RGBA application icon (converted from the custom V2/Rust shield artwork).
+pub fn build_window_icon_rgba() -> Vec<u8> {
+    ICON_64_RGBA.to_vec()
+}
+
+/// Returns the 32x32 RGBA system tray icon based on the custom app icon, with a live
+/// bottom-right status dot when connected (green = Proxy, blue = TUN).
 pub fn build_app_icon_rgba(state: TrayIconState) -> Vec<u8> {
     const W: usize = 32;
     const H: usize = 32;
-    let mut buf = vec![0u8; W * H * 4];
+    let mut buf = ICON_32_RGBA.to_vec();
 
-    let (primary, shade, highlight): ([u8; 3], [u8; 3], [u8; 3]) = match state {
-        TrayIconState::Stopped => ([142, 150, 160], [92, 100, 110], [186, 194, 204]),
-        TrayIconState::ConnectedProxy => ([42, 212, 112], [24, 148, 76], [110, 240, 162]),
-        TrayIconState::ConnectedTun => ([56, 156, 255], [30, 104, 204], [122, 194, 255]),
+    let dot_color: Option<[u8; 3]> = match state {
+        TrayIconState::Stopped => None,
+        TrayIconState::ConnectedProxy => Some([42, 224, 114]),
+        TrayIconState::ConnectedTun => Some([56, 162, 255]),
     };
 
-    // Crown geometry in [0..32) x [0..32):
-    // 3 sharp peaks: left (x=4, y=9), center (x=16, y=5), right (x=27, y=9),
-    // two valleys at (x=10.5, y=18) and (x=21.5, y=18), solid base down to y=26.
-    for y in 0..H {
-        for x in 0..W {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-
-            if !(4.0..=28.0).contains(&fx) || !(5.0..=27.0).contains(&fy) {
-                continue;
+    if let Some(rgb) = dot_color {
+        let cx = 25.0f32;
+        let cy = 25.0f32;
+        let r_inner = 4.6f32;
+        let r_outer = 6.2f32;
+        for y in 18..H {
+            for x in 18..W {
+                let dx = (x as f32 + 0.5) - cx;
+                let dy = (y as f32 + 0.5) - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= r_outer {
+                    let idx = (y * W + x) * 4;
+                    if dist <= r_inner {
+                        buf[idx] = rgb[0];
+                        buf[idx + 1] = rgb[1];
+                        buf[idx + 2] = rgb[2];
+                        buf[idx + 3] = 255;
+                    } else {
+                        // Crisp dark ring around the status dot for high contrast
+                        buf[idx] = 16;
+                        buf[idx + 1] = 19;
+                        buf[idx + 2] = 24;
+                        buf[idx + 3] = 255;
+                    }
+                }
             }
-
-            // Left/right outer tapered edges (slightly narrower at base like Throne's crown)
-            let t_y = ((fy - 9.0) / 18.0).clamp(0.0, 1.0);
-            let left_edge = 3.5 + t_y * 2.3;
-            let right_edge = 28.5 - t_y * 2.3;
-            if fx < left_edge || fx > right_edge {
-                continue;
-            }
-
-            // Top silhouette y(x): piecewise-linear between the 3 peaks & 2 valleys
-            let top_y = if fx <= 10.5 {
-                // Left peak (4.0, 9.0) -> left valley (10.5, 17.5)
-                9.0 + ((fx - 4.0) / 6.5).clamp(0.0, 1.0) * 8.5
-            } else if fx <= 16.0 {
-                // Left valley (10.5, 17.5) -> center peak (16.0, 5.5)
-                17.5 - ((fx - 10.5) / 5.5).clamp(0.0, 1.0) * 12.0
-            } else if fx <= 21.5 {
-                // Center peak (16.0, 5.5) -> right valley (21.5, 17.5)
-                5.5 + ((fx - 16.0) / 5.5).clamp(0.0, 1.0) * 12.0
-            } else {
-                // Right valley (21.5, 17.5) -> right peak (28.0, 9.0)
-                17.5 - ((fx - 21.5) / 6.5).clamp(0.0, 1.0) * 8.5
-            };
-
-            if fy < top_y || fy > 26.5 {
-                continue;
-            }
-
-            // Subtle geometric shading: right facet slightly darker, base band slightly brighter
-            let rgb = if fy >= 23.2 {
-                highlight
-            } else if fx > 16.0 && fy < 23.2 {
-                shade
-            } else {
-                primary
-            };
-
-            // Soft anti-aliased edge on top & bottom boundaries
-            let alpha_top = (fy - top_y).clamp(0.0, 1.0);
-            let alpha_bot = (26.5 - fy).clamp(0.0, 1.0);
-            let alpha = (alpha_top.min(alpha_bot) * 255.0).round() as u8;
-
-            let idx = (y * W + x) * 4;
-            buf[idx] = rgb[0];
-            buf[idx + 1] = rgb[1];
-            buf[idx + 2] = rgb[2];
-            buf[idx + 3] = alpha;
         }
     }
 

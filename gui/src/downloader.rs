@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -359,4 +359,162 @@ pub async fn fetch_subscription_http(url: String, header: String) -> Result<Fetc
     let info = parse_subscription_headers(resp.headers());
     let body = resp.text().await.context("reading subscription body")?;
     Ok(FetchedSubscription { body, info })
+}
+
+#[derive(Debug, Clone)]
+pub struct ExitGeoInfo {
+    pub ip: String,
+    pub location: String,
+    pub isp: String,
+}
+
+#[derive(Deserialize)]
+struct IpApiResp {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    country: String,
+    #[serde(rename = "countryCode", default)]
+    country_code: String,
+    #[serde(default)]
+    city: String,
+    #[serde(default)]
+    isp: String,
+    #[serde(default)]
+    query: String,
+}
+
+fn proxy_http_client(http_port: u16, timeout_secs: u64) -> Result<reqwest::Client> {
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{http_port}"))
+        .context("configuring local HTTP proxy")?;
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .proxy(proxy)
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("building proxied HTTP client")
+}
+
+/// Lookup the active tunnel's exit IP, country, city, and ISP via the local HTTP/Mixed proxy.
+pub async fn fetch_exit_geoip(http_port: u16) -> Result<ExitGeoInfo> {
+    let client = proxy_http_client(http_port, 9)?;
+    let resp = client
+        .get("http://ip-api.com/json/?fields=status,country,countryCode,city,isp,query")
+        .send()
+        .await
+        .context("querying exit GeoIP")?;
+    if !resp.status().is_success() {
+        bail!("GeoIP returned HTTP {}", resp.status());
+    }
+    let data: IpApiResp = resp.json().await.context("parsing GeoIP JSON")?;
+    if data.status != "success" && data.query.is_empty() {
+        bail!("GeoIP lookup failed");
+    }
+    let location = match (
+        data.country_code.trim(),
+        data.country.trim(),
+        data.city.trim(),
+    ) {
+        (cc, country, city) if !cc.is_empty() && !country.is_empty() && !city.is_empty() => {
+            format!("{cc} • {country}, {city}")
+        }
+        (cc, country, _) if !cc.is_empty() && !country.is_empty() => {
+            format!("{cc} • {country}")
+        }
+        (_, country, _) if !country.is_empty() => country.to_string(),
+        _ => data.query.clone(),
+    };
+    Ok(ExitGeoInfo {
+        ip: data.query,
+        location,
+        isp: data.isp,
+    })
+}
+
+async fn probe_unlock(
+    client: &reqwest::Client,
+    url: &str,
+    strict_200: bool,
+    reject_body_substr: Option<&str>,
+) -> bool {
+    let Ok(resp) = client.get(url).send().await else {
+        return false;
+    };
+    let code = resp.status().as_u16();
+    let status_ok = if strict_200 {
+        code == 200 || code == 204
+    } else {
+        (200..403).contains(&code)
+    };
+    if !status_ok {
+        return false;
+    }
+    if let Some(bad) = reject_body_substr {
+        if let Ok(body) = resp.text().await {
+            if body.to_ascii_lowercase().contains(bad) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Probe AI & streaming unlock badges (`GPT`, `CLD`, `GEM`, `YT`, `NF`, `SPT`, `TT`, `GH`)
+/// concurrently through the active local proxy.
+pub async fn probe_service_unlocks(http_port: u16) -> Result<Vec<String>> {
+    let client = proxy_http_client(http_port, 6)?;
+    let (gpt, cld, gem, yt, nf, spt, tt, gh) = tokio::join!(
+        probe_unlock(&client, "https://chatgpt.com/", false, Some("unsupported_country")),
+        probe_unlock(&client, "https://claude.ai/", false, Some("app-unavailable-in-region")),
+        probe_unlock(&client, "https://gemini.google.com/", false, Some("isn't currently supported")),
+        probe_unlock(&client, "https://www.youtube.com/generate_204", true, None),
+        probe_unlock(&client, "https://www.netflix.com/title/80018499", true, None),
+        probe_unlock(&client, "https://open.spotify.com/", false, None),
+        probe_unlock(&client, "https://www.tiktok.com/", false, None),
+        probe_unlock(&client, "https://github.com/", true, None),
+    );
+    let mut out = Vec::new();
+    for (ok, tag) in [
+        (gpt, "GPT"),
+        (cld, "CLD"),
+        (gem, "GEM"),
+        (yt, "YT"),
+        (nf, "NF"),
+        (spt, "SPT"),
+        (tt, "TT"),
+        (gh, "GH"),
+    ] {
+        if ok {
+            out.push(tag.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Measure real download throughput (Mbps) through the active local proxy using Cloudflare's
+/// 5 MB speed endpoint (capped at ~6 seconds so slow links still finish promptly).
+pub async fn run_speed_test(http_port: u16) -> Result<f32> {
+    let client = proxy_http_client(http_port, 12)?;
+    let mut resp = client
+        .get("https://speed.cloudflare.com/__down?bytes=5000000")
+        .send()
+        .await
+        .context("starting speed test download")?;
+    if !resp.status().is_success() {
+        bail!("speed endpoint returned HTTP {}", resp.status());
+    }
+    let started = Instant::now();
+    let mut total_bytes: u64 = 0;
+    while let Some(chunk) = resp.chunk().await.context("reading speed test stream")? {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if started.elapsed() >= Duration::from_secs(6) {
+            break;
+        }
+    }
+    let secs = started.elapsed().as_secs_f64().max(0.05);
+    if total_bytes == 0 {
+        bail!("no bytes received");
+    }
+    let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+    Ok(mbps as f32)
 }
