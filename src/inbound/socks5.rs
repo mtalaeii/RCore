@@ -15,7 +15,7 @@ use crate::common::{BoxPacketConn, TargetAddr};
 use crate::config::AuthConfig;
 use crate::log::format_error_chain;
 use crate::router::Router;
-use crate::{log_debug, log_error, log_info};
+use crate::{log_error, log_info};
 
 const SOCKS5_VER: u8 = 0x05;
 const METHOD_NONE: u8 = 0x00;
@@ -116,7 +116,7 @@ async fn write_reply(s: &mut TcpStream, rep: u8, bind: SocketAddr) -> Result<()>
 
 pub async fn handle_client(
     mut stream: TcpStream,
-    _peer: SocketAddr,
+    peer: SocketAddr,
     router: Arc<Router>,
     auth: Option<AuthConfig>,
 ) -> Result<()> {
@@ -168,7 +168,7 @@ pub async fn handle_client(
     match req[1] {
         CMD_CONNECT => {
             let (tag, ob) = router.select(&target);
-            log_debug!("socks5", "CONNECT {target} -> [{tag}]");
+            log_info!("socks5", "{peer} -> {target} [{tag}]");
             let mut upstream = match ob.connect_tcp(&target).await {
                 Ok(s) => s,
                 Err(e) => {

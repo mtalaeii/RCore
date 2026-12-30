@@ -73,12 +73,13 @@ pub fn main() -> iced::Result {
     // window so KDE Plasma immediately shows our custom icon instead of the generic "W".
     window_fx::ensure_desktop_icon();
 
-    iced::application(App::new, App::update, App::view)
+    // Use `iced::daemon` so closing the window with X actually closes the Wayland/X11/Win32
+    // window cleanly while keeping the core & system tray icon running in the background.
+    iced::daemon(App::new, App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
         .theme(App::theme)
         .style(App::window_style)
-        .window(build_window_settings())
         .run()
 }
 
@@ -107,6 +108,7 @@ struct ConnectionEntry {
     outbound: String,
     app: String,
     src_port: Option<u16>,
+    from_socket: bool,
     hits: u32,
     last_seen: String,
     failed: bool,
@@ -202,7 +204,6 @@ struct App {
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
-    MainWindowId(Option<window::Id>),
     WindowOpened(window::Id),
     OpacityApplied(Option<String>),
     WindowCloseRequested(window::Id),
@@ -386,6 +387,8 @@ impl App {
             .unwrap_or_default();
         let initial_log_text = format_filtered_logs(&initial_logs, LogFilter::All);
 
+        let (main_id, open_window_task) = window::open(build_window_settings());
+
         let app = Self {
             state,
             runtime,
@@ -439,12 +442,12 @@ impl App {
             window_size: Size::new(1180.0, 760.0),
             running_profile_id: None,
             tray,
-            main_window_id: None,
+            main_window_id: Some(main_id),
             window_hidden: false,
         };
 
         let init_tasks = Task::batch([
-            window::oldest().map(Message::MainWindowId),
+            open_window_task.map(Message::WindowOpened),
             Task::perform(check_core_version(CoreEngine::Rcore, rcore_p), |(e, v)| {
                 Message::CoreVersionResult(e, v)
             }),
@@ -459,7 +462,7 @@ impl App {
         (app, init_tasks)
     }
 
-    fn title(&self) -> String {
+    fn title(&self, _id: window::Id) -> String {
         let prefix = if self.state.settings.system_tun {
             "[TUN] "
         } else {
@@ -471,7 +474,7 @@ impl App {
         )
     }
 
-    fn theme(&self) -> Theme {
+    fn theme(&self, _id: window::Id) -> Theme {
         match self.state.settings.theme {
             AppTheme::TokyoNight => Theme::Dark,
             AppTheme::Dark => Theme::Dark,
@@ -837,8 +840,23 @@ impl App {
                         }
                     }
                 }
+                // If a log line matches an earlier generic OS-socket row for the same source port,
+                // upgrade that row in place with the real target domain/IP & outbound tag.
+                if let Some(sp) = parsed.src_port {
+                    if let Some(pos) = self
+                        .connections
+                        .iter()
+                        .position(|c| c.from_socket && c.src_port == Some(sp))
+                    {
+                        let old = self.connections.remove(pos);
+                        if parsed.app.is_empty() && !old.app.is_empty() {
+                            parsed.app = old.app;
+                        }
+                    }
+                }
                 if let Some(pos) = self.connections.iter().position(|c| {
-                    c.destination == parsed.destination
+                    !c.from_socket
+                        && c.destination == parsed.destination
                         && c.protocol == parsed.protocol
                         && c.outbound == parsed.outbound
                         && (c.app == parsed.app || c.app.is_empty() || parsed.app.is_empty())
@@ -894,6 +912,47 @@ impl App {
                     if let Some(app) = self.port_app_cache.get(&sp) {
                         c.app = app.clone();
                     }
+                }
+            }
+        }
+
+        // Ensure every live active VPN app socket is visible in the Connections tab immediately
+        // (even before/without per-connection core logs, e.g., when log_level is warn/error or using xray).
+        let now_str = current_hms_utc();
+        for sock in snap.active_sockets {
+            let already_logged = self
+                .connections
+                .iter()
+                .any(|c| !c.from_socket && c.src_port == Some(sock.src_port));
+            if already_logged {
+                continue;
+            }
+            if let Some(existing) = self
+                .connections
+                .iter_mut()
+                .find(|c| c.from_socket && c.src_port == Some(sock.src_port))
+            {
+                existing.last_seen = now_str.clone();
+                if existing.app.is_empty() {
+                    existing.app = sock.app_name;
+                }
+            } else {
+                self.connections.insert(
+                    0,
+                    ConnectionEntry {
+                        destination: sock.destination,
+                        protocol: sock.protocol,
+                        outbound: sock.outbound,
+                        app: sock.app_name,
+                        src_port: Some(sock.src_port),
+                        from_socket: true,
+                        hits: 1,
+                        last_seen: now_str.clone(),
+                        failed: false,
+                    },
+                );
+                if self.connections.len() > 200 {
+                    self.connections.truncate(200);
                 }
             }
         }
@@ -978,14 +1037,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::MainWindowId(id) => {
-                if let Some(wid) = id {
-                    self.main_window_id = Some(wid);
-                    return window_fx::apply_window_opacity(wid, self.state.settings.window_opacity)
-                        .map(Message::OpacityApplied);
-                }
-                Task::none()
-            }
             Message::WindowOpened(id) => {
                 self.main_window_id = Some(id);
                 window_fx::apply_window_opacity(id, self.state.settings.window_opacity)
@@ -1002,12 +1053,13 @@ impl App {
                 Task::none()
             }
             Message::WindowCloseRequested(id) => {
-                self.main_window_id = Some(id);
                 if self.tray.is_some() {
                     self.open_menu = None;
                     self.context_menu = None;
                     self.window_hidden = true;
-                    window::set_mode(id, window::Mode::Hidden)
+                    self.main_window_id = None;
+                    window_fx::reset_window_opacity_state();
+                    window::close(id)
                 } else {
                     self.exit_completely()
                 }
@@ -1017,13 +1069,14 @@ impl App {
                 self.sync_logs_if_visible();
                 if let Some(id) = self.main_window_id {
                     Task::batch([
-                        window::set_mode(id, window::Mode::Windowed),
                         window::gain_focus(id),
                         window_fx::apply_window_opacity(id, self.state.settings.window_opacity)
                             .map(Message::OpacityApplied),
                     ])
                 } else {
-                    window::oldest().map(Message::MainWindowId)
+                    let (new_id, open_task) = window::open(build_window_settings());
+                    self.main_window_id = Some(new_id);
+                    open_task.map(Message::WindowOpened)
                 }
             }
             Message::HideToTray => {
@@ -1032,7 +1085,9 @@ impl App {
                 if let Some(id) = self.main_window_id {
                     if self.tray.is_some() {
                         self.window_hidden = true;
-                        return window::set_mode(id, window::Mode::Hidden);
+                        self.main_window_id = None;
+                        window_fx::reset_window_opacity_state();
+                        return window::close(id);
                     }
                 }
                 Task::none()
@@ -2162,7 +2217,7 @@ impl App {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, _id: window::Id) -> Element<'_, Message> {
         let bottom_portion = (self.bottom_panel_ratio * 1000.0).round().clamp(150.0, 780.0) as u16;
         let top_portion = 1000u16.saturating_sub(bottom_portion).max(150);
 
@@ -2225,39 +2280,53 @@ impl App {
         let tool_btn = |glyph: ToolbarGlyph, label: &'static str, menu: TopMenu| {
             let is_open = self.open_menu == Some(menu);
             button(
-                column![
-                    toolbar_icon(glyph, is_light),
-                    text(format!("{label} ▾")).size(11),
-                ]
-                .spacing(2)
-                .align_x(Alignment::Center),
+                container(
+                    column![
+                        toolbar_icon(glyph, is_light),
+                        text(format!("{label} ▾")).size(11),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
             )
             .width(Length::Fixed(76.0))
             .height(Length::Fixed(48.0))
-            .padding([4, 6])
+            .padding([4, 4])
             .style(move |t, s| theme::toolbar_button(t, s, is_open))
             .on_press(Message::ToggleTopMenu(menu))
         };
 
         let running = self.runtime.is_running();
         let power_btn = button(
-            column![
-                toolbar_icon(
-                    if running {
-                        ToolbarGlyph::Stop
-                    } else {
-                        ToolbarGlyph::Start
-                    },
-                    is_light
-                ),
-                text(if running { "Stop" } else { "Start" }).size(11),
-            ]
-            .spacing(2)
-            .align_x(Alignment::Center),
+            container(
+                column![
+                    toolbar_icon(
+                        if running {
+                            ToolbarGlyph::Stop
+                        } else {
+                            ToolbarGlyph::Start
+                        },
+                        is_light
+                    ),
+                    text(if running { "Stop" } else { "Start" }).size(11),
+                ]
+                .spacing(2)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
         )
         .width(Length::Fixed(76.0))
         .height(Length::Fixed(48.0))
-        .padding([4, 6])
+        .padding([4, 4])
         .style(move |t, s| theme::power_button(t, s, running))
         .on_press(Message::ToggleConnect);
 
@@ -4521,7 +4590,10 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
 
     let failed = trimmed.contains("[ERROR]") || trimmed.contains("failed:");
 
-    // Pattern 1: rcore log format: `... [tun/tcp] 172.19.0.1:123 -> 1.2.3.4:443 (host) [proxy]`
+    // Pattern 1: rcore log formats:
+    //   a) `[socks5] CONNECT example.com:443 -> [proxy]` or `[http] CONNECT example.com:443 -> [proxy]`
+    //   b) `[socks5] 127.0.0.1:52341 -> example.com:443 [proxy]`
+    //   c) `[tun/tcp] 172.19.0.1:123 -> 198.51.100.10:443 (example.com) [direct]`
     if let Some((lhs, rhs)) = trimmed.split_once("->") {
         let proto = ["tun/tcp", "tun/udp", "socks5", "http", "mixed", "dns"]
             .iter()
@@ -4529,18 +4601,40 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             .copied()
             .unwrap_or("tcp");
 
-        // Extract source port from the last `ip:port` token before `->` (for app matching)
-        let src_port = lhs
+        let lhs_trim = lhs.trim();
+        let rhs_trim = rhs.trim();
+
+        // Format (a): `... CONNECT <target> -> [<tag>]`
+        if let Some((_, connect_dst)) = lhs_trim.rsplit_once("CONNECT ") {
+            let destination = connect_dst.split_whitespace().next().unwrap_or("").trim();
+            if destination.is_empty() {
+                return None;
+            }
+            let outbound = extract_bracket_outbound(rhs_trim);
+            return Some(ConnectionEntry {
+                destination: destination.to_string(),
+                protocol: proto.to_string(),
+                outbound: outbound.to_string(),
+                app: String::new(),
+                src_port: None,
+                from_socket: false,
+                hits: 1,
+                last_seen: time_tok,
+                failed,
+            });
+        }
+
+        // Format (b)/(c): `<src_ip>:<src_port> -> <dst> [(domain)] [<tag>]`
+        let src_port = lhs_trim
             .split_whitespace()
             .last()
             .and_then(|tok| tok.rsplit_once(':'))
             .and_then(|(_, p)| p.parse::<u16>().ok());
 
-        let rhs = rhs.trim();
-        let rhs_clean = rhs.strip_prefix("CONNECT ").unwrap_or(rhs).trim();
+        let rhs_clean = rhs_trim.strip_prefix("CONNECT ").unwrap_or(rhs_trim).trim();
         let mut tokens = rhs_clean.split_whitespace();
         let raw_addr = tokens.next().unwrap_or("");
-        if raw_addr.is_empty() {
+        if raw_addr.is_empty() || raw_addr.starts_with('[') {
             return None;
         }
 
@@ -4559,21 +4653,7 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             }
         }
 
-        let outbound = if rhs_clean.contains("[direct]") {
-            "direct"
-        } else if rhs_clean.contains("[block]") || rhs_clean.contains("[reject]") {
-            "block"
-        } else if rhs_clean.contains("[proxy]") {
-            "proxy"
-        } else if let Some(bstart) = rhs_clean.rfind('[') {
-            rhs_clean[bstart + 1..]
-                .split(']')
-                .next()
-                .filter(|s| !s.is_empty() && s.len() <= 20)
-                .unwrap_or("proxy")
-        } else {
-            "proxy"
-        };
+        let outbound = extract_bracket_outbound(rhs_clean);
 
         return Some(ConnectionEntry {
             destination,
@@ -4581,6 +4661,7 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             outbound: outbound.to_string(),
             app: String::new(),
             src_port,
+            from_socket: false,
             hits: 1,
             last_seen: time_tok,
             failed,
@@ -4593,13 +4674,7 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
         if dest.is_empty() {
             return None;
         }
-        let outbound = if trimmed.contains("[direct]") {
-            "direct"
-        } else if trimmed.contains("[block]") {
-            "block"
-        } else {
-            "proxy"
-        };
+        let outbound = extract_bracket_outbound(trimmed);
         let proto = if trimmed.contains("udp") { "udp" } else { "tcp" };
         return Some(ConnectionEntry {
             destination: dest,
@@ -4607,6 +4682,7 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             outbound: outbound.to_string(),
             app: String::new(),
             src_port: None,
+            from_socket: false,
             hits: 1,
             last_seen: time_tok,
             failed,
@@ -4614,6 +4690,33 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
     }
 
     None
+}
+
+fn extract_bracket_outbound(s: &str) -> &str {
+    if s.contains("[direct]") {
+        "direct"
+    } else if s.contains("[block]") || s.contains("[reject]") {
+        "block"
+    } else if s.contains("[proxy]") {
+        "proxy"
+    } else if let Some(bstart) = s.rfind('[') {
+        s[bstart + 1..]
+            .split(']')
+            .next()
+            .filter(|x| !x.is_empty() && x.len() <= 20)
+            .unwrap_or("proxy")
+    } else {
+        "proxy"
+    }
+}
+
+fn current_hms_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        % 86_400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
 #[cfg(target_os = "linux")]

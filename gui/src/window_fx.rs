@@ -101,6 +101,12 @@ pub fn ensure_desktop_icon() {
     }
 }
 
+/// Release cached native Wayland opacity modifier objects cleanly before closing the window.
+pub fn reset_window_opacity_state() {
+    #[cfg(target_os = "linux")]
+    linux_impl::reset_wayland_state();
+}
+
 /// Apply native compositor window opacity (`0.45..=1.0`) to the Iced window.
 pub fn apply_window_opacity(id: window::Id, opacity: f32) -> Task<Option<String>> {
     let clamped = opacity.clamp(0.45, 1.0);
@@ -324,6 +330,40 @@ mod linux_impl {
 
     static WL_API: OnceLock<Option<WlApi>> = OnceLock::new();
     static WAYLAND_ALPHA: OnceLock<Mutex<Option<WaylandAlphaState>>> = OnceLock::new();
+
+    pub fn reset_wayland_state() {
+        let Some(wl) = get_wl_api() else {
+            return;
+        };
+        let Some(lock) = WAYLAND_ALPHA.get() else {
+            return;
+        };
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        if let Some(old) = guard.take() {
+            unsafe {
+                let mut dummy = [WlArgument { u: 0 }];
+                (wl.proxy_marshal_array_flags)(
+                    old.alpha_surface as *mut c_void,
+                    0, // destroy
+                    ptr::null(),
+                    1,
+                    1, // WL_MARSHAL_FLAG_DESTROY
+                    dummy.as_mut_ptr(),
+                );
+                (wl.proxy_marshal_array_flags)(
+                    old.manager as *mut c_void,
+                    0, // destroy
+                    ptr::null(),
+                    1,
+                    1, // WL_MARSHAL_FLAG_DESTROY
+                    dummy.as_mut_ptr(),
+                );
+                (wl.display_flush)(old.display_ptr as *mut c_void);
+            }
+        }
+    }
 
     unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &'static [u8]) -> Option<T> {
         let p = libc::dlsym(lib, name.as_ptr().cast());

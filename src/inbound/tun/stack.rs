@@ -32,7 +32,7 @@ use crate::config::DnsConfig;
 use crate::inbound::tun::dns::{DnsProxy, IpDomainMap};
 use crate::log::format_error_chain;
 use crate::router::Router;
-use crate::{log_debug, log_error, log_warn};
+use crate::{log_error, log_info, log_warn};
 
 type Tuple4 = (IpAddr, u16, IpAddr, u16);
 
@@ -587,7 +587,7 @@ async fn handle_inbound_packet(
                                 .as_deref()
                                 .map(|d| format!(" ({d})"))
                                 .unwrap_or_default();
-                            log_debug!("tun/tcp", "{src_ip}:{src_port} -> {target}{dom_label} [{tag}]");
+                            log_info!("tun/tcp", "{src_ip}:{src_port} -> {target}{dom_label} [{tag}]");
                             let upstream = match tokio::time::timeout(
                                 TCP_CONNECT_TIMEOUT,
                                 ob.connect_tcp(&target),
@@ -752,7 +752,7 @@ async fn handle_inbound_packet(
                         .as_deref()
                         .map(|d| format!(" ({d})"))
                         .unwrap_or_default();
-                    log_debug!("tun/udp", "{src_ip}:{src_port} -> {target}{dom_label} [{tag}]");
+                    log_info!("tun/udp", "{src_ip}:{src_port} -> {target}{dom_label} [{tag}]");
                     match tokio::time::timeout(UDP_CONNECT_TIMEOUT, ob.connect_udp(&target)).await {
                         Ok(Ok(conn)) => {
                             let up = async {

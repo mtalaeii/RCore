@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 const MAX_ACTIVE_APPS: usize = 32;
 const MAX_PORT_MAP: usize = 256;
+const MAX_LIVE_SOCKETS: usize = 128;
 
 #[derive(Debug, Clone)]
 pub struct AppVpnUsage {
@@ -15,10 +16,20 @@ pub struct AppVpnUsage {
     pub connections: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveSocketConn {
+    pub app_name: String,
+    pub protocol: String,
+    pub destination: String,
+    pub outbound: String,
+    pub src_port: u16,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct VpnAppSnapshot {
     pub active_apps: Vec<AppVpnUsage>,
     pub port_to_app: HashMap<u16, String>,
+    pub active_sockets: Vec<LiveSocketConn>,
 }
 
 /// Scan currently active OS sockets routing through our local proxy ports or TUN interface.
@@ -47,6 +58,14 @@ pub fn scan_vpn_apps(
 mod linux_impl {
     use super::*;
     use std::fs;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    struct SocketMeta {
+        local_port: u16,
+        protocol: &'static str,
+        destination: String,
+        outbound: &'static str,
+    }
 
     fn ipv4_hex(octets: [u8; 4]) -> String {
         format!("{:08X}", u32::from_ne_bytes(octets))
@@ -59,6 +78,23 @@ mod linux_impl {
             out.push_str(&format!("{w:08X}"));
         }
         out
+    }
+
+    fn decode_proc_ipv4(hex: &str) -> Option<Ipv4Addr> {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        Some(Ipv4Addr::from(v.to_ne_bytes()))
+    }
+
+    fn decode_proc_ipv6(hex: &str) -> Option<Ipv6Addr> {
+        if hex.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for i in 0..4 {
+            let w = u32::from_str_radix(&hex[i * 8..(i + 1) * 8], 16).ok()?;
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        Some(Ipv6Addr::from(bytes))
     }
 
     fn parse_addr_port(tok: &str) -> Option<(&str, u16)> {
@@ -74,7 +110,7 @@ mod linux_impl {
         socks_port: u16,
         http_port: u16,
         tun_active: bool,
-        out: &mut HashMap<u64, u16>,
+        out: &mut HashMap<u64, SocketMeta>,
     ) {
         let Ok(text) = fs::read_to_string(path) else {
             return;
@@ -135,11 +171,45 @@ mod linux_impl {
                     local_ip.eq_ignore_ascii_case(&tun4)
                 };
 
-            if is_proxy_client || is_tun_client {
-                out.insert(inode, local_port);
-                if out.len() >= MAX_PORT_MAP {
-                    break;
-                }
+            if is_proxy_client {
+                let proto = if rem_port == socks_port {
+                    "socks5"
+                } else {
+                    "http"
+                };
+                out.insert(
+                    inode,
+                    SocketMeta {
+                        local_port,
+                        protocol: proto,
+                        destination: format!("127.0.0.1:{rem_port} (src :{local_port})"),
+                        outbound: "proxy",
+                    },
+                );
+            } else if is_tun_client {
+                let proto = if is_tcp { "tun/tcp" } else { "tun/udp" };
+                let dst = if is_v6 {
+                    decode_proc_ipv6(rem_ip)
+                        .map(|ip| format!("[{ip}]:{rem_port}"))
+                        .unwrap_or_else(|| format!("ipv6:{rem_port}"))
+                } else {
+                    decode_proc_ipv4(rem_ip)
+                        .map(|ip| format!("{ip}:{rem_port}"))
+                        .unwrap_or_else(|| format!("ipv4:{rem_port}"))
+                };
+                out.insert(
+                    inode,
+                    SocketMeta {
+                        local_port,
+                        protocol: proto,
+                        destination: dst,
+                        outbound: "tun",
+                    },
+                );
+            }
+
+            if out.len() >= MAX_PORT_MAP {
+                break;
             }
         }
     }
@@ -150,7 +220,7 @@ mod linux_impl {
         tun_active: bool,
         core_pid: Option<u32>,
     ) -> VpnAppSnapshot {
-        let mut target_inodes: HashMap<u64, u16> = HashMap::new();
+        let mut target_inodes: HashMap<u64, SocketMeta> = HashMap::new();
         collect_matching_inodes(
             "/proc/net/tcp",
             true,
@@ -197,6 +267,7 @@ mod linux_impl {
         let self_pid = std::process::id();
         let mut app_counts: HashMap<String, usize> = HashMap::new();
         let mut port_to_app: HashMap<u16, String> = HashMap::new();
+        let mut active_sockets: Vec<LiveSocketConn> = Vec::new();
         let mut remaining = target_inodes.len();
 
         let Ok(proc_dir) = fs::read_dir("/proc") else {
@@ -237,18 +308,29 @@ mod linux_impl {
                 let Ok(inode) = inner.parse::<u64>() else {
                     continue;
                 };
-                if let Some(local_port) = target_inodes.remove(&inode) {
+                if let Some(meta) = target_inodes.remove(&inode) {
                     remaining = remaining.saturating_sub(1);
-                    let app = comm_cache.get_or_insert_with(|| {
-                        fs::read_to_string(entry.path().join("comm"))
-                            .map(|c| c.trim().to_string())
-                            .ok()
-                            .filter(|c| !c.is_empty())
-                            .unwrap_or_else(|| format!("pid:{pid}"))
-                    });
+                    let app = comm_cache
+                        .get_or_insert_with(|| {
+                            fs::read_to_string(entry.path().join("comm"))
+                                .map(|c| c.trim().to_string())
+                                .ok()
+                                .filter(|c| !c.is_empty())
+                                .unwrap_or_else(|| format!("pid:{pid}"))
+                        })
+                        .clone();
                     *app_counts.entry(app.clone()).or_insert(0) += 1;
                     if port_to_app.len() < MAX_PORT_MAP {
-                        port_to_app.insert(local_port, app.clone());
+                        port_to_app.insert(meta.local_port, app.clone());
+                    }
+                    if active_sockets.len() < MAX_LIVE_SOCKETS {
+                        active_sockets.push(LiveSocketConn {
+                            app_name: app,
+                            protocol: meta.protocol.to_string(),
+                            destination: meta.destination,
+                            outbound: meta.outbound.to_string(),
+                            src_port: meta.local_port,
+                        });
                     }
                     if remaining == 0 {
                         break;
@@ -274,6 +356,7 @@ mod linux_impl {
         VpnAppSnapshot {
             active_apps,
             port_to_app,
+            active_sockets,
         }
     }
 }
@@ -366,6 +449,7 @@ mod windows_impl {
             let mut pid_names: HashMap<u32, String> = HashMap::new();
             let mut app_counts: HashMap<String, usize> = HashMap::new();
             let mut port_to_app: HashMap<u16, String> = HashMap::new();
+            let mut active_sockets: Vec<LiveSocketConn> = Vec::new();
 
             for row in rows {
                 if row.dwState != MIB_TCP_STATE_ESTAB && row.dwState != MIB_TCP_STATE_SYN_SENT {
@@ -393,7 +477,35 @@ mod windows_impl {
                     .clone();
                 *app_counts.entry(app.clone()).or_insert(0) += 1;
                 if port_to_app.len() < MAX_PORT_MAP {
-                    port_to_app.insert(local_port, app);
+                    port_to_app.insert(local_port, app.clone());
+                }
+                if active_sockets.len() < MAX_LIVE_SOCKETS {
+                    let (protocol, destination, outbound) = if is_proxy {
+                        let proto = if rem_port == socks_port {
+                            "socks5"
+                        } else {
+                            "http"
+                        };
+                        (
+                            proto.to_string(),
+                            format!("127.0.0.1:{rem_port} (src :{local_port})"),
+                            "proxy".to_string(),
+                        )
+                    } else {
+                        let ip = std::net::Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                        (
+                            "tun/tcp".to_string(),
+                            format!("{ip}:{rem_port}"),
+                            "tun".to_string(),
+                        )
+                    };
+                    active_sockets.push(LiveSocketConn {
+                        app_name: app,
+                        protocol,
+                        destination,
+                        outbound,
+                        src_port: local_port,
+                    });
                 }
             }
 
@@ -414,6 +526,7 @@ mod windows_impl {
             VpnAppSnapshot {
                 active_apps,
                 port_to_app,
+                active_sockets,
             }
         }
     }
