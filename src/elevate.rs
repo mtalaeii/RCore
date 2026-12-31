@@ -44,14 +44,27 @@ pub fn attach_elevated_session(log_pipe: &str, ctl_pipe: Option<&str>, force_col
     platform::attach_elevated_session(log_pipe, ctl_pipe, force_color);
 }
 
-/// Ensure the process has privileges required to create a TUN interface and
-/// configure system routes.
+/// Ensure the process has privileges required for TUN mode and/or GeoShield OS sync.
 ///
-/// - Returns `Ok(None)` if the process is ALREADY elevated (continue running normally).
+/// - Returns `Ok(None)` if the process is ALREADY sufficiently privileged (continue running normally).
 /// - Returns `Ok(Some(exit_code))` if an elevated child process was spawned and
 ///   finished (caller should exit with `exit_code`).
+pub fn ensure_privileges(needs_tun: bool, needs_geoshield: bool) -> Result<Option<i32>> {
+    if !needs_tun && !needs_geoshield {
+        return Ok(None);
+    }
+    let reason = match (needs_tun, needs_geoshield) {
+        (true, true) => "TUN + GeoShield",
+        (true, false) => "TUN mode",
+        (false, true) => "GeoShield (OS timezone/browser shield)",
+        (false, false) => unreachable!(),
+    };
+    platform::ensure_privileges(needs_tun, needs_geoshield, reason)
+}
+
+#[allow(dead_code)]
 pub fn ensure_tun_privileges() -> Result<Option<i32>> {
-    platform::ensure_tun_privileges()
+    ensure_privileges(true, false)
 }
 
 /// POSIX-safe single-quote escaping so inline JSON strings (`-c '{...}'`)
@@ -174,31 +187,46 @@ mod platform {
         Ok(Some(status.code().unwrap_or(1)))
     }
 
-    /// Returns `true` if the current process already has effective `CAP_NET_ADMIN`
-    /// (e.g., granted once via `setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep`).
-    fn has_cap_net_admin() -> bool {
+    /// Read effective Linux capabilities bitmask from `/proc/self/status`.
+    fn effective_caps() -> u64 {
         let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
-            return false;
+            return 0;
         };
         for line in status.lines() {
             if let Some(hex_str) = line.strip_prefix("CapEff:") {
                 if let Ok(caps) = u64::from_str_radix(hex_str.trim(), 16) {
-                    // Linux CAP_NET_ADMIN = bit 12
-                    return (caps & (1u64 << 12)) != 0;
+                    return caps;
                 }
             }
         }
-        false
+        0
+    }
+
+    /// Returns `true` if effective capabilities include `CAP_NET_ADMIN` (bit 12).
+    fn has_cap_net_admin() -> bool {
+        (effective_caps() & (1u64 << 12)) != 0
+    }
+
+    /// Returns `true` if effective capabilities include `CAP_DAC_OVERRIDE` (bit 1),
+    /// allowing `/etc/localtime`, `/etc/timezone`, `/etc/opt/*/policies/...`, and `/run` writes.
+    fn has_cap_dac_override() -> bool {
+        (effective_caps() & (1u64 << 1)) != 0
     }
 
     pub fn attach_elevated_session(_log_pipe: &str, _ctl_pipe: Option<&str>, _force_color: bool) {}
 
-    pub fn ensure_tun_privileges() -> Result<Option<i32>> {
-        if unsafe { libc::geteuid() } == 0 || has_cap_net_admin() {
+    pub fn ensure_privileges(
+        needs_tun: bool,
+        needs_geoshield: bool,
+        reason: &str,
+    ) -> Result<Option<i32>> {
+        let tun_ok = !needs_tun || has_cap_net_admin();
+        let gs_ok = !needs_geoshield || has_cap_dac_override();
+        if unsafe { libc::geteuid() } == 0 || (tun_ok && gs_ok) {
             return Ok(None);
         }
         if std::env::var_os("RCORE_ELEVATED").is_some() {
-            bail!("TUN mode requires root privileges (CAP_NET_ADMIN), but elevation did not yield UID 0");
+            bail!("{reason} requires root privileges, but elevation did not yield UID 0");
         }
 
         let exe = std::env::current_exe().context("resolving current rcore executable path")?;
@@ -217,13 +245,16 @@ mod platform {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if cached {
-                log_info!("core/elevate", "TUN mode requires root privileges — elevating via sudo");
+                log_info!(
+                    "core/elevate",
+                    "{reason} requires root privileges — elevating via sudo"
+                );
                 return run_via_sudo(&sudo, &exe, &args);
             }
 
             if !has_tty {
                 bail!(
-                    "TUN mode requires CAP_NET_ADMIN or root privileges, and no interactive terminal is available (grant capabilities once via `sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep {}`, or run with pkexec/sudo)",
+                    "{reason} requires CAP_NET_ADMIN/CAP_DAC_OVERRIDE or root privileges, and no interactive terminal is available (grant capabilities once via `sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep {}`, or run with pkexec/sudo)",
                     exe.display()
                 );
             }
@@ -234,7 +265,7 @@ mod platform {
             //    and we immediately fall back to `su` (root password).
             log_info!(
                 "core/elevate",
-                "TUN mode requires root privileges — trying sudo (enter your password)..."
+                "{reason} requires root privileges — trying sudo (enter your password)..."
             );
             let v_status = Command::new(&sudo)
                 .arg("-v")
@@ -259,13 +290,13 @@ mod platform {
             }
         } else if !has_tty {
             bail!(
-                "TUN mode requires CAP_NET_ADMIN or root privileges, and no interactive terminal is available (grant capabilities once via `setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep {}`)",
+                "{reason} requires CAP_NET_ADMIN/CAP_DAC_OVERRIDE or root privileges, and no interactive terminal is available (grant capabilities once via `setcap cap_net_admin,cap_net_bind_service,cap_net_raw,cap_dac_override=ep {}`)",
                 exe.display()
             );
         } else {
             log_info!(
                 "core/elevate",
-                "TUN mode requires root privileges ('sudo' not installed) — requesting root password via 'su'"
+                "{reason} requires root privileges ('sudo' not installed) — requesting root password via 'su'"
             );
         }
 
@@ -274,7 +305,7 @@ mod platform {
         }
 
         bail!(
-            "TUN mode requires root privileges, and neither 'sudo' nor 'su' was found in PATH (re-run as root or grant CAP_NET_ADMIN)"
+            "{reason} requires root privileges, and neither 'sudo' nor 'su' was found in PATH (re-run as root or grant capabilities)"
         );
     }
 }
@@ -557,7 +588,11 @@ mod platform {
         })
     }
 
-    pub fn ensure_tun_privileges() -> Result<Option<i32>> {
+    pub fn ensure_privileges(
+        _needs_tun: bool,
+        _needs_geoshield: bool,
+        reason: &str,
+    ) -> Result<Option<i32>> {
         if is_admin() {
             return Ok(None);
         }
@@ -565,7 +600,7 @@ mod platform {
         if std::env::var_os("RCORE_ELEVATED").is_some()
             || raw_args.iter().any(|a| a == "--elevate-log-pipe")
         {
-            bail!("TUN mode requires Windows Administrator privileges, but elevation did not succeed");
+            bail!("{reason} requires Windows Administrator privileges, but elevation did not succeed");
         }
 
         let exe = std::env::current_exe().context("resolving current rcore.exe path")?;
@@ -673,7 +708,7 @@ mod platform {
 
         log_info!(
             "core/elevate",
-            "TUN mode requires Administrator privileges — requesting Windows UAC elevation..."
+            "{reason} requires Administrator privileges — requesting Windows UAC elevation..."
         );
 
         let verb_w = to_wide_null(OsStr::new("runas"));
@@ -712,7 +747,7 @@ mod platform {
                 CloseHandle(ctl_pipe);
             }
             if err == ERROR_CANCELLED {
-                bail!("Windows UAC Administrator prompt was cancelled by user (TUN requires Administrator privileges)");
+                bail!("Windows UAC Administrator prompt was cancelled by user ({reason} requires Administrator privileges)");
             }
             return Err(std::io::Error::from_raw_os_error(err as i32))
                 .context("ShellExecuteExW(runas) failed to request Administrator privileges");
@@ -846,7 +881,11 @@ mod platform {
 
     pub fn attach_elevated_session(_log_pipe: &str, _ctl_pipe: Option<&str>, _force_color: bool) {}
 
-    pub fn ensure_tun_privileges() -> Result<Option<i32>> {
+    pub fn ensure_privileges(
+        _needs_tun: bool,
+        _needs_geoshield: bool,
+        _reason: &str,
+    ) -> Result<Option<i32>> {
         Ok(None)
     }
 }

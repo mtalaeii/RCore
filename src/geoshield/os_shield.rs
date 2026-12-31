@@ -107,6 +107,10 @@ fn load_snapshot() -> Option<SystemStateSnapshot> {
     serde_json::from_str(&text).ok()
 }
 
+pub fn has_active_snapshot() -> bool {
+    snapshot_file_path().is_file()
+}
+
 fn remove_snapshot_file() {
     let _ = std::fs::remove_file(snapshot_file_path());
 }

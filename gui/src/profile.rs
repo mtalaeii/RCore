@@ -259,13 +259,23 @@ pub struct GuiSettings {
     #[serde(default = "default_true")]
     pub geoshield_sync_locale: bool,
     #[serde(default = "default_true")]
+    pub geoshield_spoof_location: bool,
+    #[serde(default = "default_true")]
     pub geoshield_webrtc: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_webrtc_strict: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_doh: bool,
     #[serde(default = "default_true")]
     pub geoshield_block_ipv6: bool,
     #[serde(default = "default_true")]
     pub geoshield_kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_bridge_enabled: bool,
     #[serde(default = "default_geoshield_port")]
     pub geoshield_bridge_port: u16,
+    #[serde(default = "default_geoshield_poll")]
+    pub geoshield_poll_secs: u64,
 }
 
 fn default_true() -> bool {
@@ -273,6 +283,125 @@ fn default_true() -> bool {
 }
 fn default_geoshield_port() -> u16 {
     47821
+}
+fn default_geoshield_poll() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeoShieldPresetChoice {
+    pub id: &'static str,
+    pub label: &'static str,
+}
+
+impl fmt::Display for GeoShieldPresetChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label)
+    }
+}
+
+pub const GEOSHIELD_PRESET_CHOICES: &[GeoShieldPresetChoice] = &[
+    GeoShieldPresetChoice { id: "", label: "Auto — Sync to Exit VPN IP" },
+    // Europe
+    GeoShieldPresetChoice { id: "de-fra", label: "Germany — Frankfurt (de-fra)" },
+    GeoShieldPresetChoice { id: "de-ber", label: "Germany — Berlin (de-ber)" },
+    GeoShieldPresetChoice { id: "de-muc", label: "Germany — Munich (de-muc)" },
+    GeoShieldPresetChoice { id: "nl-ams", label: "Netherlands — Amsterdam (nl-ams)" },
+    GeoShieldPresetChoice { id: "ch-zrh", label: "Switzerland — Zurich (ch-zrh)" },
+    GeoShieldPresetChoice { id: "ch-gva", label: "Switzerland — Geneva (ch-gva)" },
+    GeoShieldPresetChoice { id: "gb-lon", label: "United Kingdom — London (gb-lon)" },
+    GeoShieldPresetChoice { id: "gb-man", label: "United Kingdom — Manchester (gb-man)" },
+    GeoShieldPresetChoice { id: "fr-par", label: "France — Paris (fr-par)" },
+    GeoShieldPresetChoice { id: "se-sto", label: "Sweden — Stockholm (se-sto)" },
+    GeoShieldPresetChoice { id: "fi-hel", label: "Finland — Helsinki (fi-hel)" },
+    GeoShieldPresetChoice { id: "no-osl", label: "Norway — Oslo (no-osl)" },
+    GeoShieldPresetChoice { id: "dk-cph", label: "Denmark — Copenhagen (dk-cph)" },
+    GeoShieldPresetChoice { id: "at-vie", label: "Austria — Vienna (at-vie)" },
+    GeoShieldPresetChoice { id: "be-bru", label: "Belgium — Brussels (be-bru)" },
+    GeoShieldPresetChoice { id: "ie-dub", label: "Ireland — Dublin (ie-dub)" },
+    GeoShieldPresetChoice { id: "is-rek", label: "Iceland — Reykjavik (is-rek)" },
+    GeoShieldPresetChoice { id: "es-mad", label: "Spain — Madrid (es-mad)" },
+    GeoShieldPresetChoice { id: "pt-lis", label: "Portugal — Lisbon (pt-lis)" },
+    GeoShieldPresetChoice { id: "it-mil", label: "Italy — Milan (it-mil)" },
+    GeoShieldPresetChoice { id: "cz-prg", label: "Czechia — Prague (cz-prg)" },
+    GeoShieldPresetChoice { id: "pl-waw", label: "Poland — Warsaw (pl-waw)" },
+    GeoShieldPresetChoice { id: "ro-buh", label: "Romania — Bucharest (ro-buh)" },
+    GeoShieldPresetChoice { id: "gr-ath", label: "Greece — Athens (gr-ath)" },
+    GeoShieldPresetChoice { id: "bg-sof", label: "Bulgaria — Sofia (bg-sof)" },
+    GeoShieldPresetChoice { id: "ua-iev", label: "Ukraine — Kyiv (ua-iev)" },
+    GeoShieldPresetChoice { id: "tr-ist", label: "Turkey — Istanbul (tr-ist)" },
+    // North America
+    GeoShieldPresetChoice { id: "us-nyc", label: "United States — New York (us-nyc)" },
+    GeoShieldPresetChoice { id: "us-lax", label: "United States — Los Angeles (us-lax)" },
+    GeoShieldPresetChoice { id: "us-chi", label: "United States — Chicago (us-chi)" },
+    GeoShieldPresetChoice { id: "us-mia", label: "United States — Miami (us-mia)" },
+    GeoShieldPresetChoice { id: "us-den", label: "United States — Denver (us-den)" },
+    GeoShieldPresetChoice { id: "us-dal", label: "United States — Dallas (us-dal)" },
+    GeoShieldPresetChoice { id: "us-sea", label: "United States — Seattle (us-sea)" },
+    GeoShieldPresetChoice { id: "us-sjc", label: "United States — San Jose (us-sjc)" },
+    GeoShieldPresetChoice { id: "ca-tor", label: "Canada — Toronto (ca-tor)" },
+    GeoShieldPresetChoice { id: "ca-mtl", label: "Canada — Montreal (ca-mtl)" },
+    GeoShieldPresetChoice { id: "ca-van", label: "Canada — Vancouver (ca-van)" },
+    GeoShieldPresetChoice { id: "mx-mex", label: "Mexico — Mexico City (mx-mex)" },
+    // Middle East & Africa
+    GeoShieldPresetChoice { id: "ae-dxb", label: "United Arab Emirates — Dubai (ae-dxb)" },
+    GeoShieldPresetChoice { id: "il-tlv", label: "Israel — Tel Aviv (il-tlv)" },
+    GeoShieldPresetChoice { id: "qa-doh", label: "Qatar — Doha (qa-doh)" },
+    GeoShieldPresetChoice { id: "za-jnb", label: "South Africa — Johannesburg (za-jnb)" },
+    // Asia-Pacific
+    GeoShieldPresetChoice { id: "sg-sin", label: "Singapore — Singapore (sg-sin)" },
+    GeoShieldPresetChoice { id: "jp-tyo", label: "Japan — Tokyo (jp-tyo)" },
+    GeoShieldPresetChoice { id: "kr-sel", label: "South Korea — Seoul (kr-sel)" },
+    GeoShieldPresetChoice { id: "hk-hkg", label: "Hong Kong — Hong Kong (hk-hkg)" },
+    GeoShieldPresetChoice { id: "tw-tpe", label: "Taiwan — Taipei (tw-tpe)" },
+    GeoShieldPresetChoice { id: "th-bkk", label: "Thailand — Bangkok (th-bkk)" },
+    GeoShieldPresetChoice { id: "my-kul", label: "Malaysia — Kuala Lumpur (my-kul)" },
+    GeoShieldPresetChoice { id: "id-jkt", label: "Indonesia — Jakarta (id-jkt)" },
+    GeoShieldPresetChoice { id: "in-mum", label: "India — Mumbai (in-mum)" },
+    GeoShieldPresetChoice { id: "au-syd", label: "Australia — Sydney (au-syd)" },
+    GeoShieldPresetChoice { id: "au-mel", label: "Australia — Melbourne (au-mel)" },
+    GeoShieldPresetChoice { id: "nz-akl", label: "New Zealand — Auckland (nz-akl)" },
+    // South America
+    GeoShieldPresetChoice { id: "br-sao", label: "Brazil — Sao Paulo (br-sao)" },
+    GeoShieldPresetChoice { id: "ar-bue", label: "Argentina — Buenos Aires (ar-bue)" },
+    GeoShieldPresetChoice { id: "cl-scl", label: "Chile — Santiago (cl-scl)" },
+    GeoShieldPresetChoice { id: "co-bog", label: "Colombia — Bogota (co-bog)" },
+];
+
+pub fn find_geoshield_preset_choice(id: &str) -> GeoShieldPresetChoice {
+    let trimmed = id.trim();
+    GEOSHIELD_PRESET_CHOICES
+        .iter()
+        .copied()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+        .unwrap_or(GEOSHIELD_PRESET_CHOICES[0])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeoShieldPollChoice {
+    pub secs: u64,
+    pub label: &'static str,
+}
+
+impl fmt::Display for GeoShieldPollChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label)
+    }
+}
+
+pub const GEOSHIELD_POLL_CHOICES: &[GeoShieldPollChoice] = &[
+    GeoShieldPollChoice { secs: 30, label: "30 sec (Fast)" },
+    GeoShieldPollChoice { secs: 60, label: "60 sec (Default)" },
+    GeoShieldPollChoice { secs: 120, label: "2 min" },
+    GeoShieldPollChoice { secs: 300, label: "5 min" },
+];
+
+pub fn find_geoshield_poll_choice(secs: u64) -> GeoShieldPollChoice {
+    GEOSHIELD_POLL_CHOICES
+        .iter()
+        .copied()
+        .find(|p| p.secs == secs)
+        .unwrap_or(GEOSHIELD_POLL_CHOICES[1])
 }
 
 fn default_socks_port() -> u16 {
@@ -332,10 +461,15 @@ impl Default for GuiSettings {
             geoshield_preset: String::new(),
             geoshield_sync_tz: true,
             geoshield_sync_locale: true,
+            geoshield_spoof_location: true,
             geoshield_webrtc: true,
+            geoshield_webrtc_strict: true,
+            geoshield_doh: true,
             geoshield_block_ipv6: true,
             geoshield_kill_switch: true,
+            geoshield_bridge_enabled: true,
             geoshield_bridge_port: default_geoshield_port(),
+            geoshield_poll_secs: default_geoshield_poll(),
         }
     }
 }

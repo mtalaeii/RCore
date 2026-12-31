@@ -40,8 +40,10 @@ use downloader::{
 use graph::{format_speed, format_total_bytes, GraphWindow, SpeedGraph, TrafficTracker};
 use icons::{filter_icon, toolbar_icon, ToolbarGlyph};
 use profile::{
-    generate_runtime_config, parse_bulk_profiles, AppTheme, CoreEngine, PersistedState, Profile,
-    RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
+    find_geoshield_poll_choice, find_geoshield_preset_choice, generate_runtime_config,
+    parse_bulk_profiles, AppTheme, CoreEngine, GeoShieldPollChoice, GeoShieldPresetChoice,
+    PersistedState, Profile, RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
+    GEOSHIELD_POLL_CHOICES, GEOSHIELD_PRESET_CHOICES,
 };
 use tray::{build_window_icon_rgba, TrayAction, TrayController, TrayState};
 
@@ -210,6 +212,13 @@ struct App {
     window_hidden: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeoShieldQuickProfile {
+    MaxPrivacy,
+    Balanced,
+    Minimal,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
@@ -297,13 +306,22 @@ enum Message {
     ToggleTun(bool),
     ToggleSystemProxy(bool),
     ToggleGeoShield(bool),
-    GeoShieldPresetChanged(String),
+    GeoShieldPresetPicked(GeoShieldPresetChoice),
+    GeoShieldPollPicked(GeoShieldPollChoice),
+    ApplyGeoShieldProfile(GeoShieldQuickProfile),
     GeoShieldPortChanged(String),
     ToggleGeoShieldTz(bool),
     ToggleGeoShieldLocale(bool),
+    ToggleGeoShieldLocation(bool),
     ToggleGeoShieldWebRtc(bool),
+    ToggleGeoShieldWebRtcStrict(bool),
+    ToggleGeoShieldDoh(bool),
     ToggleGeoShieldIpv6(bool),
     ToggleGeoShieldKillSwitch(bool),
+    ToggleGeoShieldBridge(bool),
+    RestoreGeoShieldOsDefaults,
+    GeoShieldRestoreFinished(String),
+    ApplyGeoShieldAndRestart,
     SystemProxyModeSelected(SystemProxyMode),
     SocksPortChanged(String),
     HttpPortChanged(String),
@@ -1963,7 +1981,12 @@ impl App {
                 self.diag_busy = false;
                 self.set_diag_output(out.clone());
                 if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == id) {
-                    if !matches!(kind, DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck) {
+                    if !matches!(
+                        kind,
+                        DiagnosticKind::Info
+                            | DiagnosticKind::GeoShieldCheck
+                            | DiagnosticKind::GeoShieldRestore
+                    ) {
                         p.latency_ms = ms;
                     }
                     if let Some(b) = badge.clone() {
@@ -1972,7 +1995,12 @@ impl App {
                 }
                 self.runtime.push_log(
                     if ms.is_some()
-                        || matches!(kind, DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck)
+                        || matches!(
+                            kind,
+                            DiagnosticKind::Info
+                                | DiagnosticKind::GeoShieldCheck
+                                | DiagnosticKind::GeoShieldRestore
+                        )
                     {
                         LogLevelTag::Info
                     } else {
@@ -2201,8 +2229,53 @@ impl App {
                 }
                 Task::none()
             }
-            Message::GeoShieldPresetChanged(v) => {
-                self.state.settings.geoshield_preset = v;
+            Message::GeoShieldPresetPicked(choice) => {
+                self.state.settings.geoshield_preset = choice.id.to_string();
+                self.save_state();
+                Task::none()
+            }
+            Message::GeoShieldPollPicked(choice) => {
+                self.state.settings.geoshield_poll_secs = choice.secs;
+                self.save_state();
+                Task::none()
+            }
+            Message::ApplyGeoShieldProfile(preset_prof) => {
+                self.state.settings.geoshield_enabled = true;
+                match preset_prof {
+                    GeoShieldQuickProfile::MaxPrivacy => {
+                        self.state.settings.geoshield_sync_tz = true;
+                        self.state.settings.geoshield_sync_locale = true;
+                        self.state.settings.geoshield_spoof_location = true;
+                        self.state.settings.geoshield_webrtc = true;
+                        self.state.settings.geoshield_webrtc_strict = true;
+                        self.state.settings.geoshield_doh = true;
+                        self.state.settings.geoshield_block_ipv6 = true;
+                        self.state.settings.geoshield_kill_switch = true;
+                        self.state.settings.geoshield_bridge_enabled = true;
+                    }
+                    GeoShieldQuickProfile::Balanced => {
+                        self.state.settings.geoshield_sync_tz = true;
+                        self.state.settings.geoshield_sync_locale = false;
+                        self.state.settings.geoshield_spoof_location = true;
+                        self.state.settings.geoshield_webrtc = true;
+                        self.state.settings.geoshield_webrtc_strict = false;
+                        self.state.settings.geoshield_doh = true;
+                        self.state.settings.geoshield_block_ipv6 = true;
+                        self.state.settings.geoshield_kill_switch = true;
+                        self.state.settings.geoshield_bridge_enabled = true;
+                    }
+                    GeoShieldQuickProfile::Minimal => {
+                        self.state.settings.geoshield_sync_tz = true;
+                        self.state.settings.geoshield_sync_locale = false;
+                        self.state.settings.geoshield_spoof_location = false;
+                        self.state.settings.geoshield_webrtc = false;
+                        self.state.settings.geoshield_webrtc_strict = false;
+                        self.state.settings.geoshield_doh = true;
+                        self.state.settings.geoshield_block_ipv6 = false;
+                        self.state.settings.geoshield_kill_switch = false;
+                        self.state.settings.geoshield_bridge_enabled = true;
+                    }
+                }
                 self.save_state();
                 Task::none()
             }
@@ -2224,8 +2297,23 @@ impl App {
                 self.save_state();
                 Task::none()
             }
+            Message::ToggleGeoShieldLocation(v) => {
+                self.state.settings.geoshield_spoof_location = v;
+                self.save_state();
+                Task::none()
+            }
             Message::ToggleGeoShieldWebRtc(v) => {
                 self.state.settings.geoshield_webrtc = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldWebRtcStrict(v) => {
+                self.state.settings.geoshield_webrtc_strict = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldDoh(v) => {
+                self.state.settings.geoshield_doh = v;
                 self.save_state();
                 Task::none()
             }
@@ -2237,6 +2325,62 @@ impl App {
             Message::ToggleGeoShieldKillSwitch(v) => {
                 self.state.settings.geoshield_kill_switch = v;
                 self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldBridge(v) => {
+                self.state.settings.geoshield_bridge_enabled = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::RestoreGeoShieldOsDefaults => {
+                let rcore_custom = self.state.settings.rcore_path.clone();
+                self.status_note = "Restoring GeoShield OS defaults...".into();
+                Task::perform(
+                    async move {
+                        let Some(bin) = resolve_core_binary(CoreEngine::Rcore, &rcore_custom)
+                        else {
+                            return "rcore binary not found (download rcore in Core Manager)".into();
+                        };
+                        let mut cmd = tokio::process::Command::new(&bin);
+                        cmd.args(["geoshield", "restore", "--no-color"]);
+                        #[cfg(windows)]
+                        {
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            cmd.creation_flags(CREATE_NO_WINDOW);
+                        }
+                        match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+                            Ok(Ok(out)) => {
+                                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                if !stdout.is_empty() {
+                                    stdout
+                                } else if !stderr.is_empty() {
+                                    stderr
+                                } else if out.status.success() {
+                                    "GeoShield OS defaults restored.".into()
+                                } else {
+                                    format!("Restore exited with {}", out.status)
+                                }
+                            }
+                            Ok(Err(e)) => format!("Restore failed: {e}"),
+                            Err(_) => "Restore timed out".into(),
+                        }
+                    },
+                    Message::GeoShieldRestoreFinished,
+                )
+            }
+            Message::GeoShieldRestoreFinished(msg) => {
+                self.status_note = msg.clone();
+                self.runtime
+                    .push_log(LogLevelTag::Info, format!("[geoshield] {msg}"));
+                Task::none()
+            }
+            Message::ApplyGeoShieldAndRestart => {
+                self.active_modal = None;
+                self.save_state();
+                if self.runtime.is_running() {
+                    return self.start_selected();
+                }
                 Task::none()
             }
             Message::ToggleSystemProxy(enabled) => {
@@ -2731,8 +2875,12 @@ impl App {
                     .on_toggle(Message::ToggleGeoShield)
                     .size(15)
                     .text_size(12),
+                button(text("⚙").size(11))
+                    .padding([1, 6])
+                    .style(|t, s| theme::range_button(t, s, false))
+                    .on_press(Message::OpenModal(Modal::GeoShieldSettings)),
             ]
-            .spacing(12)
+            .spacing(8)
             .align_y(Alignment::Center),
             row![
                 checkbox(self.state.settings.system_proxy)
@@ -3988,10 +4136,20 @@ impl App {
                 self.state.settings.http_port,
             )
         };
-        let mid_str = if running && self.state.settings.system_proxy {
-            format!("{mid_str}  [SysProxy]")
-        } else {
+        let mut mid_tags = Vec::new();
+        if running && self.state.settings.system_proxy {
+            mid_tags.push("SysProxy");
+        }
+        if running
+            && self.state.settings.geoshield_enabled
+            && self.state.settings.core == CoreEngine::Rcore
+        {
+            mid_tags.push("GeoShield");
+        }
+        let mid_str = if mid_tags.is_empty() {
             mid_str
+        } else {
+            format!("{mid_str}  [{}]", mid_tags.join(" • "))
         };
 
         let right_str = if running {
@@ -4755,76 +4913,207 @@ impl App {
     }
 
     fn view_geoshield_modal(&self) -> Element<'_, Message> {
+        let s = &self.state.settings;
+        let running = self.runtime.is_running();
+        let using_rcore = s.core == CoreEngine::Rcore;
+        let active_preset = find_geoshield_preset_choice(&s.geoshield_preset);
+        let active_poll = find_geoshield_poll_choice(s.geoshield_poll_secs);
+
+        let (status_text, status_color) = if !using_rcore {
+            (
+                "Requires `rcore` core engine (switch Core in Settings -> Core Manager)",
+                Color::from_rgb(0.95, 0.56, 0.30),
+            )
+        } else if s.geoshield_enabled && running {
+            (
+                "Active — OS elevation requested automatically just like TUN; restores cleanly on Stop",
+                Color::from_rgb(0.28, 0.86, 0.50),
+            )
+        } else if s.geoshield_enabled {
+            (
+                "Enabled — will elevate & activate automatically when you click Start",
+                Color::from_rgb(0.42, 0.76, 0.98),
+            )
+        } else {
+            (
+                "Disabled — turn on to sync OS timezone/locale, block WebRTC/IPv6 leaks & arm Kill Switch",
+                Color::from_rgb(0.64, 0.70, 0.77),
+            )
+        };
+
+        let left_col = column![
+            text("Location & OS Alignment")
+                .size(12)
+                .color(Color::from_rgb(0.58, 0.78, 0.98)),
+            checkbox(s.geoshield_sync_tz)
+                .label("Timezone Sync (600 CLDR zones)")
+                .on_toggle(Message::ToggleGeoShieldTz)
+                .text_size(11.5),
+            checkbox(s.geoshield_sync_locale)
+                .label("Region & Locale Sync (249 GeoIDs)")
+                .on_toggle(Message::ToggleGeoShieldLocale)
+                .text_size(11.5),
+            checkbox(s.geoshield_spoof_location)
+                .label("OS Location Sensor Lockdown")
+                .on_toggle(Message::ToggleGeoShieldLocation)
+                .text_size(11.5),
+            checkbox(s.geoshield_kill_switch)
+                .label("Fail-Closed VPN Kill Switch")
+                .on_toggle(Message::ToggleGeoShieldKillSwitch)
+                .text_size(11.5),
+        ]
+        .spacing(7)
+        .width(Length::FillPortion(1));
+
+        let right_col = column![
+            text("Network & Browser Leak Shield")
+                .size(12)
+                .color(Color::from_rgb(0.58, 0.78, 0.98)),
+            checkbox(s.geoshield_webrtc)
+                .label("WebRTC Policy + STUN Port Block")
+                .on_toggle(Message::ToggleGeoShieldWebRtc)
+                .text_size(11.5),
+            checkbox(s.geoshield_webrtc_strict)
+                .label("WebRTC Strict (disable_non_proxied_udp)")
+                .on_toggle(Message::ToggleGeoShieldWebRtcStrict)
+                .text_size(11.5),
+            checkbox(s.geoshield_doh)
+                .label("Zero-ECS Browser DoH (1.1.1.1 / 1.0.0.1)")
+                .on_toggle(Message::ToggleGeoShieldDoh)
+                .text_size(11.5),
+            checkbox(s.geoshield_block_ipv6)
+                .label("Block IPv6 Leaks on IPv4-Only Exits")
+                .on_toggle(Message::ToggleGeoShieldIpv6)
+                .text_size(11.5),
+        ]
+        .spacing(7)
+        .width(Length::FillPortion(1));
+
+        let bridge_hint = if s.geoshield_bridge_enabled && s.geoshield_bridge_port > 0 {
+            format!("http://127.0.0.1:{} (GeoShield MV3 Companion API)", s.geoshield_bridge_port)
+        } else {
+            "Bridge disabled".into()
+        };
+
+        let mut footer = row![
+            button(text("Run Leak Audit").size(11.5))
+                .padding([6, 11])
+                .style(|t, st| theme::action_pill(t, st, false))
+                .on_press(Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck)),
+            button(text("Restore OS Defaults").size(11.5))
+                .padding([6, 11])
+                .style(|t, st| theme::action_pill(t, st, false))
+                .on_press(Message::RestoreGeoShieldOsDefaults),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if running {
+            footer = footer.push(
+                button(text("Apply & Restart Core").size(11.5))
+                    .padding([6, 13])
+                    .style(|t, st| theme::action_pill(t, st, true))
+                    .on_press(Message::ApplyGeoShieldAndRestart),
+            );
+        }
+        footer = footer.push(
+            button(text("Done").size(12))
+                .padding([6, 15])
+                .style(move |t, st| theme::action_pill(t, st, !running))
+                .on_press(Message::CloseModal),
+        );
+
         column![
             row![
-                text("GeoShield Privacy Shield (Built into rcore)").size(16),
+                text("GeoShield Privacy Shield (100% Pure Rust Core)").size(16),
                 space::horizontal(),
                 button(text("×").size(14))
                     .padding([2, 8])
-                    .style(|t, s| theme::action_pill(t, s, false))
+                    .style(|t, st| theme::action_pill(t, st, false))
                     .on_press(Message::CloseModal),
-            ],
+            ]
+            .align_y(Alignment::Center),
+            text(status_text).size(11.5).color(status_color),
             rule::horizontal(1),
-            checkbox(self.state.settings.geoshield_enabled)
-                .label("Enable pure-Rust GeoShield when running rcore")
-                .on_toggle(Message::ToggleGeoShield)
-                .text_size(12),
             row![
-                text("Location Preset:").width(Length::Fixed(135.0)).size(12),
-                text_input(
-                    "Blank = Auto Exit GeoIP (or de-fra, us-nyc, ch-zrh, gb-lon, nl-ams, jp-tyo...)",
-                    &self.state.settings.geoshield_preset
-                )
-                .on_input(Message::GeoShieldPresetChanged)
-                .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("Bridge Port:").width(Length::Fixed(135.0)).size(12),
-                text_input("47821", &self.geoshield_port_input)
-                    .on_input(Message::GeoShieldPortChanged)
-                    .width(Length::Fixed(100.0))
-                    .size(12),
-                text("(Browser Companion HTTP API on 127.0.0.1; 0 disables)")
-                    .size(11)
-                    .color(Color::from_rgb(0.60, 0.66, 0.73)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            checkbox(self.state.settings.geoshield_sync_tz)
-                .label("Sync OS Timezone to exit location (600 CLDR zones, auto-restored on stop)")
-                .on_toggle(Message::ToggleGeoShieldTz)
-                .text_size(12),
-            checkbox(self.state.settings.geoshield_sync_locale)
-                .label("Sync OS Region / Locale & lock down OS location sensors")
-                .on_toggle(Message::ToggleGeoShieldLocale)
-                .text_size(12),
-            checkbox(self.state.settings.geoshield_webrtc)
-                .label("WebRTC & Zero-ECS DoH shield (browser managed policies + core STUN port block)")
-                .on_toggle(Message::ToggleGeoShieldWebRtc)
-                .text_size(12),
-            checkbox(self.state.settings.geoshield_block_ipv6)
-                .label("Block global IPv6 leaks when exit proxy is IPv4-only")
-                .on_toggle(Message::ToggleGeoShieldIpv6)
-                .text_size(12),
-            checkbox(self.state.settings.geoshield_kill_switch)
-                .label("Fail-closed Kill Switch (block non-LAN traffic if proxy drops; allows reconnect)")
-                .on_toggle(Message::ToggleGeoShieldKillSwitch)
-                .text_size(12),
-            row![
-                button(text("Run Leak Audit").size(12))
-                    .padding([6, 12])
-                    .style(|t, s| theme::action_pill(t, s, false))
-                    .on_press(Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck)),
+                checkbox(s.geoshield_enabled)
+                    .label("Enable GeoShield Privacy Shield")
+                    .on_toggle(Message::ToggleGeoShield)
+                    .text_size(12.5),
                 space::horizontal(),
-                button(text("Done").size(12))
-                    .padding([6, 16])
-                    .style(|t, s| theme::action_pill(t, s, true))
-                    .on_press(Message::CloseModal),
+                text("Quick Profile:")
+                    .size(11)
+                    .color(Color::from_rgb(0.62, 0.68, 0.75)),
+                button(text("Max Privacy").size(11))
+                    .padding([3, 9])
+                    .style(|t, st| theme::range_button(t, st, false))
+                    .on_press(Message::ApplyGeoShieldProfile(
+                        GeoShieldQuickProfile::MaxPrivacy
+                    )),
+                button(text("Balanced").size(11))
+                    .padding([3, 9])
+                    .style(|t, st| theme::range_button(t, st, false))
+                    .on_press(Message::ApplyGeoShieldProfile(
+                        GeoShieldQuickProfile::Balanced
+                    )),
+                button(text("Minimal").size(11))
+                    .padding([3, 9])
+                    .style(|t, st| theme::range_button(t, st, false))
+                    .on_press(Message::ApplyGeoShieldProfile(
+                        GeoShieldQuickProfile::Minimal
+                    )),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                text("Target Location:").width(Length::Fixed(122.0)).size(12),
+                pick_list(
+                    GEOSHIELD_PRESET_CHOICES,
+                    Some(active_preset),
+                    Message::GeoShieldPresetPicked,
+                )
+                .width(Length::Fill)
+                .text_size(11.5),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            container(
+                row![left_col, right_col]
+                    .spacing(18)
+                    .width(Length::Fill),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(|t| theme::panel(t, 0.96)),
+            row![
+                checkbox(s.geoshield_bridge_enabled)
+                    .label("Browser Bridge")
+                    .on_toggle(Message::ToggleGeoShieldBridge)
+                    .text_size(11.5),
+                text("Port:").size(11.5),
+                text_input("47821", &self.geoshield_port_input)
+                    .on_input(Message::GeoShieldPortChanged)
+                    .width(Length::Fixed(72.0))
+                    .size(11.5)
+                    .padding([3, 6]),
+                text(bridge_hint)
+                    .size(10.5)
+                    .color(Color::from_rgb(0.60, 0.66, 0.73)),
+                space::horizontal(),
+                text("Poll:").size(11.5),
+                pick_list(
+                    GEOSHIELD_POLL_CHOICES,
+                    Some(active_poll),
+                    Message::GeoShieldPollPicked,
+                )
+                .text_size(11)
+                .padding([3, 7]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            rule::horizontal(1),
+            footer,
         ]
         .spacing(10)
         .into()

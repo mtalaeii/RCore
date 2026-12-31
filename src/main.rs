@@ -113,9 +113,21 @@ struct Cli {
     #[arg(long = "geoshield-no-locale", global = true)]
     geoshield_no_locale: bool,
 
+    /// Disable OS location sensor lockdown / spoofing metadata when --geoshield is active [run]
+    #[arg(long = "geoshield-no-location", global = true)]
+    geoshield_no_location: bool,
+
     /// Disable WebRTC policy & STUN port blocking when --geoshield is active [run]
     #[arg(long = "geoshield-no-webrtc", global = true)]
     geoshield_no_webrtc: bool,
+
+    /// Use standard WebRTC policy (`default_public_interface_only`) instead of strict (`disable_non_proxied_udp`) [run]
+    #[arg(long = "geoshield-webrtc-standard", global = true)]
+    geoshield_webrtc_standard: bool,
+
+    /// Disable Zero-ECS browser DNS-over-HTTPS policies when --geoshield is active [run]
+    #[arg(long = "geoshield-no-doh", global = true)]
+    geoshield_no_doh: bool,
 
     /// Disable global IPv6 leak blocking when --geoshield is active [run]
     #[arg(long = "geoshield-no-ipv6-block", global = true)]
@@ -124,6 +136,10 @@ struct Cli {
     /// Disable fail-closed Kill Switch when --geoshield is active [run]
     #[arg(long = "geoshield-no-kill-switch", global = true)]
     geoshield_no_kill_switch: bool,
+
+    /// GeoShield exit GeoIP & health poll interval in seconds (default 60) [run]
+    #[arg(long = "geoshield-poll", default_value_t = 60, global = true)]
+    geoshield_poll: u64,
 
     /// Subscription HTTP header or User-Agent preset: `xray` (default), `sing-box`, custom User-Agent, or `Name: Value` (repeatable)
     #[arg(
@@ -659,9 +675,13 @@ async fn run_main() -> Result<()> {
                 core_cfg.geoshield.bridge_enabled = cli.geoshield_port > 0;
                 core_cfg.geoshield.sync_timezone = !cli.geoshield_no_tz;
                 core_cfg.geoshield.sync_locale = !cli.geoshield_no_locale;
+                core_cfg.geoshield.spoof_location = !cli.geoshield_no_location;
                 core_cfg.geoshield.webrtc_protection = !cli.geoshield_no_webrtc;
+                core_cfg.geoshield.webrtc_strict = !cli.geoshield_webrtc_standard;
+                core_cfg.geoshield.dns_doh_protection = !cli.geoshield_no_doh;
                 core_cfg.geoshield.block_ipv6_leak = !cli.geoshield_no_ipv6_block;
                 core_cfg.geoshield.kill_switch = !cli.geoshield_no_kill_switch;
+                core_cfg.geoshield.poll_interval_secs = cli.geoshield_poll.clamp(15, 600);
             }
             // CLI log flags override JSON config log settings when explicitly provided.
             if let Some(ref lvl) = cli.log_level {
@@ -678,13 +698,14 @@ async fn run_main() -> Result<()> {
             }
             log::init(&core_cfg.log)?;
 
-            // Auto-elevate when TUN is configured (Linux: sudo -> su root fallback; Windows: UAC prompt)
+            // Auto-elevate when TUN or GeoShield is enabled (Linux: sudo -> su root fallback; Windows: hidden UAC + named-pipe relay)
             let needs_tun = core_cfg
                 .inbounds
                 .iter()
                 .any(|i| matches!(i, config::InboundConfig::Tun { .. }));
-            if needs_tun {
-                if let Some(code) = elevate::ensure_tun_privileges()? {
+            let needs_geoshield = core_cfg.geoshield.enabled;
+            if needs_tun || needs_geoshield {
+                if let Some(code) = elevate::ensure_privileges(needs_tun, needs_geoshield)? {
                     std::process::exit(code);
                 }
             }
@@ -752,6 +773,11 @@ async fn run_main() -> Result<()> {
                     geoshield::print_presets();
                 }
                 GeoShieldCmd::Restore => {
+                    if geoshield::os_shield::has_active_snapshot() {
+                        if let Some(code) = elevate::ensure_privileges(false, true)? {
+                            std::process::exit(code);
+                        }
+                    }
                     if geoshield::os_shield::recover_stale_geoshield() {
                         println!("GeoShield: restored original OS timezone, locale, and browser policies.");
                     } else {

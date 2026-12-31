@@ -484,7 +484,14 @@ fn build_core_command(
             if settings.geoshield_enabled {
                 a.push("--geoshield".into());
                 a.push("--geoshield-port".into());
-                a.push(settings.geoshield_bridge_port.to_string());
+                let bridge_port = if settings.geoshield_bridge_enabled {
+                    settings.geoshield_bridge_port
+                } else {
+                    0
+                };
+                a.push(bridge_port.to_string());
+                a.push("--geoshield-poll".into());
+                a.push(settings.geoshield_poll_secs.clamp(15, 600).to_string());
                 let preset = settings.geoshield_preset.trim();
                 if !preset.is_empty() {
                     a.push("--geoshield-preset".into());
@@ -496,8 +503,16 @@ fn build_core_command(
                 if !settings.geoshield_sync_locale {
                     a.push("--geoshield-no-locale".into());
                 }
+                if !settings.geoshield_spoof_location {
+                    a.push("--geoshield-no-location".into());
+                }
                 if !settings.geoshield_webrtc {
                     a.push("--geoshield-no-webrtc".into());
+                } else if !settings.geoshield_webrtc_strict {
+                    a.push("--geoshield-webrtc-standard".into());
+                }
+                if !settings.geoshield_doh {
+                    a.push("--geoshield-no-doh".into());
                 }
                 if !settings.geoshield_block_ipv6 {
                     a.push("--geoshield-no-ipv6-block".into());
@@ -605,10 +620,10 @@ fn is_path_on_nosuid_mount(path: &Path) -> bool {
     best_nosuid
 }
 
-/// Ensure Linux TUN privileges once via `pkexec setcap` (like Throne / NekoRay / v2rayN)
-/// so the user is only prompted for a password on the FIRST TUN run, never again.
-/// Returns `Ok(true)` only if `setcap` is unavailable (or blocked by `nosuid`/`NoNewPrivs`)
-/// and per-run `pkexec` fallback is required.
+/// Ensure Linux privileges once via `pkexec setcap` (like Throne / NekoRay / v2rayN)
+/// for TUN mode and/or GeoShield OS sync so the user is only prompted for a password
+/// on the FIRST run, never again. Returns `Ok(true)` only if `setcap` is unavailable
+/// (or blocked by `nosuid`/`NoNewPrivs`) and per-run `pkexec` fallback is required.
 #[cfg(target_os = "linux")]
 fn prepare_linux_tun_privileges(
     bin: &Path,
@@ -616,18 +631,25 @@ fn prepare_linux_tun_privileges(
     settings: &GuiSettings,
     logs: &Arc<Mutex<VecDeque<LogEntry>>>,
 ) -> Result<bool> {
-    if !settings.system_tun || is_linux_root() {
+    let needs_geoshield = engine == CoreEngine::Rcore && settings.geoshield_enabled;
+    if (!settings.system_tun && !needs_geoshield) || is_linux_root() {
         return Ok(false);
     }
     let pkexec = find_linux_sys_bin("pkexec");
     let target = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let reason = match (settings.system_tun, needs_geoshield) {
+        (true, true) => "TUN + GeoShield",
+        (true, false) => "TUN",
+        (false, true) => "GeoShield",
+        (false, false) => unreachable!(),
+    };
 
     if is_no_new_privs() || is_path_on_nosuid_mount(&target) {
         push_log_to(
             logs,
             LogLevelTag::Warn,
             format!(
-                "[gui] file capabilities (setcap) cannot take effect on '{}' (nosuid mount or NoNewPrivs); falling back to pkexec",
+                "[gui] file capabilities (setcap) cannot take effect on '{}' (nosuid mount or NoNewPrivs); falling back to pkexec for {reason}",
                 target.display()
             ),
         );
@@ -649,7 +671,7 @@ fn prepare_linux_tun_privileges(
             logs,
             LogLevelTag::Info,
             format!(
-                "[gui] granting one-time Linux TUN capabilities (setcap) to {} — future TUN runs will not ask for a password",
+                "[gui] granting one-time Linux {reason} capabilities (setcap) to {} — future runs will not ask for a password",
                 target.display()
             ),
         );
@@ -668,14 +690,14 @@ fn prepare_linux_tun_privileges(
                     logs,
                     LogLevelTag::Info,
                     format!(
-                        "[gui] TUN capabilities granted permanently to {}",
+                        "[gui] {reason} capabilities granted permanently to {}",
                         target.display()
                     ),
                 );
                 return Ok(false);
             }
             Ok(s) if matches!(s.code(), Some(126) | Some(127)) => {
-                bail!("TUN authorization cancelled by user");
+                bail!("{reason} authorization cancelled by user");
             }
             _ => {
                 push_log_to(
@@ -713,6 +735,7 @@ pub enum DiagnosticKind {
     All,
     Info,
     GeoShieldCheck,
+    GeoShieldRestore,
 }
 
 impl DiagnosticKind {
@@ -726,6 +749,7 @@ impl DiagnosticKind {
             Self::All => "Full Diagnostics",
             Self::Info => "Profile Info",
             Self::GeoShieldCheck => "GeoShield Leak Audit",
+            Self::GeoShieldRestore => "GeoShield Restore",
         }
     }
 }
@@ -789,6 +813,10 @@ pub async fn run_rcore_diagnostic(
             DiagnosticKind::GeoShieldCheck => {
                 cmd.args(["geoshield", "check", "-c", &profile.raw, "--no-color"]);
                 20
+            }
+            DiagnosticKind::GeoShieldRestore => {
+                cmd.args(["geoshield", "restore", "--no-color"]);
+                15
             }
         };
         apply_no_window(&mut cmd);
@@ -992,7 +1020,10 @@ fn summarize_diagnostic_output(
     text: &str,
     ok: bool,
 ) -> (Option<String>, Option<u32>) {
-    if matches!(kind, DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck) {
+    if matches!(
+        kind,
+        DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck | DiagnosticKind::GeoShieldRestore
+    ) {
         return (None, None);
     }
     if !ok {
@@ -1123,7 +1154,9 @@ fn summarize_diagnostic_output(
                 (Some("Fail".into()), None)
             }
         }
-        DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck => (None, None),
+        DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck | DiagnosticKind::GeoShieldRestore => {
+            (None, None)
+        }
     }
 }
 
