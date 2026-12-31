@@ -119,9 +119,9 @@ impl AppTheme {
 impl fmt::Display for AppTheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TokyoNight => f.write_str("Throne Dark"),
-            Self::Dark => f.write_str("Dark"),
-            Self::Light => f.write_str("Light"),
+            Self::TokyoNight => f.write_str("Usque Dark"),
+            Self::Dark => f.write_str("Obsidian Dark"),
+            Self::Light => f.write_str("Warm Light"),
         }
     }
 }
@@ -250,6 +250,8 @@ pub struct GuiSettings {
     pub theme: AppTheme,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f32,
+    #[serde(default = "default_true")]
+    pub window_blur: bool,
     #[serde(default)]
     pub geoshield_enabled: bool,
     #[serde(default)]
@@ -457,6 +459,7 @@ impl Default for GuiSettings {
             ws_url: default_ws_url(),
             theme: AppTheme::TokyoNight,
             window_opacity: default_window_opacity(),
+            window_blur: true,
             geoshield_enabled: false,
             geoshield_preset: String::new(),
             geoshield_sync_tz: true,

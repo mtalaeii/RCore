@@ -19,13 +19,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::event::{self, Event, Status};
 use iced::keyboard;
-use iced::mouse;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
     scrollable, slider, space, stack, text, text_editor, text_input,
 };
 use iced::{
-    clipboard, time, window, Alignment, Color, Element, Font, Length, Padding, Point, Size,
+    clipboard, mouse, time, window, Alignment, Color, Element, Font, Length, Padding, Point, Size,
     Subscription, Task, Theme,
 };
 
@@ -38,7 +37,7 @@ use downloader::{
     run_speed_test, ExitGeoInfo, FetchedSubscription,
 };
 use graph::{format_speed, format_total_bytes, GraphWindow, SpeedGraph, TrafficTracker};
-use icons::{filter_icon, toolbar_icon, ToolbarGlyph};
+use icons::{connection_ring, filter_icon, nav_icon, pill_switch, NavGlyph};
 use profile::{
     find_geoshield_poll_choice, find_geoshield_preset_choice, generate_runtime_config,
     parse_bulk_profiles, AppTheme, CoreEngine, GeoShieldPollChoice, GeoShieldPresetChoice,
@@ -59,8 +58,8 @@ fn build_window_settings() -> window::Settings {
     let icon = window::icon::from_rgba(build_window_icon_rgba(), 64, 64).ok();
 
     window::Settings {
-        size: Size::new(1180.0, 760.0),
-        min_size: None,
+        size: Size::new(1160.0, 760.0),
+        min_size: Some(Size::new(900.0, 600.0)),
         max_size: None,
         resizable: true,
         transparent: true,
@@ -87,20 +86,19 @@ pub fn main() -> iced::Result {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TopMenu {
-    Program,
+enum NavSection {
+    Home,
+    Profiles,
+    Activity,
+    Proxy,
     Settings,
-    Groups,
-    Routing,
-    Tools,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BottomTab {
-    Logs,
+enum ActivityTab {
     Connections,
+    Logs,
     Diagnostics,
-    TrafficGraph,
     RuntimeStats,
 }
 
@@ -120,11 +118,6 @@ struct ConnectionEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Modal {
     FirstRunSetup,
-    CoreManager,
-    BasicSettings,
-    RoutingSettings,
-    TunSettings,
-    GeoShieldSettings,
     GroupsManager,
     NewProfile,
     QrCode,
@@ -155,11 +148,11 @@ struct App {
     traffic: TrafficTracker,
     graph_window: GraphWindow,
     last_traffic_tick: Instant,
-    open_menu: Option<TopMenu>,
+    active_section: NavSection,
+    activity_tab: ActivityTab,
     context_menu: Option<(u64, Point)>,
     group_menu: Option<(String, Point)>,
     active_modal: Option<Modal>,
-    bottom_tab: BottomTab,
     selected_group: String,
     show_search: bool,
     search_query: String,
@@ -190,15 +183,13 @@ struct App {
     active_vpn_apps: Vec<proc_apps::AppVpnUsage>,
     port_app_cache: HashMap<u16, String>,
     last_app_scan: Instant,
-    opacity_logged: bool,
+    fx_logged: bool,
     active_exit_info: Option<ExitGeoInfo>,
     checking_exit_ids: BTreeSet<u64>,
     checking_unlock_ids: BTreeSet<u64>,
     testing_speed_ids: BTreeSet<u64>,
     peak_down_bps: f64,
     peak_up_bps: f64,
-    bottom_panel_ratio: f32,
-    dragging_splitter: bool,
     core_versions: [(CoreEngine, String); 3],
     downloading_cores: BTreeSet<u8>,
     updating_subs: BTreeSet<usize>,
@@ -223,20 +214,19 @@ enum GeoShieldQuickProfile {
 enum Message {
     Tick,
     WindowOpened(window::Id),
-    OpacityApplied(Option<String>),
+    WindowEffectsApplied(Option<String>),
     WindowCloseRequested(window::Id),
     ShowWindow,
     HideToTray,
     ExitApp,
     CursorMoved(Point),
     WindowResized(Size),
-    ToggleTopMenu(TopMenu),
+    SelectSection(NavSection),
+    SwitchActivityTab(ActivityTab),
     ClosePopups,
     OpenModal(Modal),
     CloseModal,
-    SwitchBottomTab(BottomTab),
     SetGraphWindow(GraphWindow),
-    SelectGroup(String),
     GroupTabLeftClick(String),
     GroupTabRightClick(String),
     OpenGroupMenu(String),
@@ -256,7 +246,6 @@ enum Message {
     BrowseImportFile,
     ImportFileLoaded(Option<(String, String)>),
     ShowProfileQr(u64),
-    ShowSelectedQr,
     ShowSubscriptionQr(usize),
     ExportQrPng,
     QrPngExported(Option<Result<String, String>>),
@@ -334,6 +323,7 @@ enum Message {
     CustomBlockChanged(String),
     ThemeSelected(AppTheme),
     WindowOpacityChanged(f32),
+    ToggleWindowBlur(bool),
     LogFilterChanged(LogFilter),
     LogEditorAction(text_editor::Action),
     CopyLogs,
@@ -349,13 +339,12 @@ enum Message {
     DiagEditorAction(text_editor::Action),
     CopyDiag,
     ClearDiag,
-    StartSplitterDrag,
-    EndSplitterDrag,
     GlobalShortcut(GlobalKeyAction),
 }
 
 #[derive(Debug, Clone, Copy)]
 enum GlobalKeyAction {
+    Section(NavSection),
     Paste,
     OpenFile,
     NewProfile,
@@ -372,7 +361,6 @@ enum GlobalKeyAction {
 impl App {
     fn new() -> (Self, Task<Message>) {
         let mut state = PersistedState::load();
-        // Normalize legacy "Local" group name or keep user's groups intact
         let first_group = state
             .profiles
             .first()
@@ -393,14 +381,14 @@ impl App {
         runtime.push_log(
             LogLevelTag::Debug,
             format!(
-                "[DEBUG] [gui] initialized: os={} core={} log_level={} tun={} sysproxy={} socks={} http={}",
+                "[DEBUG] [gui] initialized: os={} core={} log_level={} tun={} sysproxy={} blur={} opacity={:.0}%",
                 std::env::consts::OS,
                 state.settings.core.binary_name(),
                 state.settings.log_level,
                 state.settings.system_tun,
                 state.settings.system_proxy,
-                state.settings.socks_port,
-                state.settings.http_port,
+                state.settings.window_blur,
+                (state.settings.window_opacity * 100.0).round(),
             ),
         );
 
@@ -442,7 +430,7 @@ impl App {
         };
         let tray = TrayController::spawn(initial_tray_state);
 
-        let initial_diag = "Select a server and run Real-Delay, WebSocket (WS), TCPing, ICMP Ping, Packet Loss, or Full Diagnostics from the row action bar, right-click menu, or Tools menu.".to_string();
+        let initial_diag = "Select a server in Profiles and run Real-Delay, WebSocket (WS), TCPing, ICMP Ping, Packet Loss, GeoShield Audit, or Full Diagnostics.".to_string();
         let initial_logs: Vec<LogEntry> = runtime
             .logs
             .lock()
@@ -457,13 +445,13 @@ impl App {
             state,
             runtime,
             traffic: TrafficTracker::new(),
-            graph_window: GraphWindow::TwoMin,
+            graph_window: GraphWindow::OneMin,
             last_traffic_tick: Instant::now(),
-            open_menu: None,
+            active_section: NavSection::Home,
+            activity_tab: ActivityTab::Connections,
             context_menu: None,
             group_menu: None,
             active_modal,
-            bottom_tab: BottomTab::TrafficGraph,
             selected_group: first_group,
             show_search: false,
             search_query: String::new(),
@@ -494,22 +482,20 @@ impl App {
             active_vpn_apps: Vec::new(),
             port_app_cache: HashMap::new(),
             last_app_scan: Instant::now() - Duration::from_secs(5),
-            opacity_logged: false,
+            fx_logged: false,
             active_exit_info: None,
             checking_exit_ids: BTreeSet::new(),
             checking_unlock_ids: BTreeSet::new(),
             testing_speed_ids: BTreeSet::new(),
             peak_down_bps: 0.0,
             peak_up_bps: 0.0,
-            bottom_panel_ratio: 0.44,
-            dragging_splitter: false,
             core_versions,
             downloading_cores: BTreeSet::new(),
             updating_subs: BTreeSet::new(),
             testing_ids: BTreeSet::new(),
-            status_note: "Not Running".into(),
+            status_note: "Disconnected".into(),
             cursor_pos: Point::new(260.0, 200.0),
-            window_size: Size::new(1180.0, 760.0),
+            window_size: Size::new(1160.0, 760.0),
             running_profile_id: None,
             tray,
             main_window_id: Some(main_id),
@@ -539,7 +525,7 @@ impl App {
             ""
         };
         format!(
-            "{prefix}rcore-gui 0.3 — {}",
+            "{prefix}rcore — {}",
             self.state.settings.core.short_label()
         )
     }
@@ -550,6 +536,20 @@ impl App {
             AppTheme::Dark => Theme::Dark,
             AppTheme::Light => Theme::Light,
         }
+    }
+
+    fn is_light(&self) -> bool {
+        self.state.settings.theme == AppTheme::Light
+    }
+
+    fn apply_fx_task(&self, id: window::Id) -> Task<Message> {
+        window_fx::apply_window_effects(
+            id,
+            self.state.settings.window_opacity,
+            self.state.settings.window_blur,
+            self.is_light(),
+        )
+        .map(Message::WindowEffectsApplied)
     }
 
     fn window_style(&self, theme: &Theme) -> iced::theme::Style {
@@ -568,36 +568,54 @@ impl App {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     Some(Message::CursorMoved(position))
                 }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                    Some(Message::EndSplitterDrag)
-                }
                 Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key, modifiers, ..
                 }) => {
-                    // Always allow Escape to dismiss menus/modals
                     if matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::Escape)) {
                         return Some(Message::GlobalShortcut(GlobalKeyAction::Escape));
                     }
-                    // Only intercept shortcuts when no text_input captured the keystroke
                     if status != Status::Ignored {
                         return None;
                     }
                     let cmd = modifiers.command();
                     let shift = modifiers.shift();
                     match key.as_ref() {
-                        keyboard::Key::Character(c) if cmd && !shift => match c.to_ascii_lowercase().as_str() {
-                            "v" => Some(Message::GlobalShortcut(GlobalKeyAction::Paste)),
-                            "o" => Some(Message::GlobalShortcut(GlobalKeyAction::OpenFile)),
-                            "n" => Some(Message::GlobalShortcut(GlobalKeyAction::NewProfile)),
-                            "u" => Some(Message::GlobalShortcut(GlobalKeyAction::UpdateSub)),
-                            _ => None,
-                        },
-                        keyboard::Key::Character(c) if cmd && shift => match c.to_ascii_lowercase().as_str() {
-                            "g" => Some(Message::GlobalShortcut(GlobalKeyAction::TestGroupDelay)),
-                            "c" => Some(Message::GlobalShortcut(GlobalKeyAction::ClearGroupTests)),
-                            _ => None,
-                        },
+                        keyboard::Key::Character(c) if cmd && !shift => {
+                            match c.to_ascii_lowercase().as_str() {
+                                "1" => Some(Message::GlobalShortcut(GlobalKeyAction::Section(
+                                    NavSection::Home,
+                                ))),
+                                "2" => Some(Message::GlobalShortcut(GlobalKeyAction::Section(
+                                    NavSection::Profiles,
+                                ))),
+                                "3" => Some(Message::GlobalShortcut(GlobalKeyAction::Section(
+                                    NavSection::Activity,
+                                ))),
+                                "4" => Some(Message::GlobalShortcut(GlobalKeyAction::Section(
+                                    NavSection::Proxy,
+                                ))),
+                                "5" => Some(Message::GlobalShortcut(GlobalKeyAction::Section(
+                                    NavSection::Settings,
+                                ))),
+                                "v" => Some(Message::GlobalShortcut(GlobalKeyAction::Paste)),
+                                "o" => Some(Message::GlobalShortcut(GlobalKeyAction::OpenFile)),
+                                "n" => Some(Message::GlobalShortcut(GlobalKeyAction::NewProfile)),
+                                "u" => Some(Message::GlobalShortcut(GlobalKeyAction::UpdateSub)),
+                                _ => None,
+                            }
+                        }
+                        keyboard::Key::Character(c) if cmd && shift => {
+                            match c.to_ascii_lowercase().as_str() {
+                                "g" => Some(Message::GlobalShortcut(
+                                    GlobalKeyAction::TestGroupDelay,
+                                )),
+                                "c" => Some(Message::GlobalShortcut(
+                                    GlobalKeyAction::ClearGroupTests,
+                                )),
+                                _ => None,
+                            }
+                        }
                         keyboard::Key::Named(keyboard::key::Named::F5) => {
                             Some(Message::GlobalShortcut(GlobalKeyAction::TestCurrentDelay))
                         }
@@ -640,7 +658,6 @@ impl App {
             set.insert(p.group.clone());
         }
         let mut out: Vec<String> = set.into_iter().collect();
-        // Put Default first like Throne
         if let Some(pos) = out.iter().position(|g| g == "Default") {
             let def = out.remove(pos);
             out.insert(0, def);
@@ -748,7 +765,7 @@ impl App {
         match self.runtime.start(&profile, &self.state.settings, &json_cfg) {
             Ok(_) => {
                 self.running_profile_id = Some(profile.id);
-                self.status_note = format!("Running: {}", profile.name);
+                self.status_note = format!("Connected: {}", profile.name);
                 if self.state.settings.system_proxy {
                     self.apply_system_proxy(true);
                 }
@@ -787,7 +804,7 @@ impl App {
         if self.state.settings.system_proxy {
             self.apply_system_proxy(false);
         }
-        self.status_note = "Not Running".into();
+        self.status_note = "Disconnected".into();
         self.save_state();
         self.sync_tray();
     }
@@ -864,7 +881,10 @@ impl App {
     }
 
     fn sync_logs_if_visible(&mut self) {
-        if self.window_hidden || self.bottom_tab != BottomTab::Logs {
+        if self.window_hidden
+            || self.active_section != NavSection::Activity
+            || self.activity_tab != ActivityTab::Logs
+        {
             return;
         }
         let mut logs_changed = false;
@@ -917,8 +937,6 @@ impl App {
                         }
                     }
                 }
-                // If a log line matches an earlier generic OS-socket row for the same source port,
-                // upgrade that row in place with the real target domain/IP & outbound tag.
                 if let Some(sp) = parsed.src_port {
                     if let Some(pos) = self
                         .connections
@@ -968,9 +986,11 @@ impl App {
             }
             return;
         }
+        let viewing_conns = self.active_section == NavSection::Activity
+            && self.activity_tab == ActivityTab::Connections;
         let min_interval = if force {
             Duration::from_millis(350)
-        } else if self.bottom_tab == BottomTab::Connections {
+        } else if viewing_conns {
             Duration::from_secs(1)
         } else {
             Duration::from_secs(2)
@@ -1001,8 +1021,6 @@ impl App {
             }
         }
 
-        // Also surface apps observed on recent logged TUN/proxy connections (e.g., Windows UDP/QUIC
-        // bound to 0.0.0.0 whose source port matched in `port_app_cache`) if not already listed.
         let mut seen_apps: HashMap<String, usize> = self
             .active_vpn_apps
             .iter()
@@ -1021,8 +1039,6 @@ impl App {
         }
         self.active_vpn_apps.truncate(32);
 
-        // Ensure every live active VPN app socket is visible in the Connections tab immediately
-        // (even before/without per-connection core logs, e.g., when log_level is warn/error or using xray).
         let now_str = current_hms_utc();
         for sock in snap.active_sockets {
             let already_logged = self
@@ -1070,7 +1086,8 @@ impl App {
     fn spawn_diagnostic(&mut self, profile: Profile, kind: DiagnosticKind) -> Task<Message> {
         self.testing_ids.insert(profile.id);
         self.diag_busy = true;
-        self.bottom_tab = BottomTab::Diagnostics;
+        self.active_section = NavSection::Activity;
+        self.activity_tab = ActivityTab::Diagnostics;
         self.set_diag_output(format!(
             "Running {} on {} ({}:{})...",
             kind.label(),
@@ -1124,7 +1141,7 @@ impl App {
                 if !running && self.running_profile_id.is_some() {
                     self.running_profile_id = None;
                     self.active_exit_info = None;
-                    self.status_note = "Not Running".into();
+                    self.status_note = "Disconnected".into();
                     if self.state.settings.system_proxy {
                         self.apply_system_proxy(false);
                     }
@@ -1146,13 +1163,12 @@ impl App {
             }
             Message::WindowOpened(id) => {
                 self.main_window_id = Some(id);
-                window_fx::apply_window_opacity(id, self.state.settings.window_opacity)
-                    .map(Message::OpacityApplied)
+                self.apply_fx_task(id)
             }
-            Message::OpacityApplied(info) => {
+            Message::WindowEffectsApplied(info) => {
                 if let Some(msg) = info {
-                    if !self.opacity_logged {
-                        self.opacity_logged = true;
+                    if !self.fx_logged {
+                        self.fx_logged = true;
                         self.runtime
                             .push_log(LogLevelTag::Info, format!("[ui] {msg}"));
                     }
@@ -1161,7 +1177,6 @@ impl App {
             }
             Message::WindowCloseRequested(id) => {
                 if self.tray.is_some() {
-                    self.open_menu = None;
                     self.context_menu = None;
                     self.group_menu = None;
                     self.window_hidden = true;
@@ -1176,11 +1191,7 @@ impl App {
                 self.window_hidden = false;
                 self.sync_logs_if_visible();
                 if let Some(id) = self.main_window_id {
-                    Task::batch([
-                        window::gain_focus(id),
-                        window_fx::apply_window_opacity(id, self.state.settings.window_opacity)
-                            .map(Message::OpacityApplied),
-                    ])
+                    Task::batch([window::gain_focus(id), self.apply_fx_task(id)])
                 } else {
                     let (new_id, open_task) = window::open(build_window_settings());
                     self.main_window_id = Some(new_id);
@@ -1188,7 +1199,6 @@ impl App {
                 }
             }
             Message::HideToTray => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 if let Some(id) = self.main_window_id {
@@ -1204,43 +1214,37 @@ impl App {
             Message::ExitApp => self.exit_completely(),
             Message::CursorMoved(p) => {
                 self.cursor_pos = p;
-                if self.dragging_splitter {
-                    let usable_h = (self.window_size.height - 150.0).max(200.0);
-                    let bottom_h = (self.window_size.height - 28.0 - p.y).clamp(90.0, usable_h - 90.0);
-                    self.bottom_panel_ratio = (bottom_h / usable_h).clamp(0.15, 0.78);
-                }
-                Task::none()
-            }
-            Message::StartSplitterDrag => {
-                self.dragging_splitter = true;
-                Task::none()
-            }
-            Message::EndSplitterDrag => {
-                self.dragging_splitter = false;
                 Task::none()
             }
             Message::WindowResized(sz) => {
                 self.window_size = sz;
                 Task::none()
             }
-            Message::ToggleTopMenu(menu) => {
+            Message::SelectSection(sec) => {
                 self.context_menu = None;
                 self.group_menu = None;
-                self.open_menu = if self.open_menu == Some(menu) {
-                    None
-                } else {
-                    Some(menu)
-                };
+                self.active_section = sec;
+                if sec == NavSection::Activity && self.activity_tab == ActivityTab::Logs {
+                    self.log_editor_dirty = true;
+                    self.sync_logs_if_visible();
+                }
+                Task::none()
+            }
+            Message::SwitchActivityTab(t) => {
+                self.active_section = NavSection::Activity;
+                self.activity_tab = t;
+                if t == ActivityTab::Logs {
+                    self.log_editor_dirty = true;
+                    self.sync_logs_if_visible();
+                }
                 Task::none()
             }
             Message::ClosePopups => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 Task::none()
             }
             Message::OpenModal(m) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 self.active_modal = Some(m);
@@ -1259,27 +1263,11 @@ impl App {
                 self.active_modal = None;
                 Task::none()
             }
-            Message::SwitchBottomTab(t) => {
-                self.bottom_tab = t;
-                if t == BottomTab::Logs {
-                    self.log_editor_dirty = true;
-                    self.sync_logs_if_visible();
-                }
-                Task::none()
-            }
             Message::SetGraphWindow(w) => {
                 self.graph_window = w;
                 Task::none()
             }
-            Message::SelectGroup(g) => {
-                self.open_menu = None;
-                self.context_menu = None;
-                self.group_menu = None;
-                self.selected_group = g;
-                Task::none()
-            }
             Message::GroupTabLeftClick(g) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 if self.selected_group == g {
                     if self
@@ -1299,14 +1287,12 @@ impl App {
                 Task::none()
             }
             Message::GroupTabRightClick(g) | Message::OpenGroupMenu(g) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.selected_group = g.clone();
                 self.group_menu = Some((g, self.cursor_pos));
                 Task::none()
             }
             Message::EditGroupFromMenu(idx) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 if let Some(sub) = self.state.subscriptions.get(idx) {
@@ -1341,7 +1327,6 @@ impl App {
                 Task::none()
             }
             Message::RowLeftClick(id) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 self.state.selected_profile_id = Some(id);
@@ -1349,7 +1334,6 @@ impl App {
                 Task::none()
             }
             Message::RowDoubleClick(id) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 self.state.selected_profile_id = Some(id);
@@ -1357,14 +1341,12 @@ impl App {
                 self.start_selected()
             }
             Message::RowRightClick(id) | Message::OpenRowMenu(id) => {
-                self.open_menu = None;
                 self.group_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.context_menu = Some((id, self.cursor_pos));
                 Task::none()
             }
             Message::RequestClipboardPaste => {
-                self.open_menu = None;
                 self.context_menu = None;
                 clipboard::read().map(Message::ClipboardRead)
             }
@@ -1375,7 +1357,10 @@ impl App {
                             self.new_profile_input = txt;
                         } else {
                             let grp = self.selected_group.clone();
-                            self.import_text_into_group(&txt, &grp);
+                            let added = self.import_text_into_group(&txt, &grp);
+                            if added > 0 {
+                                self.active_section = NavSection::Profiles;
+                            }
                         }
                     } else {
                         self.status_note = "Clipboard is empty".into();
@@ -1405,12 +1390,12 @@ impl App {
                     if self.import_text_into_group(&raw, &grp) > 0 {
                         self.new_profile_input.clear();
                         self.active_modal = None;
+                        self.active_section = NavSection::Profiles;
                     }
                 }
                 Task::none()
             }
             Message::BrowseImportFile => {
-                self.open_menu = None;
                 self.context_menu = None;
                 Task::perform(
                     async {
@@ -1439,14 +1424,16 @@ impl App {
                         LogLevelTag::Info,
                         format!("[gui] imported {n} profile(s) from '{fname}'"),
                     );
-                    if n > 0 && self.active_modal == Some(Modal::NewProfile) {
-                        self.active_modal = None;
+                    if n > 0 {
+                        if self.active_modal == Some(Modal::NewProfile) {
+                            self.active_modal = None;
+                        }
+                        self.active_section = NavSection::Profiles;
                     }
                 }
                 Task::none()
             }
             Message::ShowProfileQr(id) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 let Some(p) = self.state.profiles.iter().find(|x| x.id == id).cloned() else {
                     return Task::none();
@@ -1454,18 +1441,7 @@ impl App {
                 self.open_qr_modal(format!("{} [{}]", p.name, p.protocol), p.raw);
                 Task::none()
             }
-            Message::ShowSelectedQr => {
-                self.open_menu = None;
-                self.context_menu = None;
-                let Some(p) = self.selected_profile().cloned() else {
-                    self.status_note = "Select a profile first to show its QR code".into();
-                    return Task::none();
-                };
-                self.open_qr_modal(format!("{} [{}]", p.name, p.protocol), p.raw);
-                Task::none()
-            }
             Message::ShowSubscriptionQr(idx) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 let Some(sub) = self.state.subscriptions.get(idx).cloned() else {
@@ -1529,7 +1505,6 @@ impl App {
                 Task::none()
             }
             Message::ImportQrImage => {
-                self.open_menu = None;
                 self.context_menu = None;
                 Task::perform(
                     async {
@@ -1554,7 +1529,6 @@ impl App {
                 )
             }
             Message::ScanScreenQr => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.status_note = "Scanning screen for QR code...".into();
                 Task::perform(
@@ -1570,9 +1544,7 @@ impl App {
             }
             Message::QrDecoded(res) => {
                 match res {
-                    Ok(items) if items.is_empty() => {
-                        // User cancelled file dialog
-                    }
+                    Ok(items) if items.is_empty() => {}
                     Ok(items) => {
                         let joined = items.join("\n");
                         let grp = self.selected_group.clone();
@@ -1585,6 +1557,7 @@ impl App {
                             if self.active_modal == Some(Modal::NewProfile) {
                                 self.active_modal = None;
                             }
+                            self.active_section = NavSection::Profiles;
                         } else if let Some(sub_url) = items
                             .iter()
                             .find(|s| s.starts_with("http://") || s.starts_with("https://"))
@@ -1754,7 +1727,6 @@ impl App {
                 Task::none()
             }
             Message::UpdateSubscription(idx) => {
-                self.open_menu = None;
                 self.group_menu = None;
                 let Some(sub) = self.state.subscriptions.get(idx).cloned() else {
                     return Task::none();
@@ -1782,7 +1754,6 @@ impl App {
                 )
             }
             Message::UpdateCurrentGroupSub => {
-                self.open_menu = None;
                 if let Some(idx) = self
                     .state
                     .subscriptions
@@ -1795,7 +1766,6 @@ impl App {
                 Task::none()
             }
             Message::UpdateAllSubscriptions => {
-                self.open_menu = None;
                 let mut tasks = Vec::new();
                 for idx in 0..self.state.subscriptions.len() {
                     let sub = self.state.subscriptions[idx].clone();
@@ -1881,7 +1851,6 @@ impl App {
                 Task::none()
             }
             Message::DeleteCurrentGroup => {
-                self.open_menu = None;
                 self.group_menu = None;
                 let g = self.selected_group.clone();
                 if g == "Default" {
@@ -1913,25 +1882,21 @@ impl App {
                 Task::none()
             }
             Message::ConnectProfile(id) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.save_state();
                 self.start_selected()
             }
             Message::StopCore => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.stop_active();
                 Task::none()
             }
             Message::RestartCore => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.start_selected()
             }
             Message::ToggleConnect => {
-                self.open_menu = None;
                 self.context_menu = None;
                 if self.runtime.is_running() {
                     self.stop_active();
@@ -1960,7 +1925,6 @@ impl App {
                 Task::none()
             }
             Message::RunDiagnostic(id, kind) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 let Some(prof) = self.state.profiles.iter().find(|p| p.id == id).cloned() else {
                     return Task::none();
@@ -1968,7 +1932,6 @@ impl App {
                 self.spawn_diagnostic(prof, kind)
             }
             Message::RunDiagnosticCurrent(kind) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 let Some(prof) = self.selected_profile().cloned() else {
                     self.status_note = "Select a server first to run diagnostics".into();
@@ -1979,7 +1942,7 @@ impl App {
             Message::DiagnosticFinished(id, kind, badge, ms, out) => {
                 self.testing_ids.remove(&id);
                 self.diag_busy = false;
-                self.set_diag_output(out.clone());
+                self.set_diag_output(out);
                 if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == id) {
                     if !matches!(
                         kind,
@@ -2017,7 +1980,6 @@ impl App {
                 Task::none()
             }
             Message::TestGroup(kind) => {
-                self.open_menu = None;
                 self.context_menu = None;
                 self.group_menu = None;
                 let list: Vec<Profile> = self.visible_profiles().into_iter().cloned().collect();
@@ -2052,7 +2014,6 @@ impl App {
                 Task::batch(tasks)
             }
             Message::ClearGroupTestResults => {
-                self.open_menu = None;
                 self.group_menu = None;
                 let grp = self.selected_group.clone();
                 for p in &mut self.state.profiles {
@@ -2199,7 +2160,6 @@ impl App {
                 Task::none()
             }
             Message::RoutingModeSelected(mode) => {
-                self.open_menu = None;
                 self.state.settings.routing_mode = mode;
                 self.save_state();
                 if self.runtime.is_running() {
@@ -2221,7 +2181,7 @@ impl App {
                 if enabled && self.state.settings.core != CoreEngine::Rcore {
                     self.runtime.push_log(
                         LogLevelTag::Warn,
-                        "[geoshield] Built-in GeoShield requires the `rcore` core engine (switch Core to rcore in Core Manager)",
+                        "[geoshield] Built-in GeoShield requires the `rcore` core engine (switch Core in Settings)",
                     );
                 }
                 if self.runtime.is_running() {
@@ -2339,7 +2299,7 @@ impl App {
                     async move {
                         let Some(bin) = resolve_core_binary(CoreEngine::Rcore, &rcore_custom)
                         else {
-                            return "rcore binary not found (download rcore in Core Manager)".into();
+                            return "rcore binary not found (download rcore in Settings)".into();
                         };
                         let mut cmd = tokio::process::Command::new(&bin);
                         cmd.args(["geoshield", "restore", "--no-color"]);
@@ -2376,7 +2336,6 @@ impl App {
                 Task::none()
             }
             Message::ApplyGeoShieldAndRestart => {
-                self.active_modal = None;
                 self.save_state();
                 if self.runtime.is_running() {
                     return self.start_selected();
@@ -2425,7 +2384,6 @@ impl App {
                 Task::none()
             }
             Message::ToggleAllowLan(v) => {
-                self.open_menu = None;
                 self.state.settings.allow_lan = v;
                 self.save_state();
                 Task::none()
@@ -2467,6 +2425,9 @@ impl App {
             Message::ThemeSelected(t) => {
                 self.state.settings.theme = t;
                 self.save_state();
+                if let Some(id) = self.main_window_id {
+                    return self.apply_fx_task(id);
+                }
                 Task::none()
             }
             Message::WindowOpacityChanged(val) => {
@@ -2474,8 +2435,16 @@ impl App {
                 self.state.settings.window_opacity = clamped;
                 self.save_state();
                 if let Some(id) = self.main_window_id {
-                    return window_fx::apply_window_opacity(id, clamped)
-                        .map(Message::OpacityApplied);
+                    return self.apply_fx_task(id);
+                }
+                Task::none()
+            }
+            Message::ToggleWindowBlur(enabled) => {
+                self.state.settings.window_blur = enabled;
+                self.fx_logged = false;
+                self.save_state();
+                if let Some(id) = self.main_window_id {
+                    return self.apply_fx_task(id);
                 }
                 Task::none()
             }
@@ -2529,7 +2498,6 @@ impl App {
                 Task::none()
             }
             Message::CheckExitAndUnlocks => {
-                self.open_menu = None;
                 self.context_menu = None;
                 let Some(pid) = self.running_profile_id else {
                     self.status_note = "Connect to a profile first to check Exit IP & Unlocks".into();
@@ -2623,7 +2591,6 @@ impl App {
                 Task::none()
             }
             Message::RunSpeedTest => {
-                self.open_menu = None;
                 self.context_menu = None;
                 let Some(pid) = self.running_profile_id else {
                     self.status_note = "Connect to a profile first to run Speed Test".into();
@@ -2702,8 +2669,8 @@ impl App {
                 Task::none()
             }
             Message::GlobalShortcut(act) => match act {
+                GlobalKeyAction::Section(sec) => self.update(Message::SelectSection(sec)),
                 GlobalKeyAction::Escape => {
-                    self.open_menu = None;
                     self.context_menu = None;
                     self.group_menu = None;
                     if self.editing_sub_idx.is_some() {
@@ -2736,7 +2703,7 @@ impl App {
                     Task::none()
                 }
                 GlobalKeyAction::DeleteSelected => {
-                    if self.active_modal.is_none() {
+                    if self.active_modal.is_none() && self.active_section == NavSection::Profiles {
                         return self.update(Message::DeleteSelectedProfile);
                     }
                     Task::none()
@@ -2745,34 +2712,34 @@ impl App {
         }
     }
 
+    // =========================================================================
+    // Usque-Style Shell View: Left Navigation Rail + Main Content Canvas
+    // =========================================================================
+
     fn view(&self, _id: window::Id) -> Element<'_, Message> {
-        let bottom_portion = (self.bottom_panel_ratio * 1000.0).round().clamp(150.0, 780.0) as u16;
-        let top_portion = 1000u16.saturating_sub(bottom_portion).max(150);
-
-        let splitter = mouse_area(
-            container(
-                text("······")
-                    .size(10)
-                    .color(Color::from_rgb(0.45, 0.50, 0.56)),
-            )
-            .width(Length::Fill)
-            .height(Length::Fixed(10.0))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-        )
-        .interaction(mouse::Interaction::ResizingVertically)
-        .on_press(Message::StartSplitterDrag);
-
         let opacity = self.state.settings.window_opacity;
-        let base = container(
-            column![
-                self.view_toolbar(),
-                self.view_group_bar(),
-                self.view_selected_action_strip(),
-                self.view_server_table(top_portion),
-                splitter,
-                self.view_bottom_panel(bottom_portion),
-                self.view_status_bar(),
+
+        let main_content: Element<'_, Message> = match self.active_section {
+            NavSection::Home => self.view_home_section(),
+            NavSection::Profiles => self.view_profiles_section(),
+            NavSection::Activity => self.view_activity_section(),
+            NavSection::Proxy => self.view_proxy_section(),
+            NavSection::Settings => self.view_settings_section(),
+        };
+
+        let workspace = container(
+            row![
+                self.view_nav_rail(),
+                rule::vertical(1),
+                container(main_content)
+                    .padding(Padding {
+                        top: 20.0,
+                        right: 22.0,
+                        bottom: 18.0,
+                        left: 22.0,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill),
             ]
             .spacing(0),
         )
@@ -2780,24 +2747,14 @@ impl App {
         .height(Length::Fill)
         .style(move |t| theme::app_surface(t, opacity));
 
-        let mut layers = stack![base];
+        let mut layers = stack![workspace];
 
-        // Top dropdown menu overlay (Program / Settings / Groups / Routing / Tools)
-        if let Some(menu) = self.open_menu {
-            layers = layers.push(self.view_top_menu_overlay(menu));
-        }
-
-        // Row context menu overlay (right-click or Actions ▾)
         if let Some((pid, pos)) = self.context_menu {
             layers = layers.push(self.view_context_menu_overlay(pid, pos));
         }
-
-        // Group / Subscription tab menu overlay (Throne-style left-click active tab / right-click any tab / sub name)
         if let Some((ref grp, pos)) = self.group_menu {
             layers = layers.push(self.view_group_menu_overlay(grp, pos));
         }
-
-        // Modal dialog overlay (First-run Core Setup, Core Manager, Settings, Groups, New Profile)
         if let Some(modal) = self.active_modal {
             layers = layers.push(self.view_modal_overlay(modal));
         }
@@ -2805,146 +2762,630 @@ impl App {
         layers.into()
     }
 
-    /// Throne 1.4.7 top toolbar with colored minimalist vector icons:
-    /// [Program ▾] [Settings ▾] [Groups ▾] [Routing ▾] [Tools ▾]  (▶)  [☐ Tun Mode / ☐ System Proxy [HTTP ▾]]   [Core pill]
-    fn view_toolbar(&self) -> Element<'_, Message> {
-        let is_light = self.state.settings.theme == AppTheme::Light;
+    /// Compact Usque left navigation rail (`84px` wide) with top brand mark + status dot
+    /// and 5 vertical Ember-highlighted destinations.
+    fn view_nav_rail(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         let opacity = self.state.settings.window_opacity;
-        let tool_btn = |glyph: ToolbarGlyph, label: &'static str, menu: TopMenu| {
-            let is_open = self.open_menu == Some(menu);
-            button(
-                container(
-                    column![
-                        toolbar_icon(glyph, is_light),
-                        text(format!("{label} ▾")).size(11),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
-            )
-            .width(Length::Fixed(76.0))
-            .height(Length::Fixed(48.0))
-            .padding([4, 4])
-            .style(move |t, s| theme::toolbar_button(t, s, is_open))
-            .on_press(Message::ToggleTopMenu(menu))
-        };
-
         let running = self.runtime.is_running();
-        let power_btn = button(
-            container(
-                column![
-                    toolbar_icon(
-                        if running {
-                            ToolbarGlyph::Stop
+
+        let brand_header = container(
+            column![
+                row![
+                    nav_icon(NavGlyph::Brand, theme::accent(light), 24.0),
+                    text("●")
+                        .size(9)
+                        .color(if running {
+                            theme::success(light)
                         } else {
-                            ToolbarGlyph::Start
-                        },
-                        is_light
-                    ),
-                    text(if running { "Stop" } else { "Start" }).size(11),
+                            theme::text_muted(light)
+                        }),
                 ]
-                .spacing(2)
+                .spacing(4)
+                .align_y(Alignment::Center),
+                text("rcore")
+                    .size(11.5)
+                    .color(theme::text_primary(light)),
+            ]
+            .spacing(3)
+            .align_x(Alignment::Center),
+        )
+        .padding(Padding {
+            top: 14.0,
+            bottom: 14.0,
+            left: 4.0,
+            right: 4.0,
+        })
+        .width(Length::Fill)
+        .center_x(Length::Fill);
+
+        let rail_item = |glyph: NavGlyph, label: &'static str, sec: NavSection| {
+            let active = self.active_section == sec;
+            let icon_col = if active {
+                theme::accent(light)
+            } else {
+                theme::text_muted(light)
+            };
+            button(
+                column![
+                    nav_icon(glyph, icon_col, 20.0),
+                    text(label).size(11),
+                ]
+                .spacing(4)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
             )
             .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-        )
-        .width(Length::Fixed(76.0))
-        .height(Length::Fixed(48.0))
-        .padding([4, 4])
-        .style(move |t, s| theme::power_button(t, s, running))
-        .on_press(Message::ToggleConnect);
+            .padding([9, 4])
+            .style(move |t, s| theme::nav_rail_button(t, s, active))
+            .on_press(Message::SelectSection(sec))
+        };
 
-        let sys_toggles = column![
+        let footer_actions = column![
+            button(
+                container(text("Tray").size(10.5).color(theme::text_muted(light)))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([5, 4])
+            .style(|t, s| theme::menu_item(t, s, false))
+            .on_press(Message::HideToTray),
+            button(
+                container(text("Exit").size(10.5).color(theme::danger(light)))
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([5, 4])
+            .style(|t, s| theme::menu_item(t, s, true))
+            .on_press(Message::ExitApp),
+        ]
+        .spacing(2);
+
+        container(
+            column![
+                brand_header,
+                rail_item(NavGlyph::Home, "Home", NavSection::Home),
+                rail_item(NavGlyph::Profiles, "Profiles", NavSection::Profiles),
+                rail_item(NavGlyph::Activity, "Activity", NavSection::Activity),
+                rail_item(NavGlyph::Proxy, "Proxy", NavSection::Proxy),
+                rail_item(NavGlyph::Settings, "Settings", NavSection::Settings),
+                space::vertical(),
+                rule::horizontal(1),
+                footer_actions,
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fixed(86.0))
+        .height(Length::Fill)
+        .padding([6, 8])
+        .style(move |t| theme::rail_surface(t, opacity))
+        .into()
+    }
+
+    // =========================================================================
+    // 1. HOME DASHBOARD (Usque-inspired Hero Ring + Quick Controls + Smooth Traffic)
+    // =========================================================================
+
+    fn view_home_section(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let running = self.runtime.is_running();
+        let s = &self.state.settings;
+
+        let active_prof = self
+            .running_profile_id
+            .and_then(|rid| self.state.profiles.iter().find(|p| p.id == rid))
+            .or_else(|| self.selected_profile());
+
+        let group_label = active_prof
+            .map(|p| p.group.as_str())
+            .unwrap_or(self.selected_group.as_str());
+        let profile_name = active_prof
+            .map(|p| p.name.as_str())
+            .unwrap_or("No profile selected — paste with Ctrl+V");
+        let protocol_label = active_prof
+            .map(|p| p.protocol.as_str())
+            .unwrap_or("—");
+
+        let location_label = if running {
+            self.active_exit_info
+                .as_ref()
+                .map(|e| e.location.clone())
+                .or_else(|| active_prof.and_then(|p| p.exit_location.clone()))
+                .or_else(|| active_prof.map(|p| format!("{}:{}", p.address, p.port)))
+                .unwrap_or_else(|| "Detecting exit...".into())
+        } else {
+            active_prof
+                .map(|p| format!("{}:{}", p.address, p.port))
+                .unwrap_or_else(|| "Add a profile to get started".into())
+        };
+
+        let duration_str = if running {
+            let secs = self.runtime.uptime_secs();
+            format!(
+                "{:02}:{:02}:{:02}",
+                secs / 3600,
+                (secs % 3600) / 60,
+                secs % 60
+            )
+        } else {
+            "00:00:00".into()
+        };
+
+        let routing_short = match s.routing_mode {
+            RoutingMode::RuleBypassIran => "Bypass Iran",
+            RoutingMode::RuleBypassLan => "Bypass LAN",
+            RoutingMode::Global => "Global",
+            RoutingMode::Direct => "Direct",
+        };
+
+        let (gs_status, gs_col) = if s.geoshield_enabled && running && s.core == CoreEngine::Rcore {
+            ("Active", theme::success(light))
+        } else if s.geoshield_enabled {
+            ("Armed", theme::accent(light))
+        } else {
+            ("Off", theme::text_muted(light))
+        };
+
+        let status_color = if running {
+            theme::success(light)
+        } else {
+            theme::text_muted(light)
+        };
+
+        let ring_btn = button(connection_ring(running, light))
+            .padding(0)
+            .style(theme::transparent_button)
+            .on_press(Message::ToggleConnect);
+
+        let metric_col = |label: &'static str, value: String| {
+            column![
+                text(label).size(11.5).color(theme::text_muted(light)),
+                text(value).size(14.5).color(theme::text_primary(light)),
+            ]
+            .spacing(3)
+            .width(Length::FillPortion(1))
+        };
+
+        let latency_speed_line = {
+            let mut parts = Vec::new();
+            if let Some(p) = active_prof {
+                if let Some(ms) = p.latency_ms {
+                    parts.push(format!("{ms} ms"));
+                }
+                if let Some(mbps) = p.speed_mbps {
+                    parts.push(format!("{mbps:.1} Mbps"));
+                }
+            }
+            if parts.is_empty() {
+                if running {
+                    format!("Core: {}", s.core.binary_name())
+                } else {
+                    self.status_note.clone()
+                }
+            } else {
+                parts.join("  •  ")
+            }
+        };
+
+        let core_chip_col = theme::accent(light);
+        let hero_info = column![
             row![
-                checkbox(self.state.settings.system_tun)
-                    .label("Tun Mode")
-                    .on_toggle(Message::ToggleTun)
-                    .size(15)
-                    .text_size(12),
-                checkbox(self.state.settings.geoshield_enabled)
-                    .label("GeoShield")
-                    .on_toggle(Message::ToggleGeoShield)
-                    .size(15)
-                    .text_size(12),
-                button(text("⚙").size(11))
-                    .padding([1, 6])
-                    .style(|t, s| theme::range_button(t, s, false))
-                    .on_press(Message::OpenModal(Modal::GeoShieldSettings)),
+                text(format!("{group_label}  •  {}", truncate_middle(profile_name, 34)))
+                    .size(12.5)
+                    .color(theme::text_muted(light)),
+                space::horizontal(),
+                button(text("Switch >").size(12))
+                    .padding([2, 8])
+                    .style(theme::link_button)
+                    .on_press(Message::SelectSection(NavSection::Profiles)),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text("●").size(13).color(status_color),
+                text(if running { "Connected" } else { "Disconnected" })
+                    .size(26)
+                    .color(theme::text_primary(light)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                text(truncate_middle(&location_label, 30))
+                    .size(14)
+                    .color(theme::text_primary(light)),
+                container(
+                    text(s.core.binary_name().to_uppercase())
+                        .size(10)
+                        .color(core_chip_col),
+                )
+                .padding([2, 8])
+                .style(move |_| theme::status_chip(core_chip_col)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            space::vertical().height(Length::Fixed(4.0)),
+            row![
+                metric_col("Protocol", protocol_label.to_string()),
+                metric_col("Routing", routing_short.to_string()),
+                metric_col("Duration", duration_str),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
+            space::vertical().height(Length::Fixed(4.0)),
+            row![
+                nav_icon(NavGlyph::Profiles, theme::text_muted(light), 14.0),
+                text(latency_speed_line)
+                    .size(12)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+            row![
+                nav_icon(NavGlyph::Shield, gs_col, 14.0),
+                text("GeoShield")
+                    .size(12)
+                    .color(theme::text_muted(light)),
+                text(gs_status).size(12).color(gs_col),
+                if s.geoshield_enabled && s.geoshield_kill_switch {
+                    Element::from(
+                        text("  •  Kill Switch")
+                            .size(11.5)
+                            .color(gs_col),
+                    )
+                } else {
+                    Element::from(space::horizontal().width(Length::Fixed(1.0)))
+                },
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+
+        let hero_footer = button(
+            row![
+                nav_icon(NavGlyph::Details, theme::text_muted(light), 15.0),
+                text("Connection details & diagnostics")
+                    .size(12.5)
+                    .color(theme::text_primary(light)),
+                space::horizontal(),
+                text(if self.active_vpn_apps.is_empty() {
+                    "View >".to_string()
+                } else {
+                    format!("{} app(s) active >", self.active_vpn_apps.len())
+                })
+                .size(12)
+                .color(theme::text_muted(light)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([9, 10])
+        .style(theme::card_footer_button)
+        .on_press(Message::SelectSection(NavSection::Activity));
+
+        let hero_card = container(
+            column![
+                row![
+                    container(ring_btn)
+                        .center_x(Length::Shrink)
+                        .center_y(Length::Shrink),
+                    hero_info,
+                ]
+                .spacing(22)
+                .align_y(Alignment::Center),
+                space::vertical().height(Length::Fixed(6.0)),
+                rule::horizontal(1),
+                hero_footer,
+            ]
+            .spacing(10),
+        )
+        .padding(Padding {
+            top: 20.0,
+            right: 22.0,
+            bottom: 12.0,
+            left: 22.0,
+        })
+        .width(Length::FillPortion(62))
+        .height(Length::Fill)
+        .style(move |t| theme::card(t, opacity));
+
+        // Right Quick Controls Card (TUN + System Proxy + GeoShield + Local Proxies)
+        let toggle_row = |glyph: NavGlyph,
+                          title: &'static str,
+                          subtitle: &'static str,
+                          enabled: bool,
+                          on_toggle: Message| {
+            let ic_col = if enabled {
+                theme::accent(light)
+            } else {
+                theme::text_muted(light)
+            };
+            row![
+                container(nav_icon(glyph, ic_col, 18.0))
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(move |t| theme::icon_badge(t, enabled)),
+                column![
+                    text(title).size(14).color(theme::text_primary(light)),
+                    text(subtitle).size(11.5).color(theme::text_muted(light)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(pill_switch(enabled, light))
+                    .padding(0)
+                    .style(theme::transparent_button)
+                    .on_press(on_toggle),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+        };
+
+        let host = s.listen_host();
+        let mut local_proxies = column![
+            row![
+                text("Local proxies")
+                    .size(13.5)
+                    .color(theme::text_primary(light)),
+                space::horizontal(),
+                button(text("Manage proxies >").size(12))
+                    .padding([2, 6])
+                    .style(theme::link_button)
+                    .on_press(Message::SelectSection(NavSection::Settings)),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text("HTTP")
+                    .width(Length::Fixed(64.0))
+                    .size(12)
+                    .color(theme::text_muted(light)),
+                text(format!("{host}:{}", s.http_port))
+                    .font(Font::MONOSPACE)
+                    .size(12.5)
+                    .color(theme::text_primary(light)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
             row![
-                checkbox(self.state.settings.system_proxy)
-                    .label("System Proxy")
-                    .on_toggle(Message::ToggleSystemProxy)
-                    .size(15)
-                    .text_size(12),
-                pick_list(
-                    &SystemProxyMode::ALL[..],
-                    Some(self.state.settings.system_proxy_mode),
-                    Message::SystemProxyModeSelected,
-                )
-                .text_size(11)
-                .padding([2, 6]),
+                text("SOCKS5")
+                    .width(Length::Fixed(64.0))
+                    .size(12)
+                    .color(theme::text_muted(light)),
+                text(format!("{host}:{}", s.socks_port))
+                    .font(Font::MONOSPACE)
+                    .size(12.5)
+                    .color(theme::text_primary(light)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(4);
+        .spacing(6);
 
-        let core_ready = !self.core_status(self.state.settings.core).starts_with("Not found");
-        let core_badge = button(
-            row![
-                text("●").size(10).color(if core_ready {
-                    Color::from_rgb(0.22, 0.78, 0.44)
-                } else {
-                    Color::from_rgb(0.95, 0.45, 0.45)
-                }),
-                text(format!("Core: {}", self.state.settings.core.short_label())).size(11),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 10])
-        .style(|t, s| theme::toolbar_button(t, s, false))
-        .on_press(Message::OpenModal(Modal::CoreManager));
+        if s.geoshield_enabled && s.geoshield_bridge_enabled && s.geoshield_bridge_port > 0 {
+            local_proxies = local_proxies.push(
+                row![
+                    text("BRIDGE")
+                        .width(Length::Fixed(64.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text(format!("127.0.0.1:{}", s.geoshield_bridge_port))
+                        .font(Font::MONOSPACE)
+                        .size(12.5)
+                        .color(theme::text_primary(light)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
 
-        container(
-            row![
-                tool_btn(ToolbarGlyph::Program, "Program", TopMenu::Program),
-                tool_btn(ToolbarGlyph::Settings, "Settings", TopMenu::Settings),
-                tool_btn(ToolbarGlyph::Groups, "Groups", TopMenu::Groups),
-                tool_btn(ToolbarGlyph::Routing, "Routing", TopMenu::Routing),
-                tool_btn(ToolbarGlyph::Tools, "Tools", TopMenu::Tools),
-                space::horizontal().width(Length::Fixed(4.0)),
-                power_btn,
-                space::horizontal().width(Length::Fixed(6.0)),
-                sys_toggles,
-                space::horizontal(),
-                core_badge,
+        let controls_card = container(
+            column![
+                toggle_row(
+                    NavGlyph::Tun,
+                    "TUN",
+                    "Captures traffic from apps on this device",
+                    s.system_tun,
+                    Message::ToggleTun(!s.system_tun),
+                ),
+                toggle_row(
+                    NavGlyph::SysProxy,
+                    "System proxy",
+                    "Routes OS apps through local proxy",
+                    s.system_proxy,
+                    Message::ToggleSystemProxy(!s.system_proxy),
+                ),
+                row![
+                    space::horizontal().width(Length::Fixed(48.0)),
+                    text("Mode:")
+                        .size(11.5)
+                        .color(theme::text_muted(light)),
+                    pick_list(
+                        &SystemProxyMode::ALL[..],
+                        Some(s.system_proxy_mode),
+                        Message::SystemProxyModeSelected,
+                    )
+                    .text_size(11.5)
+                    .padding([3, 8]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                toggle_row(
+                    NavGlyph::Shield,
+                    "GeoShield",
+                    "Sync timezone, block WebRTC & IPv6 leaks",
+                    s.geoshield_enabled,
+                    Message::ToggleGeoShield(!s.geoshield_enabled),
+                ),
+                space::vertical(),
+                rule::horizontal(1),
+                local_proxies,
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+            .spacing(12),
         )
-        .padding([6, 10])
+        .padding(Padding {
+            top: 20.0,
+            right: 20.0,
+            bottom: 16.0,
+            left: 20.0,
+        })
+        .width(Length::FillPortion(38))
+        .height(Length::Fill)
+        .style(move |t| theme::card(t, opacity));
+
+        // Bottom Full-Width Smooth Traffic Card (matches Usque's Traffic card!)
+        let mut range_pills = row![].spacing(4).align_y(Alignment::Center);
+        for w in GraphWindow::ALL {
+            let active = self.graph_window == w;
+            range_pills = range_pills.push(
+                button(text(w.label()).size(11))
+                    .padding([3, 8])
+                    .style(move |t, st| theme::range_button(t, st, active))
+                    .on_press(Message::SetGraphWindow(w)),
+            );
+        }
+
+        let down_now = if running {
+            format_speed(self.traffic.current_down_bps)
+        } else {
+            "0 B/s".into()
+        };
+        let up_now = if running {
+            format_speed(self.traffic.current_up_bps)
+        } else {
+            "0 B/s".into()
+        };
+
+        let traffic_header = row![
+            column![
+                text("Traffic")
+                    .size(15.5)
+                    .color(theme::text_primary(light)),
+                row![
+                    text(self.graph_window.subtitle())
+                        .size(11.5)
+                        .color(theme::text_muted(light)),
+                    space::horizontal().width(Length::Fixed(10.0)),
+                    range_pills,
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4),
+            space::horizontal(),
+            column![
+                text("↓ Download")
+                    .size(11.5)
+                    .color(theme::inbound(light)),
+                text(down_now)
+                    .size(22)
+                    .color(theme::text_primary(light)),
+                text(format!("Total {}", format_total_bytes(self.traffic.total_down)))
+                    .size(10.5)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2)
+            .align_x(Alignment::End),
+            space::horizontal().width(Length::Fixed(28.0)),
+            column![
+                text("↑ Upload")
+                    .size(11.5)
+                    .color(theme::outbound(light)),
+                text(up_now)
+                    .size(22)
+                    .color(theme::text_primary(light)),
+                text(format!("Total {}", format_total_bytes(self.traffic.total_up)))
+                    .size(10.5)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2)
+            .align_x(Alignment::End),
+        ]
+        .align_y(Alignment::Center);
+
+        let traffic_card = container(
+            column![
+                traffic_header,
+                canvas(SpeedGraph {
+                    history: &self.traffic.history,
+                    window: self.graph_window,
+                    is_light: light,
+                    opacity,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+            ]
+            .spacing(10),
+        )
+        .padding(Padding {
+            top: 16.0,
+            right: 22.0,
+            bottom: 14.0,
+            left: 22.0,
+        })
         .width(Length::Fill)
-        .style(move |t| theme::toolbar_surface(t, opacity))
-        .into()
+        .height(Length::FillPortion(46))
+        .style(move |t| theme::card(t, opacity));
+
+        let top_row = row![hero_card, controls_card]
+            .spacing(16)
+            .width(Length::Fill)
+            .height(Length::FillPortion(54));
+
+        column![top_row, traffic_card]
+            .spacing(16)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
-    /// Throne Group Tabs Strip (`[ Default ] [ Sub1 ] [ + ] ... [ search ] [ filter ]`).
-    fn view_group_bar(&self) -> Element<'_, Message> {
-        let is_light = self.state.settings.theme == AppTheme::Light;
-        let mut tabs = row![].spacing(2).align_y(Alignment::Center);
+    // =========================================================================
+    // 2. PROFILES SECTION (Groups + Throne Left/Right Sub Menu + Full Server Table)
+    // =========================================================================
+
+    fn view_profiles_section(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+
+        let header = row![
+            column![
+                text("Profiles").size(22).color(theme::text_primary(light)),
+                text("Double-click a server to connect, right-click for actions, or click active group tab for subscription options")
+                    .size(11.5)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text("+ Add").size(12))
+                .padding([6, 12])
+                .style(|t, s| theme::action_pill(t, s, true))
+                .on_press(Message::OpenModal(Modal::NewProfile)),
+            button(text("Paste").size(12))
+                .padding([6, 10])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::RequestClipboardPaste),
+            button(text("File").size(12))
+                .padding([6, 10])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::BrowseImportFile),
+            button(text("Scan QR").size(12))
+                .padding([6, 10])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::ScanScreenQr),
+            button(text("Groups").size(12))
+                .padding([6, 10])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::OpenModal(Modal::GroupsManager)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        // Group tabs with Throne left-click on active tab + right-click on any tab
+        let mut tabs = row![].spacing(6).align_y(Alignment::Center);
         for g in self.groups_list() {
             let active = self.selected_group == g;
             let label = if active { format!("{g} ▾") } else { g.clone() };
@@ -2960,118 +3401,56 @@ impl App {
         }
         tabs = tabs.push(
             button(text("+").size(12))
-                .padding([5, 9])
+                .padding([5, 10])
                 .style(|t, s| theme::tab_button(t, s, false))
                 .on_press(Message::OpenModal(Modal::GroupsManager)),
         );
 
-        let mut bar = row![tabs, space::horizontal()].spacing(6).align_y(Alignment::Center);
+        let mut group_bar = row![tabs, space::horizontal()]
+            .spacing(8)
+            .align_y(Alignment::Center);
         if self.show_search {
-            bar = bar.push(
+            group_bar = group_bar.push(
                 text_input("Filter address / name / protocol...", &self.search_query)
                     .on_input(Message::SearchChanged)
                     .width(Length::Fixed(220.0))
                     .size(12)
-                    .padding([3, 8]),
+                    .padding([4, 10]),
             );
         }
-        bar = bar.push(
-            button(text("Paste (Ctrl+V)").size(11))
-                .padding([4, 9])
+        group_bar = group_bar.push(
+            button(text("Test Group").size(11.5))
+                .padding([5, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
-                .on_press(Message::RequestClipboardPaste),
+                .on_press(Message::TestGroup(DiagnosticKind::RealDelay)),
         );
-        bar = bar.push(
-            button(filter_icon(is_light))
-                .padding([5, 8])
-                .style(move |t, s| theme::range_button(t, s, self.show_search))
+        let show_search = self.show_search;
+        group_bar = group_bar.push(
+            button(filter_icon(light))
+                .padding([5, 9])
+                .style(move |t, s| theme::range_button(t, s, show_search))
                 .on_press(Message::ToggleSearch),
         );
 
-        container(bar)
-            .padding([5, 10])
-            .width(Length::Fill)
-            .into()
-    }
+        // Selected profile quick action bar
+        let action_strip = self.view_selected_action_strip();
 
-    /// Compact quick-action strip for the left-clicked/selected profile so all `rcore`
-    /// tests (Real-Delay, WS Test, TCPing, ICMP Ping, Loss, All, Info) & Actions menu are 1 left-click away.
-    fn view_selected_action_strip(&self) -> Element<'_, Message> {
-        let Some(sel) = self.selected_profile() else {
-            return container(
-                row![
-                    text("Tip: Press Ctrl+V anywhere to paste share links or sing-box JSON, or click Program ▾ -> Add profile from File(s).")
-                        .size(11)
-                        .color(Color::from_rgb(0.60, 0.65, 0.72)),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([3, 12])
-            .width(Length::Fill)
-            .into();
-        };
-
-        let pid = sel.id;
-        let is_running_this = self.runtime.is_running() && self.running_profile_id == Some(pid);
-
-        let pill = |label: &'static str, msg: Message, accent: bool| {
-            button(text(label).size(11))
-                .padding([3, 8])
-                .style(move |t, s| theme::action_pill(t, s, accent))
-                .on_press(msg)
-        };
-
-        container(
+        // Server Table
+        let table_header = container(
             row![
-                text(format!("Selected: {} [{}]", sel.name, sel.protocol))
-                    .size(11)
-                    .color(Color::from_rgb(0.75, 0.80, 0.86)),
-                space::horizontal(),
-                if is_running_this {
-                    pill("■ Stop", Message::StopCore, false)
-                } else {
-                    pill("▶ Start", Message::ConnectProfile(pid), true)
-                },
-                pill("Real-Delay", Message::RunDiagnostic(pid, DiagnosticKind::RealDelay), false),
-                pill("WS Test", Message::RunDiagnostic(pid, DiagnosticKind::Ws), false),
-                pill("TCPing", Message::RunDiagnostic(pid, DiagnosticKind::Tcping), false),
-                pill("Ping", Message::RunDiagnostic(pid, DiagnosticKind::Ping), false),
-                pill("Loss", Message::RunDiagnostic(pid, DiagnosticKind::Loss), false),
-                pill("Unlocks", Message::CheckExitAndUnlocks, false),
-                pill("Speed", Message::RunSpeedTest, false),
-                pill("All", Message::RunDiagnostic(pid, DiagnosticKind::All), false),
-                pill("Info", Message::RunDiagnostic(pid, DiagnosticKind::Info), false),
-                pill("QR", Message::ShowProfileQr(pid), false),
-                pill("Copy", Message::CopyProfileLink(pid), false),
-                pill("Menu ▾", Message::OpenRowMenu(pid), false),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([3, 10])
-        .width(Length::Fill)
-        .into()
-    }
-
-    /// Throne 1.4.7 Server Table (`# | Type | Address | Name | Latency | Exit IP | Speed | Traffic`).
-    /// Supports left-click select, double left-click connect, and right-click context menu!
-    fn view_server_table(&self, height_portion: u16) -> Element<'_, Message> {
-        let opacity = self.state.settings.window_opacity;
-        let header = container(
-            row![
-                text("#").width(Length::Fixed(30.0)).size(11),
-                text("Type").width(Length::Fixed(64.0)).size(11),
-                text("Address").width(Length::FillPortion(2)).size(11),
-                text("Name").width(Length::FillPortion(3)).size(11),
-                text("Latency").width(Length::Fixed(92.0)).size(11),
-                text("Exit IP").width(Length::Fixed(196.0)).size(11),
-                text("Speed").width(Length::Fixed(78.0)).size(11),
-                text("Traffic").width(Length::Fixed(118.0)).size(11),
+                text("#").width(Length::Fixed(30.0)).size(11).color(theme::text_muted(light)),
+                text("Type").width(Length::Fixed(68.0)).size(11).color(theme::text_muted(light)),
+                text("Address").width(Length::FillPortion(2)).size(11).color(theme::text_muted(light)),
+                text("Name").width(Length::FillPortion(3)).size(11).color(theme::text_muted(light)),
+                text("Latency").width(Length::Fixed(92.0)).size(11).color(theme::text_muted(light)),
+                text("Exit / Unlocks").width(Length::Fixed(186.0)).size(11).color(theme::text_muted(light)),
+                text("Speed").width(Length::Fixed(78.0)).size(11).color(theme::text_muted(light)),
+                text("Traffic").width(Length::Fixed(114.0)).size(11).color(theme::text_muted(light)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([5, 10])
+        .padding([7, 12])
         .width(Length::Fill)
         .style(move |t| theme::table_header(t, opacity));
 
@@ -3084,15 +3463,15 @@ impl App {
                 container(
                     column![
                         text("No profiles in this group yet.")
-                            .size(13)
-                            .color(Color::from_rgb(0.65, 0.70, 0.76)),
-                        text("Press Ctrl+V to paste vless:// / vmess:// / trojan:// / ss:// / wg:// / hy2:// links or sing-box JSON, or click Program ▾ -> Add profile from File(s).")
-                            .size(11)
-                            .color(Color::from_rgb(0.52, 0.57, 0.63)),
+                            .size(14)
+                            .color(theme::text_primary(light)),
+                        text("Press Ctrl+V to paste vless://, vmess://, trojan://, ss://, wg://, hy2:// links or sing-box JSON — or click + Add / Groups.")
+                            .size(12)
+                            .color(theme::text_muted(light)),
                     ]
                     .spacing(6),
                 )
-                .padding(24)
+                .padding(28)
                 .width(Length::Fill),
             );
         } else {
@@ -3119,28 +3498,28 @@ impl App {
                     || test_text.contains("100.0%")
                     || test_text.contains("100%");
                 let test_color = if is_testing {
-                    Color::from_rgb(0.45, 0.75, 0.98)
+                    theme::inbound(light)
                 } else if is_bad {
-                    Color::from_rgb(0.95, 0.44, 0.44)
+                    theme::danger(light)
                 } else if let Some(ms) = p.latency_ms {
                     if ms < 250 {
-                        Color::from_rgb(0.28, 0.84, 0.52)
+                        theme::success(light)
                     } else if ms < 800 {
-                        Color::from_rgb(0.96, 0.76, 0.25)
+                        theme::caution(light)
                     } else {
-                        Color::from_rgb(0.95, 0.58, 0.25)
+                        theme::accent(light)
                     }
                 } else if test_text.contains("0.0%") {
-                    Color::from_rgb(0.28, 0.84, 0.52)
+                    theme::success(light)
                 } else {
-                    Color::from_rgb(0.68, 0.73, 0.80)
+                    theme::text_muted(light)
                 };
 
                 let exit_cell: Element<'_, Message> = if is_checking_exit {
                     text("Checking...")
                         .size(11)
-                        .color(Color::from_rgb(0.45, 0.75, 0.98))
-                        .width(Length::Fixed(196.0))
+                        .color(theme::inbound(light))
+                        .width(Length::Fixed(186.0))
                         .into()
                 } else if !p.unlocks.is_empty() {
                     let mut badges = row![].spacing(3).align_y(Alignment::Center);
@@ -3157,45 +3536,42 @@ impl App {
                         badges = badges.push(
                             text(format!("+{}", p.unlocks.len() - max_show))
                                 .size(9.5)
-                                .color(Color::from_rgb(0.68, 0.73, 0.80)),
+                                .color(theme::text_muted(light)),
                         );
                     }
                     container(badges)
-                        .width(Length::Fixed(196.0))
+                        .width(Length::Fixed(186.0))
                         .clip(true)
                         .into()
                 } else if let Some(ref loc) = p.exit_location {
-                    text(truncate_middle(loc, 26))
+                    text(truncate_middle(loc, 24))
                         .size(11)
-                        .color(Color::from_rgb(0.76, 0.82, 0.88))
-                        .width(Length::Fixed(196.0))
+                        .color(theme::text_primary(light))
+                        .width(Length::Fixed(186.0))
                         .into()
                 } else if let Some(ref ip) = p.exit_ip {
                     text(ip.as_str())
                         .size(11)
-                        .color(Color::from_rgb(0.76, 0.82, 0.88))
-                        .width(Length::Fixed(196.0))
+                        .color(theme::text_primary(light))
+                        .width(Length::Fixed(186.0))
                         .into()
                 } else {
-                    text("")
-                        .width(Length::Fixed(196.0))
-                        .size(11)
-                        .into()
+                    text("").width(Length::Fixed(186.0)).size(11).into()
                 };
 
                 let (speed_str, speed_col) = if is_testing_speed {
-                    ("Testing...".to_string(), Color::from_rgb(0.45, 0.75, 0.98))
+                    ("Testing...".to_string(), theme::inbound(light))
                 } else if let Some(mbps) = p.speed_mbps {
                     let col = if mbps >= 20.0 {
-                        Color::from_rgb(0.28, 0.84, 0.52)
+                        theme::success(light)
                     } else if mbps >= 5.0 {
-                        Color::from_rgb(0.96, 0.76, 0.25)
+                        theme::caution(light)
                     } else {
-                        Color::from_rgb(0.95, 0.50, 0.35)
+                        theme::danger(light)
                     };
                     (format!("{mbps:.1} Mbps"), col)
                 } else {
-                    (String::new(), Color::from_rgb(0.68, 0.73, 0.80))
+                    (String::new(), theme::text_muted(light))
                 };
 
                 let traffic_str = if p.tx_bytes > 0 || p.rx_bytes > 0 {
@@ -3209,7 +3585,7 @@ impl App {
                 };
 
                 let idx_str = if running_this {
-                    "▶".to_string()
+                    "●".to_string()
                 } else {
                     format!("{}", idx + 1)
                 };
@@ -3220,15 +3596,22 @@ impl App {
                             .width(Length::Fixed(30.0))
                             .size(12)
                             .color(if running_this {
-                                Color::from_rgb(0.28, 0.86, 0.50)
+                                theme::success(light)
                             } else {
-                                Color::from_rgb(0.68, 0.72, 0.78)
+                                theme::text_muted(light)
                             }),
-                        text(&p.protocol).width(Length::Fixed(64.0)).size(11.5),
+                        text(&p.protocol)
+                            .width(Length::Fixed(68.0))
+                            .size(11.5)
+                            .color(theme::accent(light)),
                         text(format!("{}:{}", p.address, p.port))
                             .width(Length::FillPortion(2))
-                            .size(11.5),
-                        text(&p.name).width(Length::FillPortion(3)).size(12),
+                            .size(11.5)
+                            .color(theme::text_muted(light)),
+                        text(&p.name)
+                            .width(Length::FillPortion(3))
+                            .size(12)
+                            .color(theme::text_primary(light)),
                         text(test_text)
                             .width(Length::Fixed(92.0))
                             .size(11.5)
@@ -3239,14 +3622,14 @@ impl App {
                             .size(11)
                             .color(speed_col),
                         text(traffic_str)
-                            .width(Length::Fixed(118.0))
+                            .width(Length::Fixed(114.0))
                             .size(10.5)
-                            .color(Color::from_rgb(0.75, 0.79, 0.84)),
+                            .color(theme::text_muted(light)),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
                 )
-                .padding([5, 10])
+                .padding([7, 12])
                 .width(Length::Fill)
                 .style(move |t| theme::table_row(t, idx, selected, running_this, opacity));
 
@@ -3274,30 +3657,86 @@ impl App {
                 }
             }
         }
-        table_col = table_col.push(header);
+        table_col = table_col.push(table_header);
         table_col = table_col.push(scrollable(rows).height(Length::Fill));
 
+        let table_card = container(table_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(move |t| theme::table_surface(t, opacity));
+
+        column![header, group_bar, action_strip, table_card]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_selected_action_strip(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let Some(sel) = self.selected_profile() else {
+            return container(
+                text("Tip: Press Ctrl+V anywhere to paste share links or sing-box JSON, or click + Add.")
+                    .size(11.5)
+                    .color(theme::text_muted(light)),
+            )
+            .padding([6, 12])
+            .width(Length::Fill)
+            .style(move |t| theme::sub_card(t, opacity))
+            .into();
+        };
+
+        let pid = sel.id;
+        let is_running_this = self.runtime.is_running() && self.running_profile_id == Some(pid);
+
+        let pill = |label: &'static str, msg: Message, accent_on: bool| {
+            button(text(label).size(11))
+                .padding([4, 9])
+                .style(move |t, s| theme::action_pill(t, s, accent_on))
+                .on_press(msg)
+        };
+
         container(
-            container(table_col)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |t| theme::table_surface(t, opacity)),
+            row![
+                text(format!("{} [{}]", truncate_middle(&sel.name, 26), sel.protocol))
+                    .size(11.5)
+                    .color(theme::text_primary(light)),
+                space::horizontal(),
+                if is_running_this {
+                    pill("■ Stop", Message::StopCore, false)
+                } else {
+                    pill("▶ Connect", Message::ConnectProfile(pid), true)
+                },
+                pill("Real-Delay", Message::RunDiagnostic(pid, DiagnosticKind::RealDelay), false),
+                pill("WS", Message::RunDiagnostic(pid, DiagnosticKind::Ws), false),
+                pill("TCPing", Message::RunDiagnostic(pid, DiagnosticKind::Tcping), false),
+                pill("Ping", Message::RunDiagnostic(pid, DiagnosticKind::Ping), false),
+                pill("Loss", Message::RunDiagnostic(pid, DiagnosticKind::Loss), false),
+                pill("Unlocks", Message::CheckExitAndUnlocks, false),
+                pill("Speed", Message::RunSpeedTest, false),
+                pill("All", Message::RunDiagnostic(pid, DiagnosticKind::All), false),
+                pill("QR", Message::ShowProfileQr(pid), false),
+                pill("Copy", Message::CopyProfileLink(pid), false),
+                pill("More ▾", Message::OpenRowMenu(pid), false),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         )
-        .padding([0, 10])
+        .padding([6, 10])
         .width(Length::Fill)
-        .height(Length::FillPortion(height_portion))
+        .style(move |t| theme::sub_card(t, opacity))
         .into()
     }
 
-    /// Throne-style subscription traffic/expiry banner shown above the table header
-    /// whenever the active group's subscription response returned `subscription-userinfo` /
-    /// `profile-title` / `profile-web-page-url` / `support-url` headers.
     fn view_sub_info_bar<'a>(
         &'a self,
         sub_idx: usize,
         sub: &'a SubscriptionItem,
         info: &'a SubscriptionInfo,
     ) -> Element<'a, Message> {
+        let light = self.is_light();
         let title = info
             .profile_title
             .as_deref()
@@ -3305,7 +3744,7 @@ impl App {
             .unwrap_or(&sub.name);
 
         let sub_name_btn = button(text(format!("{title} ▾")).size(12.5))
-            .padding([2, 6])
+            .padding([3, 8])
             .style(|t, s| theme::menu_item(t, s, false))
             .on_press(Message::OpenGroupMenu(sub.name.clone()));
 
@@ -3319,11 +3758,11 @@ impl App {
                 let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
                 let pct = ((used as f64 / total as f64) * 100.0).round() as u64;
                 let bar_color = if pct >= 90 {
-                    Color::from_rgb(0.88, 0.34, 0.34)
+                    theme::danger(light)
                 } else if pct >= 75 {
-                    Color::from_rgb(0.92, 0.68, 0.20)
+                    theme::caution(light)
                 } else {
-                    Color::from_rgb(0.24, 0.72, 0.34)
+                    theme::success(light)
                 };
                 let bar_width = 132.0f32;
                 let inner_width = bar_width - 4.0;
@@ -3331,11 +3770,11 @@ impl App {
                     .round()
                     .clamp(if used > 0 { 2.0 } else { 0.0 }, inner_width);
                 let fill = container(space::horizontal().width(Length::Fixed(fill_width)))
-                    .height(Length::Fixed(8.0))
+                    .height(Length::Fixed(7.0))
                     .style(move |_theme| theme::progress_fill(bar_color));
                 let track = container(fill)
                     .width(Length::Fixed(bar_width))
-                    .height(Length::Fixed(10.0))
+                    .height(Length::Fixed(9.0))
                     .padding(1)
                     .style(theme::progress_track);
 
@@ -3347,48 +3786,36 @@ impl App {
                         format_total_bytes(total)
                     ))
                     .size(11.5)
-                    .color(Color::from_rgb(0.76, 0.80, 0.85)),
+                    .color(theme::text_muted(light)),
                 );
             } else {
                 bar = bar.push(
                     text(format!("{} / ∞", format_total_bytes(used)))
                         .size(11.5)
-                        .color(Color::from_rgb(0.76, 0.80, 0.85)),
+                        .color(theme::text_muted(light)),
                 );
             }
         } else if info.upload.is_some() || info.download.is_some() {
             bar = bar.push(
                 text(format!("Used: {}", format_total_bytes(used)))
                     .size(11.5)
-                    .color(Color::from_rgb(0.76, 0.80, 0.85)),
+                    .color(theme::text_muted(light)),
             );
         }
 
         if let Some(exp) = info.expire {
             let (exp_label, exp_color) = format_sub_expiry(exp);
-            bar = bar.push(
-                text("•")
-                    .size(11)
-                    .color(Color::from_rgb(0.48, 0.52, 0.58)),
-            );
+            bar = bar.push(text("•").size(11).color(theme::text_muted(light)));
             bar = bar.push(text(exp_label).size(11.5).color(exp_color));
         }
 
         bar = bar.push(space::horizontal());
 
-        let has_links = info.web_page_url.is_some() || info.support_url.is_some();
-        if has_links {
-            bar = bar.push(
-                text("|")
-                    .size(12)
-                    .color(Color::from_rgb(0.36, 0.40, 0.46)),
-            );
-        }
         if let Some(ref portal) = info.web_page_url {
             let url = portal.clone();
             bar = bar.push(
                 button(text("↗ Portal").size(11.5))
-                    .padding([2, 7])
+                    .padding([3, 8])
                     .style(|t, s| theme::menu_item(t, s, false))
                     .on_press(Message::OpenExternalUrl(url)),
             );
@@ -3397,7 +3824,7 @@ impl App {
             let url = support.clone();
             bar = bar.push(
                 button(text("✉ Support").size(11.5))
-                    .padding([2, 7])
+                    .padding([3, 8])
                     .style(|t, s| theme::menu_item(t, s, false))
                     .on_press(Message::OpenExternalUrl(url)),
             );
@@ -3405,169 +3832,82 @@ impl App {
 
         let updating = self.updating_subs.contains(&sub_idx);
         bar = bar.push(
-            button(text(if updating { "..." } else { "↻" }).size(11.5))
-                .padding([2, 7])
+            button(text(if updating { "..." } else { "↻ Update" }).size(11.5))
+                .padding([3, 8])
                 .style(|t, s| theme::menu_item(t, s, false))
                 .on_press(Message::UpdateSubscription(sub_idx)),
         );
 
         let opacity = self.state.settings.window_opacity;
         container(bar)
-            .padding([5, 12])
+            .padding([6, 12])
             .width(Length::Fill)
             .style(move |t| theme::sub_info_bar(t, opacity))
             .into()
     }
 
-    /// Throne 1.4.7 Bottom Tabbed Panel: `[ Logs ] [ Connections ] [ Diagnostics ] [ Traffic Graph ] [ Runtime Stats ]`.
-    fn view_bottom_panel(&self, height_portion: u16) -> Element<'_, Message> {
+    // =========================================================================
+    // 3. ACTIVITY SECTION (Connections + Logs + Diagnostics + Runtime Stats)
+    // =========================================================================
+
+    fn view_activity_section(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         let opacity = self.state.settings.window_opacity;
-        let btab = |label: &'static str, tab: BottomTab| {
-            let active = self.bottom_tab == tab;
-            button(text(label).size(12))
-                .padding([5, 12])
+
+        let seg_btn = |label: &'static str, tab: ActivityTab| {
+            let active = self.activity_tab == tab;
+            button(text(label).size(12.5))
+                .padding([6, 14])
                 .style(move |t, s| theme::tab_button(t, s, active))
-                .on_press(Message::SwitchBottomTab(tab))
+                .on_press(Message::SwitchActivityTab(tab))
         };
 
-        let tab_bar = row![
-            btab("Logs", BottomTab::Logs),
-            btab("Connections", BottomTab::Connections),
-            btab("Diagnostics", BottomTab::Diagnostics),
-            btab("Traffic Graph", BottomTab::TrafficGraph),
-            btab("Runtime Stats", BottomTab::RuntimeStats),
+        let header = row![
+            column![
+                text("Activity & Telemetry")
+                    .size(22)
+                    .color(theme::text_primary(light)),
+                text("Live routed connections, active VPN applications, structured core logs, and diagnostics")
+                    .size(11.5)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2),
             space::horizontal(),
+            seg_btn("Connections", ActivityTab::Connections),
+            seg_btn("Logs", ActivityTab::Logs),
+            seg_btn("Diagnostics", ActivityTab::Diagnostics),
+            seg_btn("Runtime Stats", ActivityTab::RuntimeStats),
         ]
-        .spacing(2)
+        .spacing(6)
         .align_y(Alignment::Center);
 
-        let body: Element<'_, Message> = match self.bottom_tab {
-            BottomTab::TrafficGraph => self.view_traffic_graph_tab(),
-            BottomTab::Logs => self.view_logs_tab(),
-            BottomTab::Connections => self.view_connections_tab(),
-            BottomTab::Diagnostics => self.view_diagnostics_tab(),
-            BottomTab::RuntimeStats => self.view_runtime_stats_tab(),
+        let body: Element<'_, Message> = match self.activity_tab {
+            ActivityTab::Connections => self.view_connections_tab(),
+            ActivityTab::Logs => self.view_logs_tab(),
+            ActivityTab::Diagnostics => self.view_diagnostics_tab(),
+            ActivityTab::RuntimeStats => self.view_runtime_stats_tab(),
         };
 
-        container(
-            column![
-                tab_bar,
-                container(body)
-                    .padding(8)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |t| theme::panel(t, opacity)),
-            ]
-            .spacing(0),
-        )
-        .padding(Padding {
-            top: 0.0,
-            right: 10.0,
-            bottom: 6.0,
-            left: 10.0,
-        })
-        .width(Length::Fill)
-        .height(Length::FillPortion(height_portion))
-        .into()
-    }
-
-    /// Pixel-faithful Throne Traffic Graph tab:
-    /// Left 78%: Canvas (Y ticks, X timestamps, hatched `Stopped` overlay, Down/Up lines)
-    /// Right 22%: `[ 1m ] [ 2m ] [ 5m ] [ 10m ]`, `— ↓ Down  -- ↑ Up`, `● Proxy`, `● Session`
-    fn view_traffic_graph_tab(&self) -> Element<'_, Message> {
-        let is_light = self.state.settings.theme == AppTheme::Light;
-        let opacity = self.state.settings.window_opacity;
-        let running = self.runtime.is_running();
-
-        let chart = container(
-            canvas(SpeedGraph {
-                history: &self.traffic.history,
-                window: self.graph_window,
-                is_light,
-                opacity,
-            })
+        let body_card = container(body)
+            .padding(14)
             .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::FillPortion(8))
-        .height(Length::Fill)
-        .style(move |t| theme::terminal_box(t, opacity));
+            .height(Length::Fill)
+            .style(move |t| theme::card(t, opacity));
 
-        let mut range_row = row![].spacing(4).align_y(Alignment::Center);
-        for w in GraphWindow::ALL {
-            let active = self.graph_window == w;
-            range_row = range_row.push(
-                button(text(w.label()).size(11))
-                    .padding([4, 8])
-                    .style(move |t, s| theme::range_button(t, s, active))
-                    .on_press(Message::SetGraphWindow(w)),
-            );
-        }
-
-        let down_now = if running {
-            format_speed(self.traffic.current_down_bps)
-        } else {
-            "—".into()
-        };
-        let up_now = if running {
-            format_speed(self.traffic.current_up_bps)
-        } else {
-            "—".into()
-        };
-
-        let legend = container(
-            column![
-                row![space::horizontal(), range_row],
-                space::vertical().height(Length::Fixed(8.0)),
-                row![
-                    space::horizontal(),
-                    text("— ↓ Down").size(11).color(Color::from_rgb(0.75, 0.79, 0.85)),
-                    space::horizontal().width(Length::Fixed(12.0)),
-                    text("-- ↑ Up").size(11).color(Color::from_rgb(0.75, 0.79, 0.85)),
-                ],
-                row![
-                    text("●").size(11).color(Color::from_rgb(0.24, 0.58, 0.94)),
-                    text("Proxy").size(12),
-                    space::horizontal(),
-                    text(down_now).size(11).color(Color::from_rgb(0.72, 0.84, 0.96)),
-                    space::horizontal().width(Length::Fixed(10.0)),
-                    text(up_now).size(11).color(Color::from_rgb(0.66, 0.76, 0.88)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                row![
-                    text("●").size(11).color(Color::from_rgb(0.54, 0.58, 0.64)),
-                    text("Session").size(12),
-                    space::horizontal(),
-                    text(format_total_bytes(self.traffic.total_down))
-                        .size(11)
-                        .color(Color::from_rgb(0.66, 0.71, 0.78)),
-                    space::horizontal().width(Length::Fixed(10.0)),
-                    text(format_total_bytes(self.traffic.total_up))
-                        .size(11)
-                        .color(Color::from_rgb(0.66, 0.71, 0.78)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                space::vertical(),
-            ]
-            .spacing(8),
-        )
-        .padding([4, 10])
-        .width(Length::Fixed(245.0))
-        .height(Length::Fill);
-
-        row![chart, rule::vertical(1), legend]
-            .spacing(8)
+        column![header, body_card]
+            .spacing(12)
+            .width(Length::Fill)
             .height(Length::Fill)
             .into()
     }
 
     fn view_logs_tab(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
         let fbtn = |label: &'static str, f: LogFilter| {
             let active = self.log_filter == f;
-            button(text(label).size(11))
-                .padding([2, 8])
+            button(text(label).size(11.5))
+                .padding([4, 10])
                 .style(move |t, s| theme::range_button(t, s, active))
                 .on_press(Message::LogFilterChanged(f))
         };
@@ -3578,10 +3918,8 @@ impl App {
             fbtn("Warn", LogFilter::Warn),
             fbtn("Error", LogFilter::Error),
             fbtn("Debug", LogFilter::Debug),
-            space::horizontal().width(Length::Fixed(8.0)),
-            text("Level:")
-                .size(11)
-                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+            space::horizontal().width(Length::Fixed(10.0)),
+            text("Level:").size(11.5).color(theme::text_muted(light)),
             pick_list(
                 &LOG_LEVELS[..],
                 LOG_LEVELS
@@ -3590,30 +3928,26 @@ impl App {
                     .find(|l| *l == self.state.settings.log_level),
                 |s: &str| Message::LogLevelSelected(s.to_string()),
             )
-            .text_size(11)
-            .padding([2, 6]),
+            .text_size(11.5)
+            .padding([3, 8]),
             space::horizontal(),
-            text("Drag to select • Ctrl+C to copy")
-                .size(10.5)
-                .color(Color::from_rgb(0.55, 0.60, 0.66)),
-            button(text("Copy").size(11))
-                .padding([2, 9])
+            button(text("Copy").size(11.5))
+                .padding([4, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::CopyLogs),
-            button(text("Clear").size(11))
-                .padding([2, 9])
+            button(text("Clear").size(11.5))
+                .padding([4, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::ClearLogs),
         ]
-        .spacing(4)
+        .spacing(6)
         .align_y(Alignment::Center);
 
-        let opacity = self.state.settings.window_opacity;
         let editor = text_editor(&self.log_editor)
             .on_action(Message::LogEditorAction)
             .font(Font::MONOSPACE)
             .size(11.5)
-            .padding(6)
+            .padding(8)
             .height(Length::Shrink);
 
         column![
@@ -3628,12 +3962,12 @@ impl App {
             .clip(true)
             .style(move |t| theme::terminal_box(t, opacity)),
         ]
-        .spacing(6)
+        .spacing(10)
         .into()
     }
 
-    /// Throne 1.4.7 Connections Tab: live parsed destinations, protocols, outbounds, and hit counts.
     fn view_connections_tab(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         let opacity = self.state.settings.window_opacity;
         let q = self.conn_filter.trim().to_ascii_lowercase();
         let filtered: Vec<&ConnectionEntry> = self
@@ -3651,15 +3985,15 @@ impl App {
         let toolbar = row![
             text_input("Filter app / destination / outbound / protocol...", &self.conn_filter)
                 .on_input(Message::ConnFilterChanged)
-                .width(Length::Fixed(300.0))
-                .size(11.5)
-                .padding([3, 8]),
+                .width(Length::Fixed(320.0))
+                .size(12)
+                .padding([5, 10]),
             text(format!("{} tracked", filtered.len()))
-                .size(11)
-                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+                .size(11.5)
+                .color(theme::text_muted(light)),
             space::horizontal(),
-            button(text("Clear").size(11))
-                .padding([2, 9])
+            button(text("Clear").size(11.5))
+                .padding([4, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::ClearConnections),
         ]
@@ -3668,10 +4002,10 @@ impl App {
 
         let mut apps_strip = row![
             text("Apps using VPN:")
-                .size(11)
-                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+                .size(11.5)
+                .color(theme::text_muted(light)),
         ]
-        .spacing(5)
+        .spacing(6)
         .align_y(Alignment::Center);
 
         if self.active_vpn_apps.is_empty() {
@@ -3679,18 +4013,18 @@ impl App {
                 text(if self.runtime.is_running() {
                     "No active app sockets right now (browse or open an app to detect)"
                 } else {
-                    "Stopped"
+                    "Disconnected"
                 })
-                .size(11)
-                .color(Color::from_rgb(0.55, 0.60, 0.66)),
+                .size(11.5)
+                .color(theme::text_muted(light)),
             );
         } else {
             for usage in self.active_vpn_apps.iter().take(10) {
                 let active_filter = self.conn_filter.eq_ignore_ascii_case(&usage.app_name);
                 let app_for_msg = usage.app_name.clone();
                 apps_strip = apps_strip.push(
-                    button(text(format!("{} ({})", usage.app_name, usage.connections)).size(10.5))
-                        .padding([2, 7])
+                    button(text(format!("{} ({})", usage.app_name, usage.connections)).size(11))
+                        .padding([3, 9])
                         .style(move |t, s| theme::range_button(t, s, active_filter))
                         .on_press(Message::FilterByApp(app_for_msg)),
                 );
@@ -3699,17 +4033,17 @@ impl App {
 
         let header = container(
             row![
-                text("Time").width(Length::Fixed(68.0)).size(11),
-                text("App").width(Length::Fixed(116.0)).size(11),
-                text("Proto").width(Length::Fixed(72.0)).size(11),
-                text("Destination").width(Length::Fill).size(11),
-                text("Outbound").width(Length::Fixed(96.0)).size(11),
-                text("Hits").width(Length::Fixed(46.0)).size(11),
+                text("Time").width(Length::Fixed(72.0)).size(11).color(theme::text_muted(light)),
+                text("App").width(Length::Fixed(126.0)).size(11).color(theme::text_muted(light)),
+                text("Proto").width(Length::Fixed(76.0)).size(11).color(theme::text_muted(light)),
+                text("Destination").width(Length::Fill).size(11).color(theme::text_muted(light)),
+                text("Outbound").width(Length::Fixed(98.0)).size(11).color(theme::text_muted(light)),
+                text("Hits").width(Length::Fixed(48.0)).size(11).color(theme::text_muted(light)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([4, 8])
+        .padding([6, 10])
         .width(Length::Fill)
         .style(move |t| theme::table_header(t, opacity));
 
@@ -3717,24 +4051,24 @@ impl App {
         if filtered.is_empty() {
             list = list.push(
                 container(
-                    text("No connections captured yet. Connect a profile and browse to see live routes ([proxy] / [direct] / [block]).")
-                        .size(11.5)
-                        .color(Color::from_rgb(0.58, 0.63, 0.70)),
+                    text("No connections captured yet. Connect a profile and browse to inspect live apps and routes.")
+                        .size(12)
+                        .color(theme::text_muted(light)),
                 )
-                .padding(14),
+                .padding(18),
             );
         } else {
             for (idx, c) in filtered.iter().enumerate() {
                 let ob_col = if c.failed {
-                    Color::from_rgb(0.95, 0.44, 0.44)
+                    theme::danger(light)
                 } else if c.outbound.eq_ignore_ascii_case("direct") {
-                    Color::from_rgb(0.28, 0.84, 0.52)
+                    theme::success(light)
                 } else if c.outbound.eq_ignore_ascii_case("block")
                     || c.outbound.eq_ignore_ascii_case("reject")
                 {
-                    Color::from_rgb(0.95, 0.48, 0.44)
+                    theme::danger(light)
                 } else {
-                    Color::from_rgb(0.38, 0.72, 0.98)
+                    theme::inbound(light)
                 };
                 let ob_label = if c.failed {
                     format!("{} (err)", c.outbound)
@@ -3743,41 +4077,42 @@ impl App {
                 };
                 let app_text = if c.app.is_empty() { "—" } else { c.app.as_str() };
                 let app_col = if c.app.is_empty() {
-                    Color::from_rgb(0.48, 0.53, 0.60)
+                    theme::text_muted(light)
                 } else {
-                    Color::from_rgb(0.46, 0.84, 0.76)
+                    theme::accent(light)
                 };
                 list = list.push(
                     container(
                         row![
                             text(c.last_seen.as_str())
-                                .width(Length::Fixed(68.0))
-                                .size(11)
-                                .color(Color::from_rgb(0.60, 0.66, 0.73)),
-                            text(app_text)
-                                .width(Length::Fixed(116.0))
-                                .size(11)
-                                .color(app_col),
-                            text(c.protocol.as_str())
                                 .width(Length::Fixed(72.0))
                                 .size(11)
-                                .color(Color::from_rgb(0.75, 0.80, 0.86)),
+                                .color(theme::text_muted(light)),
+                            text(app_text)
+                                .width(Length::Fixed(126.0))
+                                .size(11.5)
+                                .color(app_col),
+                            text(c.protocol.as_str())
+                                .width(Length::Fixed(76.0))
+                                .size(11)
+                                .color(theme::text_muted(light)),
                             text(c.destination.as_str())
                                 .width(Length::Fill)
-                                .size(11.5),
+                                .size(11.5)
+                                .color(theme::text_primary(light)),
                             text(ob_label)
-                                .width(Length::Fixed(96.0))
-                                .size(11)
+                                .width(Length::Fixed(98.0))
+                                .size(11.5)
                                 .color(ob_col),
                             text(c.hits.to_string())
-                                .width(Length::Fixed(46.0))
+                                .width(Length::Fixed(48.0))
                                 .size(11)
-                                .color(Color::from_rgb(0.66, 0.72, 0.78)),
+                                .color(theme::text_muted(light)),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                     )
-                    .padding([4, 8])
+                    .padding([5, 10])
                     .width(Length::Fill)
                     .style(move |t| theme::table_row(t, idx, false, false, opacity)),
                 );
@@ -3790,14 +4125,87 @@ impl App {
             container(column![header, scrollable(list).height(Length::Fill)].spacing(0))
                 .width(Length::Fill)
                 .height(Length::Fill)
+                .clip(true)
                 .style(move |t| theme::terminal_box(t, opacity)),
         ]
-        .spacing(5)
+        .spacing(8)
         .into()
     }
 
-    /// Throne 1.4.7 Runtime Stats Tab: live engine, Exit GeoIP, Unlocks, Speed, RSS memory, and traffic totals.
+    fn view_diagnostics_tab(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let dbtn = |label: &'static str, kind: DiagnosticKind| {
+            button(text(label).size(11.5))
+                .padding([5, 10])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::RunDiagnosticCurrent(kind))
+        };
+
+        let url_row = row![
+            text("HTTP URL:").size(11.5).color(theme::text_muted(light)),
+            text_input("https://www.gstatic.com/generate_204", &self.state.settings.diag_url)
+                .on_input(Message::DiagUrlChanged)
+                .width(Length::FillPortion(1))
+                .size(11.5)
+                .padding([4, 8]),
+            text("WS URL:").size(11.5).color(theme::text_muted(light)),
+            text_input("wss://echo.websocket.org/", &self.state.settings.ws_url)
+                .on_input(Message::WsUrlChanged)
+                .width(Length::FillPortion(1))
+                .size(11.5)
+                .padding([4, 8]),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let btn_row = row![
+            dbtn("Real-Delay", DiagnosticKind::RealDelay),
+            dbtn("WS Test", DiagnosticKind::Ws),
+            dbtn("TCPing", DiagnosticKind::Tcping),
+            dbtn("Ping", DiagnosticKind::Ping),
+            dbtn("Loss", DiagnosticKind::Loss),
+            dbtn("All", DiagnosticKind::All),
+            dbtn("Info", DiagnosticKind::Info),
+            dbtn("GeoShield Audit", DiagnosticKind::GeoShieldCheck),
+            space::horizontal(),
+            text(if self.diag_busy { "Running..." } else { "" })
+                .size(11.5)
+                .color(theme::inbound(light)),
+            button(text("Copy").size(11.5))
+                .padding([5, 9])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CopyDiag),
+            button(text("Clear").size(11.5))
+                .padding([5, 9])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::ClearDiag),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let output_box = container(
+            scrollable(
+                text_editor(&self.diag_editor)
+                    .on_action(Message::DiagEditorAction)
+                    .font(Font::MONOSPACE)
+                    .size(11.5)
+                    .padding(10)
+                    .height(Length::Shrink),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(move |t| theme::terminal_box(t, opacity));
+
+        column![url_row, btn_row, output_box].spacing(8).into()
+    }
+
     fn view_runtime_stats_tab(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         let opacity = self.state.settings.window_opacity;
         let running = self.runtime.is_running();
         let active_prof = self
@@ -3807,9 +4215,9 @@ impl App {
 
         let uptime_str = if running {
             let s = self.runtime.uptime_secs();
-            format!("Running ({:02}:{:02}:{:02})", s / 3600, (s % 3600) / 60, s % 60)
+            format!("Connected ({:02}:{:02}:{:02})", s / 3600, (s % 3600) / 60, s % 60)
         } else {
-            "Stopped".into()
+            "Disconnected".into()
         };
 
         let gui_rss = read_process_rss_mb(None)
@@ -3825,39 +4233,41 @@ impl App {
         let kv = |k: &'static str, v: String, val_col: Option<Color>| {
             row![
                 text(k)
-                    .width(Length::Fixed(128.0))
-                    .size(11.5)
-                    .color(Color::from_rgb(0.62, 0.68, 0.75)),
-                text(v).size(11.5).color(val_col.unwrap_or(Color::from_rgb(0.88, 0.91, 0.95))),
+                    .width(Length::Fixed(132.0))
+                    .size(12)
+                    .color(theme::text_muted(light)),
+                text(v).size(12).color(val_col.unwrap_or_else(|| theme::text_primary(light))),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center)
         };
 
         let left_card = container(
             column![
-                text("Core & Inbound Runtime").size(12.5),
+                text("Core & Inbound Runtime")
+                    .size(14)
+                    .color(theme::text_primary(light)),
                 rule::horizontal(1),
-                kv("Core Engine:", self.state.settings.core.short_label().into(), None),
+                kv("Core Engine", self.state.settings.core.short_label().into(), None),
                 kv(
-                    "Status:",
+                    "Status",
                     uptime_str,
                     Some(if running {
-                        Color::from_rgb(0.28, 0.86, 0.50)
+                        theme::success(light)
                     } else {
-                        Color::from_rgb(0.75, 0.79, 0.84)
+                        theme::text_muted(light)
                     }),
                 ),
                 kv(
-                    "Active Profile:",
+                    "Active Profile",
                     active_prof
                         .map(|p| format!("[{}] {}", p.group, p.name))
                         .unwrap_or_else(|| "None".into()),
                     None,
                 ),
-                kv("Routing Mode:", self.state.settings.routing_mode.to_string(), None),
+                kv("Routing Mode", self.state.settings.routing_mode.to_string(), None),
                 kv(
-                    "Tunnel / Proxy:",
+                    "Tunnel / Proxy",
                     format!(
                         "TUN: {}  •  SysProxy: {} ({})",
                         if self.state.settings.system_tun { "ON" } else { "OFF" },
@@ -3867,9 +4277,9 @@ impl App {
                     None,
                 ),
                 kv(
-                    "Inbound Ports:",
+                    "Inbound Ports",
                     format!(
-                        "SOCKS5 {}:{}  •  HTTP/Mixed {}:{}",
+                        "SOCKS5 {}:{}  •  HTTP {}:{}",
                         self.state.settings.listen_host(),
                         self.state.settings.socks_port,
                         self.state.settings.listen_host(),
@@ -3877,13 +4287,13 @@ impl App {
                     ),
                     None,
                 ),
-                kv("Memory (RSS):", format!("GUI: {gui_rss}  •  Core: {core_rss}"), None),
+                kv("Memory (RSS)", format!("GUI: {gui_rss}  •  Core: {core_rss}"), None),
             ]
-            .spacing(5),
+            .spacing(8),
         )
-        .padding(10)
+        .padding(14)
         .width(Length::FillPortion(1))
-        .style(move |t| theme::terminal_box(t, opacity));
+        .style(move |t| theme::sub_card(t, opacity));
 
         let exit_ip = self
             .active_exit_info
@@ -3909,10 +4319,10 @@ impl App {
             .unwrap_or_else(|| "—".into());
 
         let mut unlock_row = row![
-            text("Service Unlocks:")
-                .width(Length::Fixed(128.0))
-                .size(11.5)
-                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+            text("Service Unlocks")
+                .width(Length::Fixed(132.0))
+                .size(12)
+                .color(theme::text_muted(light)),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -3921,15 +4331,15 @@ impl App {
         if unlocks.is_empty() {
             unlock_row = unlock_row.push(
                 text("Not checked")
-                    .size(11)
-                    .color(Color::from_rgb(0.58, 0.64, 0.70)),
+                    .size(11.5)
+                    .color(theme::text_muted(light)),
             );
         } else {
             for tag in unlocks {
                 let col = unlock_badge_color(tag);
                 unlock_row = unlock_row.push(
                     container(text(tag.as_str()).size(10).color(col))
-                        .padding([1, 5])
+                        .padding([2, 6])
                         .style(move |_| theme::unlock_badge(col)),
                 );
             }
@@ -3938,26 +4348,28 @@ impl App {
         let right_card = container(
             column![
                 row![
-                    text("Exit IP, Unlocks & Throughput").size(12.5),
+                    text("Exit IP, Unlocks & Throughput")
+                        .size(14)
+                        .color(theme::text_primary(light)),
                     space::horizontal(),
                     button(text("Check Exit & Unlocks").size(11))
-                        .padding([3, 8])
+                        .padding([4, 9])
                         .style(|t, s| theme::action_pill(t, s, false))
                         .on_press(Message::CheckExitAndUnlocks),
                     button(text("Speed Test").size(11))
-                        .padding([3, 8])
+                        .padding([4, 9])
                         .style(|t, s| theme::action_pill(t, s, false))
                         .on_press(Message::RunSpeedTest),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
                 rule::horizontal(1),
-                kv("Exit IP / Geo:", format!("{exit_ip}  ({exit_loc})"), None),
-                kv("Exit ISP:", exit_isp, None),
+                kv("Exit IP / Geo", format!("{exit_ip}  ({exit_loc})"), None),
+                kv("Exit ISP", exit_isp, None),
                 unlock_row,
-                kv("Speed Test:", speed_str, Some(Color::from_rgb(0.28, 0.84, 0.52))),
+                kv("Speed Test", speed_str, Some(theme::success(light))),
                 kv(
-                    "Live / Peak Speed:",
+                    "Live / Peak",
                     format!(
                         "↓ {} (peak {})  •  ↑ {} (peak {})",
                         format_speed(self.traffic.current_down_bps),
@@ -3968,9 +4380,9 @@ impl App {
                     None,
                 ),
                 kv(
-                    "Session Traffic:",
+                    "Session Totals",
                     format!(
-                        "↓ {}  •  ↑ {}  •  Connections: {}",
+                        "↓ {}  •  ↑ {}  •  {} tracked",
                         format_total_bytes(self.traffic.total_down),
                         format_total_bytes(self.traffic.total_up),
                         self.connections.len()
@@ -3978,7 +4390,7 @@ impl App {
                     None,
                 ),
                 kv(
-                    "Apps Using VPN:",
+                    "Apps Using VPN",
                     if self.active_vpn_apps.is_empty() {
                         "—".into()
                     } else {
@@ -3989,194 +4401,657 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(", ")
                     },
-                    Some(Color::from_rgb(0.46, 0.84, 0.76)),
+                    Some(theme::accent(light)),
                 ),
             ]
-            .spacing(5),
+            .spacing(8),
         )
-        .padding(10)
+        .padding(14)
         .width(Length::FillPortion(1))
-        .style(move |t| theme::terminal_box(t, opacity));
+        .style(move |t| theme::sub_card(t, opacity));
+
+        scrollable(row![left_card, right_card].spacing(14).width(Length::Fill))
+            .height(Length::Fill)
+            .into()
+    }
+
+    // =========================================================================
+    // 4. PROXY SECTION (Routing Rules + Full GeoShield Privacy Control Center)
+    // =========================================================================
+
+    fn view_proxy_section(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let s = &self.state.settings;
+        let running = self.runtime.is_running();
+        let using_rcore = s.core == CoreEngine::Rcore;
+
+        let header = column![
+            text("Proxy, Routing & GeoShield")
+                .size(22)
+                .color(theme::text_primary(light)),
+            text("Traffic split-routing modes, custom domain overrides, and built-in pure-Rust GeoShield privacy protection")
+                .size(11.5)
+                .color(theme::text_muted(light)),
+        ]
+        .spacing(2);
+
+        // Routing Card
+        let mut mode_row = row![].spacing(8).align_y(Alignment::Center);
+        for mode in RoutingMode::ALL {
+            let active = s.routing_mode == mode;
+            let short = match mode {
+                RoutingMode::RuleBypassIran => "Bypass Iran",
+                RoutingMode::RuleBypassLan => "Bypass LAN",
+                RoutingMode::Global => "Global Proxy",
+                RoutingMode::Direct => "Direct All",
+            };
+            mode_row = mode_row.push(
+                button(text(short).size(12))
+                    .padding([7, 14])
+                    .style(move |t, st| theme::tab_button(t, st, active))
+                    .on_press(Message::RoutingModeSelected(mode)),
+            );
+        }
+
+        let routing_card = container(
+            column![
+                text("Routing & Bypass Rules")
+                    .size(15)
+                    .color(theme::text_primary(light)),
+                mode_row,
+                row![
+                    text("Direct Domains:")
+                        .width(Length::Fixed(122.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("e.g. .ir, local.lan (comma-separated)", &s.custom_direct_domains)
+                        .on_input(Message::CustomDirectChanged)
+                        .size(12)
+                        .padding([5, 10]),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Proxy Domains:")
+                        .width(Length::Fixed(122.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("e.g. github.com, openai.com", &s.custom_proxy_domains)
+                        .on_input(Message::CustomProxyChanged)
+                        .size(12)
+                        .padding([5, 10]),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Block Domains:")
+                        .width(Length::Fixed(122.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("e.g. ads.example.com", &s.custom_block_domains)
+                        .on_input(Message::CustomBlockChanged)
+                        .size(12)
+                        .padding([5, 10]),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(move |t| theme::card(t, opacity));
+
+        // GeoShield Control Center Card
+        let active_preset = find_geoshield_preset_choice(&s.geoshield_preset);
+        let active_poll = find_geoshield_poll_choice(s.geoshield_poll_secs);
+
+        let (gs_status_text, gs_status_col) = if !using_rcore {
+            (
+                "Requires `rcore` core engine — switch to rcore in Settings",
+                theme::caution(light),
+            )
+        } else if s.geoshield_enabled && running {
+            (
+                "Active — OS elevation handled automatically; restores cleanly when disconnected",
+                theme::success(light),
+            )
+        } else if s.geoshield_enabled {
+            (
+                "Armed — elevates & activates automatically when you connect",
+                theme::inbound(light),
+            )
+        } else {
+            (
+                "Disabled — turn on to align OS timezone/locale, lock location, block WebRTC/IPv6 leaks & arm Kill Switch",
+                theme::text_muted(light),
+            )
+        };
+
+        let left_toggles = column![
+            text("Location & OS Alignment")
+                .size(12.5)
+                .color(theme::accent(light)),
+            checkbox(s.geoshield_sync_tz)
+                .label("Timezone Sync (600 CLDR zones)")
+                .on_toggle(Message::ToggleGeoShieldTz)
+                .text_size(12),
+            checkbox(s.geoshield_sync_locale)
+                .label("Region & Locale Sync (249 GeoIDs)")
+                .on_toggle(Message::ToggleGeoShieldLocale)
+                .text_size(12),
+            checkbox(s.geoshield_spoof_location)
+                .label("OS Location Sensor Lockdown")
+                .on_toggle(Message::ToggleGeoShieldLocation)
+                .text_size(12),
+            checkbox(s.geoshield_kill_switch)
+                .label("Fail-Closed VPN Kill Switch")
+                .on_toggle(Message::ToggleGeoShieldKillSwitch)
+                .text_size(12),
+        ]
+        .spacing(8)
+        .width(Length::FillPortion(1));
+
+        let right_toggles = column![
+            text("Network & Browser Leak Shield")
+                .size(12.5)
+                .color(theme::accent(light)),
+            checkbox(s.geoshield_webrtc)
+                .label("WebRTC Policy + STUN Port Block")
+                .on_toggle(Message::ToggleGeoShieldWebRtc)
+                .text_size(12),
+            checkbox(s.geoshield_webrtc_strict)
+                .label("WebRTC Strict (disable_non_proxied_udp)")
+                .on_toggle(Message::ToggleGeoShieldWebRtcStrict)
+                .text_size(12),
+            checkbox(s.geoshield_doh)
+                .label("Zero-ECS Browser DoH (1.1.1.1 / 1.0.0.1)")
+                .on_toggle(Message::ToggleGeoShieldDoh)
+                .text_size(12),
+            checkbox(s.geoshield_block_ipv6)
+                .label("Block IPv6 Leaks on IPv4-Only Exits")
+                .on_toggle(Message::ToggleGeoShieldIpv6)
+                .text_size(12),
+        ]
+        .spacing(8)
+        .width(Length::FillPortion(1));
+
+        let bridge_hint = if s.geoshield_bridge_enabled && s.geoshield_bridge_port > 0 {
+            format!("http://127.0.0.1:{} (MV3 Browser Companion API)", s.geoshield_bridge_port)
+        } else {
+            "Bridge disabled".into()
+        };
+
+        let mut gs_actions = row![
+            button(text("Run Leak Audit").size(12))
+                .padding([6, 12])
+                .style(|t, st| theme::action_pill(t, st, false))
+                .on_press(Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck)),
+            button(text("Restore OS Defaults").size(12))
+                .padding([6, 12])
+                .style(|t, st| theme::action_pill(t, st, false))
+                .on_press(Message::RestoreGeoShieldOsDefaults),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if running {
+            gs_actions = gs_actions.push(
+                button(text("Apply & Restart Core").size(12))
+                    .padding([6, 14])
+                    .style(|t, st| theme::action_pill(t, st, true))
+                    .on_press(Message::ApplyGeoShieldAndRestart),
+            );
+        }
+
+        let gs_enabled = s.geoshield_enabled;
+        let geoshield_card = container(
+            column![
+                row![
+                    container(nav_icon(
+                        NavGlyph::Shield,
+                        if gs_enabled {
+                            theme::accent(light)
+                        } else {
+                            theme::text_muted(light)
+                        },
+                        18.0
+                    ))
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(36.0))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .style(move |t| theme::icon_badge(t, gs_enabled)),
+                    column![
+                        text("GeoShield Privacy Shield")
+                            .size(15.5)
+                            .color(theme::text_primary(light)),
+                        text(gs_status_text).size(11.5).color(gs_status_col),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(pill_switch(s.geoshield_enabled, light))
+                        .padding(0)
+                        .style(theme::transparent_button)
+                        .on_press(Message::ToggleGeoShield(!s.geoshield_enabled)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                rule::horizontal(1),
+                row![
+                    text("Quick Profile:")
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    button(text("Max Privacy").size(11.5))
+                        .padding([4, 10])
+                        .style(|t, st| theme::range_button(t, st, false))
+                        .on_press(Message::ApplyGeoShieldProfile(
+                            GeoShieldQuickProfile::MaxPrivacy
+                        )),
+                    button(text("Balanced").size(11.5))
+                        .padding([4, 10])
+                        .style(|t, st| theme::range_button(t, st, false))
+                        .on_press(Message::ApplyGeoShieldProfile(
+                            GeoShieldQuickProfile::Balanced
+                        )),
+                    button(text("Minimal").size(11.5))
+                        .padding([4, 10])
+                        .style(|t, st| theme::range_button(t, st, false))
+                        .on_press(Message::ApplyGeoShieldProfile(
+                            GeoShieldQuickProfile::Minimal
+                        )),
+                    space::horizontal(),
+                    text("Poll:").size(11.5).color(theme::text_muted(light)),
+                    pick_list(
+                        GEOSHIELD_POLL_CHOICES,
+                        Some(active_poll),
+                        Message::GeoShieldPollPicked,
+                    )
+                    .text_size(11.5)
+                    .padding([4, 8]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("Target Location:")
+                        .width(Length::Fixed(122.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    pick_list(
+                        GEOSHIELD_PRESET_CHOICES,
+                        Some(active_preset),
+                        Message::GeoShieldPresetPicked,
+                    )
+                    .width(Length::Fill)
+                    .text_size(12),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                container(row![left_toggles, right_toggles].spacing(20).width(Length::Fill))
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(move |t| theme::sub_card(t, opacity)),
+                row![
+                    checkbox(s.geoshield_bridge_enabled)
+                        .label("Browser Companion Bridge")
+                        .on_toggle(Message::ToggleGeoShieldBridge)
+                        .text_size(12),
+                    text("Port:").size(11.5).color(theme::text_muted(light)),
+                    text_input("47821", &self.geoshield_port_input)
+                        .on_input(Message::GeoShieldPortChanged)
+                        .width(Length::Fixed(74.0))
+                        .size(12)
+                        .padding([4, 8]),
+                    text(bridge_hint).size(11).color(theme::text_muted(light)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                rule::horizontal(1),
+                gs_actions,
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(move |t| theme::card(t, opacity));
 
         scrollable(
-            row![left_card, right_card]
-                .spacing(8)
+            column![header, routing_card, geoshield_card]
+                .spacing(14)
                 .width(Length::Fill),
         )
         .height(Length::Fill)
         .into()
     }
 
-    /// Interactive `rcore` Diagnostics Tab (Real-Delay with custom URL, WebSocket WS Test,
-    /// TCPing, ICMP Ping, Packet Loss, Full Diagnostics `all`, and `info`).
-    fn view_diagnostics_tab(&self) -> Element<'_, Message> {
-        let dbtn = |label: &'static str, kind: DiagnosticKind| {
-            button(text(label).size(11))
-                .padding([3, 8])
-                .style(|t, s| theme::action_pill(t, s, false))
-                .on_press(Message::RunDiagnosticCurrent(kind))
-        };
+    // =========================================================================
+    // 5. SETTINGS SECTION (Appearance & Blur + Ports + Core Manager + System)
+    // =========================================================================
 
-        let controls = row![
-            text("HTTP URL:").size(11),
-            text_input("https://www.google.com/", &self.state.settings.diag_url)
-                .on_input(Message::DiagUrlChanged)
-                .width(Length::FillPortion(3))
-                .size(11)
-                .padding([3, 6]),
-            text("WS URL:").size(11),
-            text_input("wss://echo.websocket.org/", &self.state.settings.ws_url)
-                .on_input(Message::WsUrlChanged)
-                .width(Length::FillPortion(3))
-                .size(11)
-                .padding([3, 6]),
-            dbtn("Real-Delay", DiagnosticKind::RealDelay),
-            dbtn("WS Test", DiagnosticKind::Ws),
-            dbtn("TCPing", DiagnosticKind::Tcping),
-            dbtn("Ping", DiagnosticKind::Ping),
-            dbtn("Loss", DiagnosticKind::Loss),
-            dbtn("All", DiagnosticKind::All),
-            dbtn("Info", DiagnosticKind::Info),
-            text(if self.diag_busy { "Running..." } else { "" })
-                .size(10.5)
-                .color(Color::from_rgb(0.45, 0.78, 0.98)),
-            button(text("Copy").size(11))
-                .padding([3, 7])
-                .style(|t, s| theme::action_pill(t, s, false))
-                .on_press(Message::CopyDiag),
-            button(text("Clear").size(11))
-                .padding([3, 7])
-                .style(|t, s| theme::action_pill(t, s, false))
-                .on_press(Message::ClearDiag),
+    fn view_settings_section(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let s = &self.state.settings;
+
+        let header = row![
+            column![
+                text("Settings").size(22).color(theme::text_primary(light)),
+                text("Appearance, frosted glass transparency, local proxy ports, and proxy core binaries")
+                    .size(11.5)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text("Restart Core").size(12))
+                .padding([6, 12])
+                .style(|t, st| theme::action_pill(t, st, false))
+                .on_press(Message::RestartCore),
+            button(text("Manage Groups").size(12))
+                .padding([6, 12])
+                .style(|t, st| theme::action_pill(t, st, false))
+                .on_press(Message::OpenModal(Modal::GroupsManager)),
         ]
-        .spacing(4)
+        .spacing(8)
         .align_y(Alignment::Center);
 
-        let opacity = self.state.settings.window_opacity;
-        let output_box = container(
-            scrollable(
-                text_editor(&self.diag_editor)
-                    .on_action(Message::DiagEditorAction)
-                    .font(Font::MONOSPACE)
-                    .size(11.5)
-                    .padding(8)
-                    .height(Length::Shrink),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true)
-        .style(move |t| theme::terminal_box(t, opacity));
-
-        column![controls, output_box].spacing(6).into()
-    }
-
-    /// Throne 1.4.7 bottom status strip:
-    /// Left: `[Group] Profile (uptime)` + Exit IP Country/City  |  Center: `SOCKS / HTTP`  |  Right: `Proxy: ↓ ... ↑ ...`
-    fn view_status_bar(&self) -> Element<'_, Message> {
-        let opacity = self.state.settings.window_opacity;
-        let running = self.runtime.is_running();
-        let active_prof = self
-            .running_profile_id
-            .and_then(|rid| self.state.profiles.iter().find(|p| p.id == rid))
-            .or_else(|| self.selected_profile());
-
-        let left_line1 = if running {
-            let s = self.runtime.uptime_secs();
-            let label = active_prof
-                .map(|p| format!("[{}] {}", p.group, p.name))
-                .unwrap_or_else(|| "Active".into());
-            format!(
-                "Running: {label}  ({:02}:{:02}:{:02})",
-                s / 3600,
-                (s % 3600) / 60,
-                s % 60
-            )
-        } else {
-            self.status_note.clone()
-        };
-
-        let exit_subline = if running {
-            self.active_exit_info
-                .as_ref()
-                .map(|e| e.location.clone())
-                .or_else(|| active_prof.and_then(|p| p.exit_location.clone()))
-        } else {
-            None
-        };
-
-        let mut left_col = column![text(left_line1).size(11.5).color(if running {
-            Color::from_rgb(0.28, 0.86, 0.50)
-        } else {
-            Color::from_rgb(0.75, 0.79, 0.84)
-        })]
-        .spacing(1);
-        if let Some(loc) = exit_subline {
-            left_col = left_col.push(
-                text(loc)
-                    .size(10.5)
-                    .color(Color::from_rgb(0.68, 0.76, 0.84)),
-            );
-        }
-
-        let mid_str = if self.state.settings.socks_port == self.state.settings.http_port {
-            format!(
-                "Mixed: {}:{}",
-                self.state.settings.listen_host(),
-                self.state.settings.socks_port,
-            )
-        } else {
-            format!(
-                "SOCKS: {}:{}  |  HTTP/Mixed: {}:{}",
-                self.state.settings.listen_host(),
-                self.state.settings.socks_port,
-                self.state.settings.listen_host(),
-                self.state.settings.http_port,
-            )
-        };
-        let mut mid_tags = Vec::new();
-        if running && self.state.settings.system_proxy {
-            mid_tags.push("SysProxy");
-        }
-        if running
-            && self.state.settings.geoshield_enabled
-            && self.state.settings.core == CoreEngine::Rcore
-        {
-            mid_tags.push("GeoShield");
-        }
-        let mid_str = if mid_tags.is_empty() {
-            mid_str
-        } else {
-            format!("{mid_str}  [{}]", mid_tags.join(" • "))
-        };
-
-        let right_str = if running {
-            format!(
-                "Proxy: ↓ {}  ↑ {}",
-                format_speed(self.traffic.current_down_bps),
-                format_speed(self.traffic.current_up_bps)
-            )
-        } else {
-            format!("Core: {}", self.state.settings.core.short_label())
-        };
-
-        container(
-            row![
-                left_col,
-                space::horizontal(),
-                text(mid_str).size(11.5).color(Color::from_rgb(0.78, 0.82, 0.86)),
-                space::horizontal(),
-                text(right_str).size(11.5).color(Color::from_rgb(0.75, 0.79, 0.84)),
+        // Card 1: Appearance & Frosted Background Blur
+        let appearance_card = container(
+            column![
+                text("Appearance & Frosted Glass")
+                    .size(15)
+                    .color(theme::text_primary(light)),
+                row![
+                    text("Theme")
+                        .width(Length::Fixed(140.0))
+                        .size(12.5)
+                        .color(theme::text_muted(light)),
+                    pick_list(
+                        &AppTheme::ALL[..],
+                        Some(s.theme),
+                        Message::ThemeSelected,
+                    )
+                    .text_size(12),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Window Opacity")
+                        .width(Length::Fixed(140.0))
+                        .size(12.5)
+                        .color(theme::text_muted(light)),
+                    slider(
+                        0.45f32..=1.0f32,
+                        s.window_opacity,
+                        Message::WindowOpacityChanged,
+                    )
+                    .step(0.01f32)
+                    .width(Length::Fixed(220.0)),
+                    text(format!("{:.0}%", (s.window_opacity * 100.0).round()))
+                        .size(12.5)
+                        .color(theme::text_primary(light))
+                        .width(Length::Fixed(46.0)),
+                    text("Native Wayland / X11 / Windows transparency")
+                        .size(11.5)
+                        .color(theme::text_muted(light)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("Background Blur (Frosted Glass)")
+                            .size(13)
+                            .color(theme::text_primary(light)),
+                        text("Applies native compositor blur behind transparent windows (KDE KWin Wayland, X11, Windows Acrylic)")
+                            .size(11.5)
+                            .color(theme::text_muted(light)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(pill_switch(s.window_blur, light))
+                        .padding(0)
+                        .style(theme::transparent_button)
+                        .on_press(Message::ToggleWindowBlur(!s.window_blur)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
             ]
-            .align_y(Alignment::Center),
+            .spacing(12),
         )
-        .padding([4, 12])
+        .padding(18)
         .width(Length::Fill)
-        .style(move |t| theme::status_bar(t, opacity))
+        .style(move |t| theme::card(t, opacity));
+
+        // Card 2: Network & Inbound Ports
+        let network_card = container(
+            column![
+                text("Local Inbounds & Logging")
+                    .size(15)
+                    .color(theme::text_primary(light)),
+                row![
+                    text("SOCKS5 Port")
+                        .width(Length::Fixed(120.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("1080", &self.socks_port_input)
+                        .on_input(Message::SocksPortChanged)
+                        .width(Length::Fixed(100.0))
+                        .size(12)
+                        .padding([5, 8]),
+                    space::horizontal().width(Length::Fixed(16.0)),
+                    text("HTTP / Mixed Port")
+                        .width(Length::Fixed(120.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("8080", &self.http_port_input)
+                        .on_input(Message::HttpPortChanged)
+                        .width(Length::Fixed(100.0))
+                        .size(12)
+                        .padding([5, 8]),
+                    space::horizontal().width(Length::Fixed(16.0)),
+                    text("Log Level")
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    pick_list(
+                        &LOG_LEVELS[..],
+                        LOG_LEVELS
+                            .iter()
+                            .copied()
+                            .find(|l| *l == s.log_level),
+                        |v: &str| Message::LogLevelSelected(v.to_string()),
+                    )
+                    .text_size(12),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    column![
+                        text("Allow LAN Connections (0.0.0.0)")
+                            .size(13)
+                            .color(theme::text_primary(light)),
+                        text("Share local SOCKS5/HTTP proxy ports with other devices on your network")
+                            .size(11.5)
+                            .color(theme::text_muted(light)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(pill_switch(s.allow_lan, light))
+                        .padding(0)
+                        .style(theme::transparent_button)
+                        .on_press(Message::ToggleAllowLan(!s.allow_lan)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("Real-Delay URL")
+                        .width(Length::Fixed(120.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("https://www.gstatic.com/generate_204", &s.diag_url)
+                        .on_input(Message::DiagUrlChanged)
+                        .size(12)
+                        .padding([5, 8]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("WS Echo URL")
+                        .width(Length::Fixed(120.0))
+                        .size(12)
+                        .color(theme::text_muted(light)),
+                    text_input("wss://echo.websocket.org/", &s.ws_url)
+                        .on_input(Message::WsUrlChanged)
+                        .size(12)
+                        .padding([5, 8]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(move |t| theme::card(t, opacity));
+
+        // Card 3: Core Manager (inline!)
+        let core_card = container(
+            column![
+                text("Proxy Core Engine")
+                    .size(15)
+                    .color(theme::text_primary(light)),
+                text("Select, download from GitHub Releases, or browse for your proxy core binary. Pure-Rust rcore is recommended.")
+                    .size(11.5)
+                    .color(theme::text_muted(light)),
+                self.view_core_cards(),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(move |t| theme::card(t, opacity));
+
+        scrollable(
+            column![header, appearance_card, network_card, core_card]
+                .spacing(14)
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
         .into()
     }
+
+    fn view_core_cards(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let choices = [
+            (
+                CoreEngine::Rcore,
+                "Recommended",
+                "100% pure-Rust core: VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, dual-stack TUN, GeoShield, and diagnostics.",
+                "Auto-detect rcore in cores/ folder or PATH",
+            ),
+            (
+                CoreEngine::SingBox,
+                "Compatible",
+                "Upstream sing-box core: shares sing-box 1.11/1.12+ JSON configs, System TUN, and .srs rule-sets.",
+                "Auto-detect sing-box in cores/ folder or PATH",
+            ),
+            (
+                CoreEngine::Xray,
+                "Compatible",
+                "Xray-core: runs VLESS, VMess, Trojan, and Shadowsocks profiles over SOCKS5 & HTTP System Proxy.",
+                "Auto-detect xray in cores/ folder or PATH",
+            ),
+        ];
+
+        let mut cards = column![].spacing(10);
+        for (engine, badge, desc, placeholder) in choices {
+            let selected = self.state.settings.core == engine;
+            let downloading = self.downloading_cores.contains(&engine_key(engine));
+            let path_val = self.state.settings.custom_path_for(engine);
+            let ver_str = self.core_status(engine);
+            let missing =
+                ver_str.starts_with("Not found") || ver_str.starts_with("Download failed");
+
+            let card = container(
+                column![
+                    row![
+                        text(engine.short_label())
+                            .size(14)
+                            .color(theme::text_primary(light)),
+                        text(format!(" • {badge}"))
+                            .size(11.5)
+                            .color(if engine == CoreEngine::Rcore {
+                                theme::success(light)
+                            } else {
+                                theme::text_muted(light)
+                            }),
+                        space::horizontal(),
+                        text(ver_str).size(11).color(if downloading {
+                            theme::inbound(light)
+                        } else if missing {
+                            theme::danger(light)
+                        } else {
+                            theme::success(light)
+                        }),
+                        button(
+                            text(if downloading {
+                                "Downloading..."
+                            } else {
+                                "⬇ Download"
+                            })
+                            .size(11),
+                        )
+                        .padding([4, 10])
+                        .style(|t, s| theme::range_button(t, s, true))
+                        .on_press(Message::DownloadCore(engine)),
+                        button(text(if selected { "Active ✓" } else { "Use Core" }).size(11))
+                            .padding([4, 10])
+                            .style(move |t, s| theme::action_pill(t, s, selected))
+                            .on_press(Message::CoreSelected(engine)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(desc).size(11.5).color(theme::text_muted(light)),
+                    row![
+                        text("Binary:")
+                            .size(11.5)
+                            .color(theme::text_muted(light)),
+                        text_input(placeholder, path_val)
+                            .on_input(move |v| Message::CorePathChanged(engine, v))
+                            .size(11.5)
+                            .padding([4, 8]),
+                        button(text("Browse...").size(11.5))
+                            .padding([4, 10])
+                            .style(|t, s| theme::action_pill(t, s, false))
+                            .on_press(Message::BrowseCoreBinary(engine)),
+                        button(text("Check").size(11.5))
+                            .padding([4, 10])
+                            .style(|t, s| theme::action_pill(t, s, false))
+                            .on_press(Message::CheckCoreVersion(engine)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(move |t| {
+                if selected {
+                    theme::selected_card(t)
+                } else {
+                    theme::sub_card(t, opacity)
+                }
+            });
+            cards = cards.push(card);
+        }
+        cards.into()
+    }
+
+    // =========================================================================
+    // Floating Context Menus & Modals
+    // =========================================================================
 
     fn menu_row_btn<'a>(
         label: &'a str,
@@ -4189,8 +5064,8 @@ impl App {
                 text(label).size(12),
                 space::horizontal(),
                 text(shortcut)
-                    .size(11)
-                    .color(Color::from_rgb(0.55, 0.60, 0.67)),
+                    .size(10.5)
+                    .color(Color::from_rgb(0.55, 0.54, 0.52)),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -4202,161 +5077,19 @@ impl App {
         .into()
     }
 
-    /// Floating Throne dropdown menu directly below `Program`, `Settings`, `Groups`, `Routing`, or `Tools`.
-    fn view_top_menu_overlay(&self, menu: TopMenu) -> Element<'_, Message> {
-        let left_offset = match menu {
-            TopMenu::Program => 10.0,
-            TopMenu::Settings => 92.0,
-            TopMenu::Groups => 174.0,
-            TopMenu::Routing => 256.0,
-            TopMenu::Tools => 338.0,
-        };
-
-        let items: Element<'_, Message> = match menu {
-            TopMenu::Program => column![
-                Self::menu_row_btn("New profile", "Ctrl+N", Message::OpenModal(Modal::NewProfile), false),
-                Self::menu_row_btn("Add profile from clipboard", "Ctrl+V", Message::RequestClipboardPaste, false),
-                Self::menu_row_btn("Add profile from File(s)", "Ctrl+O", Message::BrowseImportFile, false),
-                Self::menu_row_btn("Scan QR from Screen", "", Message::ScanScreenQr, false),
-                Self::menu_row_btn("Import QR from Image...", "", Message::ImportQrImage, false),
-                rule::horizontal(1),
-                Self::menu_row_btn(
-                    if self.state.settings.allow_lan {
-                        "☑ Allow other devices to connect"
-                    } else {
-                        "☐ Allow other devices to connect"
-                    },
-                    "",
-                    Message::ToggleAllowLan(!self.state.settings.allow_lan),
-                    false
-                ),
-                rule::horizontal(1),
-                Self::menu_row_btn("Core Manager / Download Core...", "", Message::OpenModal(Modal::CoreManager), false),
-                Self::menu_row_btn("Restart Core", "", Message::RestartCore, false),
-                Self::menu_row_btn("Hide to Tray", "", Message::HideToTray, false),
-                Self::menu_row_btn("Exit", "", Message::ExitApp, true),
-            ]
-            .spacing(2)
-            .into(),
-
-            TopMenu::Settings => column![
-                Self::menu_row_btn("Basic Settings", "", Message::OpenModal(Modal::BasicSettings), false),
-                Self::menu_row_btn("Core Manager (rcore / sing-box / xray)", "", Message::OpenModal(Modal::CoreManager), false),
-                Self::menu_row_btn("Routing Settings", "", Message::OpenModal(Modal::RoutingSettings), false),
-                Self::menu_row_btn("TUN & System Proxy Settings", "", Message::OpenModal(Modal::TunSettings), false),
-                Self::menu_row_btn("GeoShield Privacy Shield", "", Message::OpenModal(Modal::GeoShieldSettings), false),
-            ]
-            .spacing(2)
-            .into(),
-
-            TopMenu::Groups => column![
-                Self::menu_row_btn("Manage Groups & Subscriptions", "", Message::OpenModal(Modal::GroupsManager), false),
-                Self::menu_row_btn("Add new Group / Subscription", "", Message::OpenModal(Modal::GroupsManager), false),
-                Self::menu_row_btn("Delete current Group", "", Message::DeleteCurrentGroup, true),
-                rule::horizontal(1),
-                Self::menu_row_btn("Real-Delay Test Group", "Ctrl+Shift+G", Message::TestGroup(DiagnosticKind::RealDelay), false),
-                Self::menu_row_btn("WebSocket (WS) Test Group", "", Message::TestGroup(DiagnosticKind::Ws), false),
-                Self::menu_row_btn("TCPing Test Group", "", Message::TestGroup(DiagnosticKind::Tcping), false),
-                Self::menu_row_btn("Packet Loss Test Group", "", Message::TestGroup(DiagnosticKind::Loss), false),
-                Self::menu_row_btn("Clear Group test results", "Ctrl+Shift+C", Message::ClearGroupTestResults, false),
-                rule::horizontal(1),
-                Self::menu_row_btn("Update subscription", "Ctrl+U", Message::UpdateCurrentGroupSub, false),
-                Self::menu_row_btn("Update all subscriptions", "", Message::UpdateAllSubscriptions, false),
-            ]
-            .spacing(2)
-            .into(),
-
-            TopMenu::Routing => {
-                let rmode = self.state.settings.routing_mode;
-                column![
-                    Self::menu_row_btn("Routing Settings...", "", Message::OpenModal(Modal::RoutingSettings), false),
-                    rule::horizontal(1),
-                    Self::menu_row_btn(
-                        if rmode == RoutingMode::RuleBypassIran { "☑ Rule: Bypass Iran (GeoIP+GeoSite)" } else { "☐ Rule: Bypass Iran (GeoIP+GeoSite)" },
-                        "",
-                        Message::RoutingModeSelected(RoutingMode::RuleBypassIran),
-                        false
-                    ),
-                    Self::menu_row_btn(
-                        if rmode == RoutingMode::RuleBypassLan { "☑ Rule: Bypass LAN only" } else { "☐ Rule: Bypass LAN only" },
-                        "",
-                        Message::RoutingModeSelected(RoutingMode::RuleBypassLan),
-                        false
-                    ),
-                    Self::menu_row_btn(
-                        if rmode == RoutingMode::Global { "☑ Global Proxy" } else { "☐ Global Proxy" },
-                        "",
-                        Message::RoutingModeSelected(RoutingMode::Global),
-                        false
-                    ),
-                    Self::menu_row_btn(
-                        if rmode == RoutingMode::Direct { "☑ Direct (Bypass All)" } else { "☐ Direct (Bypass All)" },
-                        "",
-                        Message::RoutingModeSelected(RoutingMode::Direct),
-                        false
-                    ),
-                ]
-                .spacing(2)
-                .into()
-            }
-
-            TopMenu::Tools => column![
-                Self::menu_row_btn("Real-Delay Test Current", "F5", Message::RunDiagnosticCurrent(DiagnosticKind::RealDelay), false),
-                Self::menu_row_btn("WebSocket (WS) Test Current", "F6", Message::RunDiagnosticCurrent(DiagnosticKind::Ws), false),
-                Self::menu_row_btn("TCPing Current", "", Message::RunDiagnosticCurrent(DiagnosticKind::Tcping), false),
-                Self::menu_row_btn("ICMP Ping Current", "", Message::RunDiagnosticCurrent(DiagnosticKind::Ping), false),
-                Self::menu_row_btn("Packet Loss Test Current", "", Message::RunDiagnosticCurrent(DiagnosticKind::Loss), false),
-                Self::menu_row_btn("Full Diagnostics (All)", "", Message::RunDiagnosticCurrent(DiagnosticKind::All), false),
-                Self::menu_row_btn("Inspect Profile Info", "", Message::RunDiagnosticCurrent(DiagnosticKind::Info), false),
-                rule::horizontal(1),
-                Self::menu_row_btn("Check Exit IP & Unlocks (Active)", "", Message::CheckExitAndUnlocks, false),
-                Self::menu_row_btn("GeoShield Leak Audit (Current)", "", Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck), false),
-                Self::menu_row_btn("Speed Test (Active Proxy)", "", Message::RunSpeedTest, false),
-                rule::horizontal(1),
-                Self::menu_row_btn("Show / Export QR Code", "", Message::ShowSelectedQr, false),
-                Self::menu_row_btn("Scan QR from Screen", "", Message::ScanScreenQr, false),
-                Self::menu_row_btn("Import QR from Image...", "", Message::ImportQrImage, false),
-                rule::horizontal(1),
-                Self::menu_row_btn("Connections", "", Message::SwitchBottomTab(BottomTab::Connections), false),
-                Self::menu_row_btn("Traffic Graph", "", Message::SwitchBottomTab(BottomTab::TrafficGraph), false),
-                Self::menu_row_btn("Runtime Stats", "", Message::SwitchBottomTab(BottomTab::RuntimeStats), false),
-            ]
-            .spacing(2)
-            .into(),
-        };
-
-        let popup = opaque(
-            container(items)
-                .padding(5)
-                .width(Length::Fixed(275.0))
-                .style(theme::popup_menu),
-        );
-
-        let positioned = container(popup)
-            .padding(Padding {
-                top: 58.0,
-                left: left_offset,
-                right: 0.0,
-                bottom: 0.0,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        mouse_area(positioned)
-            .on_press(Message::ClosePopups)
-            .into()
-    }
-
-    /// Floating Throne Row Context Menu positioned at the click cursor (clamped inside window).
     fn view_context_menu_overlay(&self, pid: u64, pos: Point) -> Element<'_, Message> {
         let menu_w = 248.0f32;
-        let menu_h = 480.0f32;
-        let left = pos.x.clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
-        let top = pos.y.clamp(58.0, (self.window_size.height - menu_h - 12.0).max(58.0));
+        let menu_h = 460.0f32;
+        let left = pos
+            .x
+            .clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
+        let top = pos
+            .y
+            .clamp(12.0, (self.window_size.height - menu_h - 12.0).max(12.0));
 
         let items = column![
-            Self::menu_row_btn("▶ Start / Connect", "Enter", Message::ConnectProfile(pid), false),
-            Self::menu_row_btn("■ Stop", "", Message::StopCore, false),
+            Self::menu_row_btn("▶ Connect", "Enter", Message::ConnectProfile(pid), false),
+            Self::menu_row_btn("■ Disconnect", "", Message::StopCore, false),
             rule::horizontal(1),
             Self::menu_row_btn("Real-Delay Test", "F5", Message::RunDiagnostic(pid, DiagnosticKind::RealDelay), false),
             Self::menu_row_btn("WebSocket (WS) Test", "F6", Message::RunDiagnostic(pid, DiagnosticKind::Ws), false),
@@ -4371,14 +5104,13 @@ impl App {
             rule::horizontal(1),
             Self::menu_row_btn("Show / Export QR Code", "", Message::ShowProfileQr(pid), false),
             Self::menu_row_btn("Copy Share Link", "", Message::CopyProfileLink(pid), false),
-            Self::menu_row_btn("Paste Profile", "Ctrl+V", Message::RequestClipboardPaste, false),
             Self::menu_row_btn("Delete Profile", "Del", Message::DeleteProfile(pid), true),
         ]
         .spacing(1);
 
         let popup = opaque(
             container(items)
-                .padding(5)
+                .padding(6)
                 .width(Length::Fixed(menu_w))
                 .style(theme::popup_menu),
         );
@@ -4398,8 +5130,6 @@ impl App {
             .into()
     }
 
-    /// Floating Throne-style Group / Subscription menu triggered by left-clicking an active
-    /// group/sub tab, left-clicking the subscription name banner, or right-clicking any group tab.
     fn view_group_menu_overlay<'a>(&'a self, group_name: &'a str, pos: Point) -> Element<'a, Message> {
         let menu_w = 248.0f32;
         let menu_h = 360.0f32;
@@ -4408,7 +5138,7 @@ impl App {
             .clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
         let top = pos
             .y
-            .clamp(86.0, (self.window_size.height - menu_h - 12.0).max(86.0));
+            .clamp(12.0, (self.window_size.height - menu_h - 12.0).max(12.0));
 
         let sub_entry = self
             .state
@@ -4419,8 +5149,7 @@ impl App {
 
         let mut items = column![].spacing(1);
         if let Some((idx, sub)) = sub_entry {
-            let has_url =
-                sub.url.starts_with("http://") || sub.url.starts_with("https://");
+            let has_url = sub.url.starts_with("http://") || sub.url.starts_with("https://");
             if has_url {
                 items = items.push(Self::menu_row_btn(
                     "↻ Update Subscription",
@@ -4503,7 +5232,7 @@ impl App {
 
         let popup = opaque(
             container(items)
-                .padding(5)
+                .padding(6)
                 .width(Length::Fixed(menu_w))
                 .style(theme::popup_menu),
         );
@@ -4523,15 +5252,9 @@ impl App {
             .into()
     }
 
-    /// Centered modal overlay for First-Run Core Setup, Core Manager, Settings, Groups, and New Profile.
     fn view_modal_overlay(&self, modal: Modal) -> Element<'_, Message> {
         let content: Element<'_, Message> = match modal {
-            Modal::FirstRunSetup => self.view_core_modal(true),
-            Modal::CoreManager => self.view_core_modal(false),
-            Modal::BasicSettings => self.view_basic_settings_modal(),
-            Modal::RoutingSettings => self.view_routing_modal(),
-            Modal::TunSettings => self.view_tun_modal(),
-            Modal::GeoShieldSettings => self.view_geoshield_modal(),
+            Modal::FirstRunSetup => self.view_first_run_modal(),
             Modal::GroupsManager => self.view_groups_modal(),
             Modal::NewProfile => self.view_new_profile_modal(),
             Modal::QrCode => self.view_qr_modal(),
@@ -4539,7 +5262,7 @@ impl App {
 
         let card = opaque(
             container(content)
-                .padding(18)
+                .padding(20)
                 .max_width(820.0)
                 .width(Length::Fill)
                 .style(theme::modal_card),
@@ -4560,567 +5283,40 @@ impl App {
         }
     }
 
-    fn view_core_modal(&self, first_run: bool) -> Element<'_, Message> {
-        let choices = [
-            (
-                CoreEngine::Rcore,
-                "★ Recommended — Default",
-                "100% pure-Rust core: VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, dual-stack TUN, .srs GeoIP/GeoSite rules, and built-in real-delay/WS/loss/ICMP diagnostics.",
-                "Auto-detect rcore in cores/ folder or PATH",
-            ),
-            (
-                CoreEngine::SingBox,
-                "Compatible",
-                "Upstream sing-box core: shares the exact same sing-box 1.11/1.12+ JSON configs, System TUN, and .srs rule-sets.",
-                "Auto-detect sing-box in cores/ folder or PATH",
-            ),
-            (
-                CoreEngine::Xray,
-                "Compatible",
-                "Xray-core: runs VLESS, VMess, Trojan, and Shadowsocks profiles with GeoIP/GeoSite routing over SOCKS5 & HTTP System Proxy.",
-                "Auto-detect xray in cores/ folder or PATH",
-            ),
-        ];
-
-        let mut cards = column![].spacing(10);
-        for (engine, badge, desc, placeholder) in choices {
-            let selected = self.state.settings.core == engine;
-            let downloading = self.downloading_cores.contains(&engine_key(engine));
-            let path_val = self.state.settings.custom_path_for(engine);
-            let ver_str = self.core_status(engine);
-            let missing = ver_str.starts_with("Not found") || ver_str.starts_with("Download failed");
-
-            let card = container(
-                column![
-                    row![
-                        text(engine.short_label()).size(14),
-                        text(format!(" [{badge}]")).size(11).color(if engine == CoreEngine::Rcore {
-                            Color::from_rgb(0.28, 0.84, 0.52)
-                        } else {
-                            Color::from_rgb(0.62, 0.68, 0.76)
-                        }),
-                        space::horizontal(),
-                        text(ver_str).size(11).color(if downloading {
-                            Color::from_rgb(0.42, 0.74, 0.98)
-                        } else if missing {
-                            Color::from_rgb(0.95, 0.46, 0.46)
-                        } else {
-                            Color::from_rgb(0.28, 0.84, 0.52)
-                        }),
-                        button(text(if downloading { "Downloading..." } else { "⬇ Download" }).size(11))
-                            .padding([4, 10])
-                            .style(|t, s| theme::range_button(t, s, true))
-                            .on_press(Message::DownloadCore(engine)),
-                        button(text(if selected { "Selected ✓" } else { "Use Core" }).size(11))
-                            .padding([4, 10])
-                            .style(move |t, s| theme::action_pill(t, s, selected))
-                            .on_press(Message::CoreSelected(engine)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(desc).size(11.5).color(Color::from_rgb(0.70, 0.75, 0.82)),
-                    row![
-                        text("Binary path:").size(11.5),
-                        text_input(placeholder, path_val)
-                            .on_input(move |v| Message::CorePathChanged(engine, v))
-                            .size(11.5)
-                            .padding([4, 8]),
-                        button(text("Browse...").size(11.5))
-                            .padding([4, 10])
-                            .style(|t, s| theme::action_pill(t, s, false))
-                            .on_press(Message::BrowseCoreBinary(engine)),
-                        button(text("Check").size(11.5))
-                            .padding([4, 10])
-                            .style(|t, s| theme::action_pill(t, s, false))
-                            .on_press(Message::CheckCoreVersion(engine)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(6),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(move |t| {
-                if selected {
-                    theme::selected_card(t)
-                } else {
-                    theme::panel(t, 0.96)
-                }
-            });
-            cards = cards.push(card);
-        }
-
-        let title = if first_run {
-            "Welcome to rcore-gui — Select Your Proxy Core"
-        } else {
-            "Core Manager"
-        };
-        let subtitle = "Download the latest binary directly from GitHub Releases, or click Browse... to select a local executable. We recommend rcore.";
-
-        let footer_btn = if first_run {
-            button(
-                text(format!(
-                    "Continue with {} →",
-                    self.state.settings.core.short_label()
-                ))
-                .size(13),
-            )
-            .padding([8, 18])
-            .style(|t, s| theme::action_pill(t, s, true))
-            .on_press(Message::FinishFirstRunSetup)
-        } else {
-            button(text("Close").size(12))
-                .padding([6, 16])
-                .style(|t, s| theme::action_pill(t, s, false))
-                .on_press(Message::CloseModal)
-        };
-
+    fn view_first_run_modal(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         column![
-            row![
-                text(title).size(17),
-                space::horizontal(),
-                if !first_run {
-                    Element::from(
-                        button(text("×").size(14))
-                            .padding([2, 8])
-                            .style(|t, s| theme::action_pill(t, s, false))
-                            .on_press(Message::CloseModal),
-                    )
-                } else {
-                    Element::from(space::horizontal().width(Length::Fixed(1.0)))
-                },
-            ]
-            .align_y(Alignment::Center),
-            text(subtitle).size(12).color(Color::from_rgb(0.68, 0.73, 0.80)),
-            rule::horizontal(1),
-            scrollable(cards).height(Length::Fixed(370.0)),
-            row![space::horizontal(), footer_btn].align_y(Alignment::Center),
-        ]
-        .spacing(10)
-        .into()
-    }
-
-    fn view_basic_settings_modal(&self) -> Element<'_, Message> {
-        column![
-            row![
-                text("Basic Settings").size(16),
-                space::horizontal(),
-                button(text("×").size(14))
-                    .padding([2, 8])
-                    .style(|t, s| theme::action_pill(t, s, false))
-                    .on_press(Message::CloseModal),
-            ],
-            rule::horizontal(1),
-            row![
-                text("SOCKS5 Port:").width(Length::Fixed(120.0)).size(12),
-                text_input("1080", &self.socks_port_input)
-                    .on_input(Message::SocksPortChanged)
-                    .width(Length::Fixed(100.0))
-                    .size(12),
-                text("HTTP Port:").width(Length::Fixed(90.0)).size(12),
-                text_input("8080", &self.http_port_input)
-                    .on_input(Message::HttpPortChanged)
-                    .width(Length::Fixed(100.0))
-                    .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            checkbox(self.state.settings.allow_lan)
-                .label("Allow other devices on LAN to connect (listen 0.0.0.0)")
-                .on_toggle(Message::ToggleAllowLan)
-                .text_size(12),
-            row![
-                text("Log Level:").width(Length::Fixed(120.0)).size(12),
-                pick_list(
-                    &LOG_LEVELS[..],
-                    LOG_LEVELS
-                        .iter()
-                        .copied()
-                        .find(|l| *l == self.state.settings.log_level),
-                    |s: &str| Message::LogLevelSelected(s.to_string()),
-                )
-                .text_size(12),
-                text("Theme:").width(Length::Fixed(70.0)).size(12),
-                pick_list(
-                    &AppTheme::ALL[..],
-                    Some(self.state.settings.theme),
-                    Message::ThemeSelected,
-                )
-                .text_size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("Window Opacity:").width(Length::Fixed(120.0)).size(12),
-                slider(
-                    0.45f32..=1.0f32,
-                    self.state.settings.window_opacity,
-                    Message::WindowOpacityChanged,
-                )
-                .step(0.01f32)
-                .width(Length::Fixed(200.0)),
-                text(format!(
-                    "{:.0}%",
-                    (self.state.settings.window_opacity * 100.0).round()
-                ))
+            text("Welcome to rcore — Select Your Proxy Core")
+                .size(18)
+                .color(theme::text_primary(light)),
+            text("Download the latest binary directly from GitHub Releases, or click Browse... to select a local executable. We recommend pure-Rust rcore.")
                 .size(12)
-                .width(Length::Fixed(44.0)),
-                text("(Wayland / X11 / Windows native opacity)")
-                    .size(11)
-                    .color(Color::from_rgb(0.60, 0.66, 0.73)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("Real-Delay URL:").width(Length::Fixed(120.0)).size(12),
-                text_input("https://www.gstatic.com/generate_204", &self.state.settings.diag_url)
-                    .on_input(Message::DiagUrlChanged)
-                    .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("WS Echo URL:").width(Length::Fixed(120.0)).size(12),
-                text_input("wss://echo.websocket.org/", &self.state.settings.ws_url)
-                    .on_input(Message::WsUrlChanged)
-                    .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+                .color(theme::text_muted(light)),
+            rule::horizontal(1),
+            scrollable(self.view_core_cards()).height(Length::Fixed(370.0)),
             row![
                 space::horizontal(),
-                button(text("Done").size(12))
-                    .padding([6, 16])
-                    .style(|t, s| theme::action_pill(t, s, true))
-                    .on_press(Message::CloseModal),
-            ],
+                button(
+                    text(format!(
+                        "Continue with {} →",
+                        self.state.settings.core.short_label()
+                    ))
+                    .size(13),
+                )
+                .padding([8, 18])
+                .style(|t, s| theme::action_pill(t, s, true))
+                .on_press(Message::FinishFirstRunSetup),
+            ]
+            .align_y(Alignment::Center),
         ]
         .spacing(12)
-        .into()
-    }
-
-    fn view_routing_modal(&self) -> Element<'_, Message> {
-        column![
-            row![
-                text("Routing Settings").size(16),
-                space::horizontal(),
-                button(text("×").size(14))
-                    .padding([2, 8])
-                    .style(|t, s| theme::action_pill(t, s, false))
-                    .on_press(Message::CloseModal),
-            ],
-            rule::horizontal(1),
-            row![
-                text("Routing Mode:").width(Length::Fixed(125.0)).size(12),
-                pick_list(
-                    &RoutingMode::ALL[..],
-                    Some(self.state.settings.routing_mode),
-                    Message::RoutingModeSelected,
-                )
-                .text_size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("Direct Domains:").width(Length::Fixed(125.0)).size(12),
-                text_input(
-                    "e.g. .ir, local.lan (comma-separated)",
-                    &self.state.settings.custom_direct_domains
-                )
-                .on_input(Message::CustomDirectChanged)
-                .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("Proxy Domains:").width(Length::Fixed(125.0)).size(12),
-                text_input(
-                    "e.g. github.com, openai.com",
-                    &self.state.settings.custom_proxy_domains
-                )
-                .on_input(Message::CustomProxyChanged)
-                .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                text("Block Domains:").width(Length::Fixed(125.0)).size(12),
-                text_input(
-                    "e.g. ads.example.com",
-                    &self.state.settings.custom_block_domains
-                )
-                .on_input(Message::CustomBlockChanged)
-                .size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            row![
-                space::horizontal(),
-                button(text("Done").size(12))
-                    .padding([6, 16])
-                    .style(|t, s| theme::action_pill(t, s, true))
-                    .on_press(Message::CloseModal),
-            ],
-        ]
-        .spacing(12)
-        .into()
-    }
-
-    fn view_tun_modal(&self) -> Element<'_, Message> {
-        column![
-            row![
-                text("TUN & System Proxy Settings").size(16),
-                space::horizontal(),
-                button(text("×").size(14))
-                    .padding([2, 8])
-                    .style(|t, s| theme::action_pill(t, s, false))
-                    .on_press(Message::CloseModal),
-            ],
-            rule::horizontal(1),
-            checkbox(self.state.settings.system_tun)
-                .label("Enable System TUN (full OS tunnel — Linux Polkit pkexec / Windows UAC + Wintun)")
-                .on_toggle(Message::ToggleTun)
-                .text_size(12),
-            checkbox(self.state.settings.system_proxy)
-                .label("Enable OS System Proxy while connected")
-                .on_toggle(Message::ToggleSystemProxy)
-                .text_size(12),
-            row![
-                text("System Proxy Side:").width(Length::Fixed(135.0)).size(12),
-                pick_list(
-                    &SystemProxyMode::ALL[..],
-                    Some(self.state.settings.system_proxy_mode),
-                    Message::SystemProxyModeSelected,
-                )
-                .text_size(12),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            text("Choose HTTP Proxy only, SOCKS5 Proxy only, or HTTP + SOCKS5 simultaneously.")
-                .size(11.5)
-                .color(Color::from_rgb(0.65, 0.70, 0.77)),
-            row![
-                space::horizontal(),
-                button(text("Done").size(12))
-                    .padding([6, 16])
-                    .style(|t, s| theme::action_pill(t, s, true))
-                    .on_press(Message::CloseModal),
-            ],
-        ]
-        .spacing(12)
-        .into()
-    }
-
-    fn view_geoshield_modal(&self) -> Element<'_, Message> {
-        let s = &self.state.settings;
-        let running = self.runtime.is_running();
-        let using_rcore = s.core == CoreEngine::Rcore;
-        let active_preset = find_geoshield_preset_choice(&s.geoshield_preset);
-        let active_poll = find_geoshield_poll_choice(s.geoshield_poll_secs);
-
-        let (status_text, status_color) = if !using_rcore {
-            (
-                "Requires `rcore` core engine (switch Core in Settings -> Core Manager)",
-                Color::from_rgb(0.95, 0.56, 0.30),
-            )
-        } else if s.geoshield_enabled && running {
-            (
-                "Active — OS elevation requested automatically just like TUN; restores cleanly on Stop",
-                Color::from_rgb(0.28, 0.86, 0.50),
-            )
-        } else if s.geoshield_enabled {
-            (
-                "Enabled — will elevate & activate automatically when you click Start",
-                Color::from_rgb(0.42, 0.76, 0.98),
-            )
-        } else {
-            (
-                "Disabled — turn on to sync OS timezone/locale, block WebRTC/IPv6 leaks & arm Kill Switch",
-                Color::from_rgb(0.64, 0.70, 0.77),
-            )
-        };
-
-        let left_col = column![
-            text("Location & OS Alignment")
-                .size(12)
-                .color(Color::from_rgb(0.58, 0.78, 0.98)),
-            checkbox(s.geoshield_sync_tz)
-                .label("Timezone Sync (600 CLDR zones)")
-                .on_toggle(Message::ToggleGeoShieldTz)
-                .text_size(11.5),
-            checkbox(s.geoshield_sync_locale)
-                .label("Region & Locale Sync (249 GeoIDs)")
-                .on_toggle(Message::ToggleGeoShieldLocale)
-                .text_size(11.5),
-            checkbox(s.geoshield_spoof_location)
-                .label("OS Location Sensor Lockdown")
-                .on_toggle(Message::ToggleGeoShieldLocation)
-                .text_size(11.5),
-            checkbox(s.geoshield_kill_switch)
-                .label("Fail-Closed VPN Kill Switch")
-                .on_toggle(Message::ToggleGeoShieldKillSwitch)
-                .text_size(11.5),
-        ]
-        .spacing(7)
-        .width(Length::FillPortion(1));
-
-        let right_col = column![
-            text("Network & Browser Leak Shield")
-                .size(12)
-                .color(Color::from_rgb(0.58, 0.78, 0.98)),
-            checkbox(s.geoshield_webrtc)
-                .label("WebRTC Policy + STUN Port Block")
-                .on_toggle(Message::ToggleGeoShieldWebRtc)
-                .text_size(11.5),
-            checkbox(s.geoshield_webrtc_strict)
-                .label("WebRTC Strict (disable_non_proxied_udp)")
-                .on_toggle(Message::ToggleGeoShieldWebRtcStrict)
-                .text_size(11.5),
-            checkbox(s.geoshield_doh)
-                .label("Zero-ECS Browser DoH (1.1.1.1 / 1.0.0.1)")
-                .on_toggle(Message::ToggleGeoShieldDoh)
-                .text_size(11.5),
-            checkbox(s.geoshield_block_ipv6)
-                .label("Block IPv6 Leaks on IPv4-Only Exits")
-                .on_toggle(Message::ToggleGeoShieldIpv6)
-                .text_size(11.5),
-        ]
-        .spacing(7)
-        .width(Length::FillPortion(1));
-
-        let bridge_hint = if s.geoshield_bridge_enabled && s.geoshield_bridge_port > 0 {
-            format!("http://127.0.0.1:{} (GeoShield MV3 Companion API)", s.geoshield_bridge_port)
-        } else {
-            "Bridge disabled".into()
-        };
-
-        let mut footer = row![
-            button(text("Run Leak Audit").size(11.5))
-                .padding([6, 11])
-                .style(|t, st| theme::action_pill(t, st, false))
-                .on_press(Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck)),
-            button(text("Restore OS Defaults").size(11.5))
-                .padding([6, 11])
-                .style(|t, st| theme::action_pill(t, st, false))
-                .on_press(Message::RestoreGeoShieldOsDefaults),
-            space::horizontal(),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if running {
-            footer = footer.push(
-                button(text("Apply & Restart Core").size(11.5))
-                    .padding([6, 13])
-                    .style(|t, st| theme::action_pill(t, st, true))
-                    .on_press(Message::ApplyGeoShieldAndRestart),
-            );
-        }
-        footer = footer.push(
-            button(text("Done").size(12))
-                .padding([6, 15])
-                .style(move |t, st| theme::action_pill(t, st, !running))
-                .on_press(Message::CloseModal),
-        );
-
-        column![
-            row![
-                text("GeoShield Privacy Shield (100% Pure Rust Core)").size(16),
-                space::horizontal(),
-                button(text("×").size(14))
-                    .padding([2, 8])
-                    .style(|t, st| theme::action_pill(t, st, false))
-                    .on_press(Message::CloseModal),
-            ]
-            .align_y(Alignment::Center),
-            text(status_text).size(11.5).color(status_color),
-            rule::horizontal(1),
-            row![
-                checkbox(s.geoshield_enabled)
-                    .label("Enable GeoShield Privacy Shield")
-                    .on_toggle(Message::ToggleGeoShield)
-                    .text_size(12.5),
-                space::horizontal(),
-                text("Quick Profile:")
-                    .size(11)
-                    .color(Color::from_rgb(0.62, 0.68, 0.75)),
-                button(text("Max Privacy").size(11))
-                    .padding([3, 9])
-                    .style(|t, st| theme::range_button(t, st, false))
-                    .on_press(Message::ApplyGeoShieldProfile(
-                        GeoShieldQuickProfile::MaxPrivacy
-                    )),
-                button(text("Balanced").size(11))
-                    .padding([3, 9])
-                    .style(|t, st| theme::range_button(t, st, false))
-                    .on_press(Message::ApplyGeoShieldProfile(
-                        GeoShieldQuickProfile::Balanced
-                    )),
-                button(text("Minimal").size(11))
-                    .padding([3, 9])
-                    .style(|t, st| theme::range_button(t, st, false))
-                    .on_press(Message::ApplyGeoShieldProfile(
-                        GeoShieldQuickProfile::Minimal
-                    )),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                text("Target Location:").width(Length::Fixed(122.0)).size(12),
-                pick_list(
-                    GEOSHIELD_PRESET_CHOICES,
-                    Some(active_preset),
-                    Message::GeoShieldPresetPicked,
-                )
-                .width(Length::Fill)
-                .text_size(11.5),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            container(
-                row![left_col, right_col]
-                    .spacing(18)
-                    .width(Length::Fill),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(|t| theme::panel(t, 0.96)),
-            row![
-                checkbox(s.geoshield_bridge_enabled)
-                    .label("Browser Bridge")
-                    .on_toggle(Message::ToggleGeoShieldBridge)
-                    .text_size(11.5),
-                text("Port:").size(11.5),
-                text_input("47821", &self.geoshield_port_input)
-                    .on_input(Message::GeoShieldPortChanged)
-                    .width(Length::Fixed(72.0))
-                    .size(11.5)
-                    .padding([3, 6]),
-                text(bridge_hint)
-                    .size(10.5)
-                    .color(Color::from_rgb(0.60, 0.66, 0.73)),
-                space::horizontal(),
-                text("Poll:").size(11.5),
-                pick_list(
-                    GEOSHIELD_POLL_CHOICES,
-                    Some(active_poll),
-                    Message::GeoShieldPollPicked,
-                )
-                .text_size(11)
-                .padding([3, 7]),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            rule::horizontal(1),
-            footer,
-        ]
-        .spacing(10)
         .into()
     }
 
     fn view_groups_modal(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(6);
+        let light = self.is_light();
+        let opacity = self.state.settings.window_opacity;
+        let mut list = column![].spacing(8);
         for (idx, sub) in self.state.subscriptions.iter().enumerate() {
             let updating = self.updating_subs.contains(&idx);
             let node_count = self
@@ -5198,10 +5394,10 @@ impl App {
             };
 
             let mut info_col = column![
-                text(format!("{}  ({node_count} nodes)", sub.name)).size(13),
-                text(url_line)
-                    .size(11)
-                    .color(Color::from_rgb(0.64, 0.70, 0.77)),
+                text(format!("{}  ({node_count} nodes)", sub.name))
+                    .size(13)
+                    .color(theme::text_primary(light)),
+                text(url_line).size(11).color(theme::text_muted(light)),
             ]
             .spacing(2)
             .width(Length::Fill);
@@ -5209,9 +5405,7 @@ impl App {
             if let Some(ref info) = sub.info {
                 if let Some(summary) = format_sub_info_compact(info) {
                     info_col = info_col.push(
-                        text(summary)
-                            .size(10.5)
-                            .color(Color::from_rgb(0.45, 0.78, 0.62)),
+                        text(summary).size(10.5).color(theme::success(light)),
                     );
                 }
             }
@@ -5252,15 +5446,17 @@ impl App {
                         .spacing(8)
                         .align_y(Alignment::Center),
                 )
-                .padding(8)
+                .padding(10)
                 .width(Length::Fill)
-                .style(|t| theme::panel(t, 0.96)),
+                .style(move |t| theme::sub_card(t, opacity)),
             );
         }
 
         column![
             row![
-                text("Manage Groups & Subscriptions").size(16),
+                text("Manage Groups & Subscriptions")
+                    .size(16)
+                    .color(theme::text_primary(light)),
                 space::horizontal(),
                 button(text("×").size(14))
                     .padding([2, 8])
@@ -5302,14 +5498,15 @@ impl App {
                     .on_press(Message::CloseModal),
             ],
         ]
-        .spacing(10)
+        .spacing(12)
         .into()
     }
 
     fn view_new_profile_modal(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         column![
             row![
-                text("New Profile").size(16),
+                text("Add Profile").size(16).color(theme::text_primary(light)),
                 space::horizontal(),
                 button(text("×").size(14))
                     .padding([2, 8])
@@ -5318,11 +5515,11 @@ impl App {
             ],
             rule::horizontal(1),
             text(format!(
-                "Adding into group '{}'. Supports vless://, vmess://, trojan://, ss://, wg://, hy2://, Base64 link lists, and sing-box JSON.",
+                "Adding into group '{}'. Supports vless://, vmess://, trojan://, ss://, wg://, hy2://, Base64 lists, and sing-box JSON.",
                 self.selected_group
             ))
             .size(11.5)
-            .color(Color::from_rgb(0.66, 0.72, 0.79)),
+            .color(theme::text_muted(light)),
             text_input("Paste share link(s) or sing-box JSON here...", &self.new_profile_input)
                 .on_input(Message::NewProfileInputChanged)
                 .on_submit(Message::SubmitNewProfile)
@@ -5337,7 +5534,7 @@ impl App {
                     .padding([6, 10])
                     .style(|t, s| theme::action_pill(t, s, false))
                     .on_press(Message::BrowseImportFile),
-                button(text("Import QR Image...").size(12))
+                button(text("QR Image...").size(12))
                     .padding([6, 10])
                     .style(|t, s| theme::action_pill(t, s, false))
                     .on_press(Message::ImportQrImage),
@@ -5379,6 +5576,7 @@ impl App {
     }
 
     fn view_qr_modal(&self) -> Element<'_, Message> {
+        let light = self.is_light();
         let body: Element<'_, Message> = if let Some(ref matrix) = self.qr_modal_matrix {
             container(qr::qr_canvas(matrix))
                 .padding(8)
@@ -5389,14 +5587,10 @@ impl App {
                 .qr_modal_error
                 .as_deref()
                 .unwrap_or("Unable to generate QR code for this entry.");
-            container(
-                text(err)
-                    .size(12.5)
-                    .color(Color::from_rgb(0.95, 0.46, 0.46)),
-            )
-            .padding(20)
-            .center_x(Length::Fill)
-            .into()
+            container(text(err).size(12.5).color(theme::danger(light)))
+                .padding(20)
+                .center_x(Length::Fill)
+                .into()
         };
 
         let mut footer = row![
@@ -5426,7 +5620,9 @@ impl App {
 
         column![
             row![
-                text(format!("QR Code — {}", self.qr_modal_title)).size(16),
+                text(format!("QR Code — {}", self.qr_modal_title))
+                    .size(16)
+                    .color(theme::text_primary(light)),
                 space::horizontal(),
                 button(text("×").size(14))
                     .padding([2, 8])
@@ -5438,7 +5634,7 @@ impl App {
             body,
             text(truncate_middle(&self.qr_modal_payload, 86))
                 .size(11)
-                .color(Color::from_rgb(0.66, 0.72, 0.79)),
+                .color(theme::text_muted(light)),
             footer,
         ]
         .spacing(10)
@@ -5536,7 +5732,7 @@ fn format_utc_date(secs: u64) -> String {
 
 fn format_sub_expiry(expire: u64) -> (String, Color) {
     if expire == 0 {
-        return ("∞".into(), Color::from_rgb(0.68, 0.74, 0.80));
+        return ("∞".into(), Color::from_rgb(0.62, 0.61, 0.58));
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5554,15 +5750,15 @@ fn format_sub_expiry(expire: u64) -> (String, Color) {
         let hours = (rem % 86_400) / 3600;
         if days > 0 {
             let color = if days <= 3 {
-                Color::from_rgb(0.96, 0.72, 0.25)
+                Color::from_rgb(0.95, 0.70, 0.30)
             } else {
-                Color::from_rgb(0.72, 0.78, 0.84)
+                Color::from_rgb(0.62, 0.61, 0.58)
             };
             (format!("{days}d left ({date})"), color)
         } else {
             (
                 format!("{hours}h left ({date})"),
-                Color::from_rgb(0.96, 0.72, 0.25),
+                Color::from_rgb(0.95, 0.70, 0.30),
             )
         }
     }
@@ -5620,20 +5816,19 @@ fn open_external_url(url: &str) -> Result<(), String> {
 
 fn unlock_badge_color(tag: &str) -> Color {
     match tag {
-        "GPT" => Color::from_rgb(0.24, 0.84, 0.56),
-        "CLD" => Color::from_rgb(0.95, 0.64, 0.28),
-        "GEM" => Color::from_rgb(0.45, 0.68, 0.98),
-        "YT" => Color::from_rgb(0.95, 0.36, 0.38),
-        "NF" => Color::from_rgb(0.92, 0.26, 0.34),
-        "SPT" => Color::from_rgb(0.24, 0.82, 0.42),
-        "TT" => Color::from_rgb(0.28, 0.84, 0.92),
-        "GH" => Color::from_rgb(0.76, 0.62, 0.96),
-        _ => Color::from_rgb(0.66, 0.76, 0.86),
+        "GPT" => Color::from_rgb(0.29, 0.87, 0.61),
+        "CLD" => Color::from_rgb(1.00, 0.64, 0.36),
+        "GEM" => Color::from_rgb(0.50, 0.81, 0.91),
+        "YT" => Color::from_rgb(0.98, 0.45, 0.45),
+        "NF" => Color::from_rgb(0.95, 0.34, 0.38),
+        "SPT" => Color::from_rgb(0.29, 0.85, 0.50),
+        "TT" => Color::from_rgb(0.50, 0.84, 0.92),
+        "GH" => Color::from_rgb(0.77, 0.65, 1.00),
+        _ => Color::from_rgb(0.66, 0.72, 0.80),
     }
 }
 
-/// Parse live connection log lines from `rcore` (e.g. `09:32:10.299 [INFO] [tun/tcp] src -> dst (host) [direct]`)
-/// or `sing-box` (`inbound connection to ...` / `outbound connection to ...`).
+/// Parse live connection log lines from `rcore` or `sing-box`.
 fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -5649,10 +5844,6 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
 
     let failed = trimmed.contains("[ERROR]") || trimmed.contains("failed:");
 
-    // Pattern 1: rcore log formats:
-    //   a) `[socks5] CONNECT example.com:443 -> [proxy]` or `[http] CONNECT example.com:443 -> [proxy]`
-    //   b) `[socks5] 127.0.0.1:52341 -> example.com:443 [proxy]`
-    //   c) `[tun/tcp] 172.19.0.1:123 -> 198.51.100.10:443 (example.com) [direct]`
     if let Some((lhs, rhs)) = trimmed.split_once("->") {
         let proto = ["tun/tcp", "tun/udp", "socks5", "http", "mixed", "dns"]
             .iter()
@@ -5663,7 +5854,6 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
         let lhs_trim = lhs.trim();
         let rhs_trim = rhs.trim();
 
-        // Format (a): `... CONNECT <target> -> [<tag>]`
         if let Some((_, connect_dst)) = lhs_trim.rsplit_once("CONNECT ") {
             let destination = connect_dst.split_whitespace().next().unwrap_or("").trim();
             if destination.is_empty() {
@@ -5683,7 +5873,6 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             });
         }
 
-        // Format (b)/(c): `<src_ip>:<src_port> -> <dst> [(domain)] [<tag>]`
         let src_port = lhs_trim
             .split_whitespace()
             .last()
@@ -5697,7 +5886,6 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
             return None;
         }
 
-        // Prefer sniffed domain inside parentheses if present: `198.51.100.10:443 (example.com)`
         let mut destination = raw_addr.to_string();
         if let Some(open) = rhs_clean.find('(') {
             if let Some(close) = rhs_clean[open + 1..].find(')') {
@@ -5727,7 +5915,6 @@ fn parse_connection_log(line: &str) -> Option<ConnectionEntry> {
         });
     }
 
-    // Pattern 2: sing-box log format: `outbound/vless[proxy]: outbound connection to example.com:443`
     if let Some((_, dst_part)) = trimmed.split_once("connection to ") {
         let dest = dst_part.split_whitespace().next()?.trim().to_string();
         if dest.is_empty() {

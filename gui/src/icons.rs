@@ -1,29 +1,36 @@
-//! Minimalist colored vector toolbar icons (matching Throne 1.4.7's sleek icon bar)
-//! rendered via `iced::widget::canvas` (`tiny-skia` anti-aliased strokes, zero font/SVG deps).
+//! Usque-inspired minimalist vector icons, Ember pill switches, and Hero Connection Ring
+//! rendered purely via `iced::widget::canvas` (`tiny-skia` anti-aliased strokes, zero font/SVG deps).
+
+use std::f32::consts::TAU;
 
 use iced::mouse;
 use iced::widget::canvas::stroke::{LineCap, LineJoin, Style as StrokeStyle};
 use iced::widget::canvas::{self, Frame, Path, Program, Stroke};
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
+use iced::{Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+
+use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolbarGlyph {
-    Program,
+pub enum NavGlyph {
+    Brand,
+    Home,
+    Profiles,
+    Activity,
+    Proxy,
     Settings,
-    Groups,
-    Routing,
-    Tools,
-    Start,
-    Stop,
+    Tun,
+    SysProxy,
+    Shield,
+    Details,
     Filter,
 }
 
-struct ToolbarIconCanvas {
-    glyph: ToolbarGlyph,
-    is_light: bool,
+struct VectorIconCanvas {
+    glyph: NavGlyph,
+    color: Color,
 }
 
-impl<Message> Program<Message> for ToolbarIconCanvas {
+impl<Message> Program<Message> for VectorIconCanvas {
     type State = ();
 
     fn draw(
@@ -35,151 +42,178 @@ impl<Message> Program<Message> for ToolbarIconCanvas {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let sx = w / 24.0;
-        let sy = h / 24.0;
+        let sx = bounds.width / 24.0;
+        let sy = bounds.height / 24.0;
+        let s = sx.min(sy);
         let pt = |x: f32, y: f32| Point::new(x * sx, y * sy);
-
-        let stroke = |color: Color, width: f32| Stroke {
-            style: StrokeStyle::Solid(color),
-            width: width * sx.min(sy),
+        let stroke = |col: Color, width: f32| Stroke {
+            style: StrokeStyle::Solid(col),
+            width: width * s,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
+        let col = self.color;
 
         match self.glyph {
-            ToolbarGlyph::Program => {
-                // Crisp 3-line menu icon (silver/white in dark, charcoal in light)
-                let col = if self.is_light {
-                    Color::from_rgb(0.20, 0.24, 0.30)
-                } else {
-                    Color::from_rgb(0.84, 0.87, 0.92)
-                };
-                for y in [6.5f32, 12.0, 17.5] {
-                    frame.stroke(&Path::line(pt(4.5, y), pt(19.5, y)), stroke(col, 2.1));
+            NavGlyph::Brand => {
+                // Minimalist Usque-inspired Ember ring + inner shield spark
+                frame.stroke(&Path::circle(pt(12.0, 12.0), 9.2 * s), stroke(col, 2.2));
+                let inner = Path::new(|b| {
+                    b.move_to(pt(8.0, 9.2));
+                    b.line_to(pt(12.0, 16.4));
+                    b.line_to(pt(16.0, 9.2));
+                });
+                frame.stroke(&inner, stroke(col, 2.2));
+                frame.fill(&Path::circle(pt(12.0, 7.2), 1.6 * s), col);
+            }
+            NavGlyph::Home => {
+                // Crisp Lucide-style house outline
+                let roof = Path::new(|b| {
+                    b.move_to(pt(3.5, 11.2));
+                    b.line_to(pt(12.0, 4.2));
+                    b.line_to(pt(20.5, 11.2));
+                });
+                let walls = Path::new(|b| {
+                    b.move_to(pt(5.8, 10.2));
+                    b.line_to(pt(5.8, 19.2));
+                    b.line_to(pt(18.2, 19.2));
+                    b.line_to(pt(18.2, 10.2));
+                });
+                let door = Path::new(|b| {
+                    b.move_to(pt(9.8, 19.2));
+                    b.line_to(pt(9.8, 13.8));
+                    b.line_to(pt(14.2, 13.8));
+                    b.line_to(pt(14.2, 19.2));
+                });
+                frame.stroke(&roof, stroke(col, 1.9));
+                frame.stroke(&walls, stroke(col, 1.9));
+                frame.stroke(&door, stroke(col, 1.7));
+            }
+            NavGlyph::Profiles => {
+                // Stacked layers (matching Usque Profiles icon)
+                let top = Path::new(|b| {
+                    b.move_to(pt(12.0, 4.2));
+                    b.line_to(pt(20.2, 8.6));
+                    b.line_to(pt(12.0, 13.0));
+                    b.line_to(pt(3.8, 8.6));
+                    b.close();
+                });
+                let mid = Path::new(|b| {
+                    b.move_to(pt(3.8, 12.6));
+                    b.line_to(pt(12.0, 16.8));
+                    b.line_to(pt(20.2, 12.6));
+                });
+                let bot = Path::new(|b| {
+                    b.move_to(pt(3.8, 16.2));
+                    b.line_to(pt(12.0, 20.4));
+                    b.line_to(pt(20.2, 16.2));
+                });
+                frame.stroke(&top, stroke(col, 1.8));
+                frame.stroke(&mid, stroke(col, 1.8));
+                frame.stroke(&bot, stroke(col, 1.8));
+            }
+            NavGlyph::Activity => {
+                // Sleek pulse / telemetry waveform
+                let wave = Path::new(|b| {
+                    b.move_to(pt(3.2, 12.5));
+                    b.line_to(pt(7.2, 12.5));
+                    b.line_to(pt(9.6, 5.8));
+                    b.line_to(pt(14.2, 18.4));
+                    b.line_to(pt(16.8, 12.5));
+                    b.line_to(pt(20.8, 12.5));
+                });
+                frame.stroke(&wave, stroke(col, 2.0));
+            }
+            NavGlyph::Proxy => {
+                // Branching nodes (matching Usque Proxy / Routing icon)
+                frame.stroke(&Path::circle(pt(6.2, 6.5), 2.3 * s), stroke(col, 1.8));
+                frame.stroke(&Path::circle(pt(17.8, 6.5), 2.3 * s), stroke(col, 1.8));
+                frame.stroke(&Path::circle(pt(12.0, 18.0), 2.3 * s), stroke(col, 1.8));
+                let link1 = Path::new(|b| {
+                    b.move_to(pt(7.4, 8.6));
+                    b.line_to(pt(11.0, 15.8));
+                });
+                let link2 = Path::new(|b| {
+                    b.move_to(pt(16.6, 8.6));
+                    b.line_to(pt(13.0, 15.8));
+                });
+                frame.stroke(&link1, stroke(col, 1.8));
+                frame.stroke(&link2, stroke(col, 1.8));
+            }
+            NavGlyph::Settings => {
+                // Crisp gear icon (inner circle + 8 radial teeth)
+                frame.stroke(&Path::circle(pt(12.0, 12.0), 3.3 * s), stroke(col, 1.8));
+                frame.stroke(&Path::circle(pt(12.0, 12.0), 6.8 * s), stroke(col, 1.7));
+                for i in 0..8 {
+                    let a = (i as f32) * (TAU / 8.0);
+                    let x0 = 12.0 + a.cos() * 6.8;
+                    let y0 = 12.0 + a.sin() * 6.8;
+                    let x1 = 12.0 + a.cos() * 9.5;
+                    let y1 = 12.0 + a.sin() * 9.5;
+                    frame.stroke(&Path::line(pt(x0, y0), pt(x1, y1)), stroke(col, 2.1));
                 }
             }
-            ToolbarGlyph::Settings => {
-                // Throne lavender/purple equalizer sliders
-                let col = if self.is_light {
-                    Color::from_rgb(0.48, 0.34, 0.85)
-                } else {
-                    Color::from_rgb(0.67, 0.56, 0.96)
-                };
-                let rows = [(6.5f32, 10.0f32), (12.0, 15.5), (17.5, 9.0)];
+            NavGlyph::Tun => {
+                // Network interface / RJ45 tunnel port (matches Usque TUN icon!)
+                let box_p = Path::new(|b| {
+                    b.move_to(pt(4.5, 5.5));
+                    b.line_to(pt(19.5, 5.5));
+                    b.line_to(pt(19.5, 16.5));
+                    b.line_to(pt(15.5, 16.5));
+                    b.line_to(pt(15.5, 19.0));
+                    b.line_to(pt(8.5, 19.0));
+                    b.line_to(pt(8.5, 16.5));
+                    b.line_to(pt(4.5, 16.5));
+                    b.close();
+                });
+                frame.stroke(&box_p, stroke(col, 1.8));
+                for px in [8.2f32, 10.7, 13.3, 15.8] {
+                    frame.stroke(&Path::line(pt(px, 5.8), pt(px, 9.6)), stroke(col, 1.6));
+                }
+            }
+            NavGlyph::SysProxy => {
+                // Desktop monitor + proxy link dot (matches Usque System Proxy icon!)
+                let mon = Path::new(|b| {
+                    b.move_to(pt(4.0, 5.5));
+                    b.line_to(pt(20.0, 5.5));
+                    b.line_to(pt(20.0, 15.5));
+                    b.line_to(pt(4.0, 15.5));
+                    b.close();
+                });
+                frame.stroke(&mon, stroke(col, 1.8));
+                frame.stroke(&Path::line(pt(12.0, 15.5), pt(12.0, 19.0)), stroke(col, 1.8));
+                frame.stroke(&Path::line(pt(8.2, 19.0), pt(15.8, 19.0)), stroke(col, 1.8));
+                frame.fill(&Path::circle(pt(12.0, 10.5), 1.8 * s), col);
+            }
+            NavGlyph::Shield => {
+                // GeoShield crisp protective shield + check mark
+                let shield = Path::new(|b| {
+                    b.move_to(pt(12.0, 3.8));
+                    b.line_to(pt(19.2, 6.6));
+                    b.line_to(pt(19.2, 12.2));
+                    b.line_to(pt(12.0, 20.2));
+                    b.line_to(pt(4.8, 12.2));
+                    b.line_to(pt(4.8, 6.6));
+                    b.close();
+                });
+                let chk = Path::new(|b| {
+                    b.move_to(pt(8.6, 11.8));
+                    b.line_to(pt(11.1, 14.3));
+                    b.line_to(pt(15.6, 9.4));
+                });
+                frame.stroke(&shield, stroke(col, 1.8));
+                frame.stroke(&chk, stroke(col, 1.8));
+            }
+            NavGlyph::Details => {
+                // 3 horizontal sliders (matching Usque Connection Details icon)
+                let rows = [(7.0f32, 9.5f32), (12.0, 15.0), (17.0, 10.5)];
                 for (y, kx) in rows {
-                    frame.stroke(&Path::line(pt(4.0, y), pt(20.0, y)), stroke(col, 1.8));
-                    frame.fill(&Path::circle(pt(kx, y), 2.3 * sx.min(sy)), col);
+                    frame.stroke(&Path::line(pt(4.0, y), pt(20.0, y)), stroke(col, 1.7));
+                    frame.fill(&Path::circle(pt(kx, y), 2.1 * s), col);
                 }
             }
-            ToolbarGlyph::Groups => {
-                // Throne warm amber/gold stacked folders
-                let col = if self.is_light {
-                    Color::from_rgb(0.76, 0.48, 0.08)
-                } else {
-                    Color::from_rgb(0.95, 0.68, 0.22)
-                };
-                let folder = Path::new(|b| {
-                    b.move_to(pt(4.0, 7.5));
-                    b.line_to(pt(9.5, 7.5));
-                    b.line_to(pt(11.3, 9.8));
-                    b.line_to(pt(19.5, 9.8));
-                    b.line_to(pt(19.5, 18.2));
-                    b.line_to(pt(4.0, 18.2));
-                    b.close();
-                });
-                frame.stroke(&folder, stroke(col, 1.9));
-                // Subtle back-tab accent
-                let back = Path::new(|b| {
-                    b.move_to(pt(7.0, 5.2));
-                    b.line_to(pt(14.0, 5.2));
-                    b.line_to(pt(15.6, 7.2));
-                });
-                frame.stroke(&back, stroke(col, 1.6));
-            }
-            ToolbarGlyph::Routing => {
-                // Throne emerald-green S-route with start/end nodes
-                let col = if self.is_light {
-                    Color::from_rgb(0.10, 0.62, 0.38)
-                } else {
-                    Color::from_rgb(0.24, 0.84, 0.54)
-                };
-                let route = Path::new(|b| {
-                    b.move_to(pt(9.5, 6.5));
-                    b.line_to(pt(16.5, 6.5));
-                    b.line_to(pt(16.5, 12.0));
-                    b.line_to(pt(7.5, 12.0));
-                    b.line_to(pt(7.5, 17.5));
-                    b.line_to(pt(14.5, 17.5));
-                });
-                frame.stroke(&route, stroke(col, 2.0));
-                frame.stroke(&Path::circle(pt(7.0, 6.5), 2.3 * sx.min(sy)), stroke(col, 1.8));
-                frame.fill(&Path::circle(pt(17.0, 17.5), 2.5 * sx.min(sy)), col);
-            }
-            ToolbarGlyph::Tools => {
-                // Throne rose/coral diagonal wrench
-                let col = if self.is_light {
-                    Color::from_rgb(0.76, 0.24, 0.48)
-                } else {
-                    Color::from_rgb(0.95, 0.46, 0.66)
-                };
-                // Wrench handle
-                frame.stroke(&Path::line(pt(6.0, 18.0), pt(14.5, 9.5)), stroke(col, 2.4));
-                // Open wrench head (C-arc approximated with clean segments)
-                let head = Path::new(|b| {
-                    b.move_to(pt(13.2, 6.2));
-                    b.line_to(pt(15.6, 5.2));
-                    b.line_to(pt(17.8, 6.4));
-                    b.line_to(pt(15.5, 8.7));
-                    b.line_to(pt(17.2, 10.4));
-                    b.line_to(pt(19.4, 8.2));
-                    b.line_to(pt(19.8, 10.6));
-                    b.line_to(pt(17.8, 12.6));
-                    b.line_to(pt(14.8, 12.2));
-                });
-                frame.stroke(&head, stroke(col, 1.8));
-            }
-            ToolbarGlyph::Start => {
-                // Crisp centered emerald play triangle matching the toolbar button style
-                let col = if self.is_light {
-                    Color::from_rgb(0.10, 0.62, 0.30)
-                } else {
-                    Color::from_rgb(0.24, 0.84, 0.44)
-                };
-                let tri = Path::new(|b| {
-                    b.move_to(pt(7.8, 5.4));
-                    b.line_to(pt(18.6, 12.0));
-                    b.line_to(pt(7.8, 18.6));
-                    b.close();
-                });
-                frame.fill(&tri, col);
-                frame.stroke(&tri, stroke(col, 1.4));
-            }
-            ToolbarGlyph::Stop => {
-                // Crisp centered coral-red stop square matching the toolbar button style
-                let col = if self.is_light {
-                    Color::from_rgb(0.78, 0.20, 0.24)
-                } else {
-                    Color::from_rgb(0.95, 0.38, 0.40)
-                };
-                let sq = Path::new(|b| {
-                    b.move_to(pt(6.5, 6.5));
-                    b.line_to(pt(17.5, 6.5));
-                    b.line_to(pt(17.5, 17.5));
-                    b.line_to(pt(6.5, 17.5));
-                    b.close();
-                });
-                frame.fill(&sq, col);
-                frame.stroke(&sq, stroke(col, 1.4));
-            }
-            ToolbarGlyph::Filter => {
-                let col = if self.is_light {
-                    Color::from_rgb(0.28, 0.34, 0.42)
-                } else {
-                    Color::from_rgb(0.76, 0.80, 0.86)
-                };
+            NavGlyph::Filter => {
                 let funnel = Path::new(|b| {
                     b.move_to(pt(4.5, 5.5));
                     b.line_to(pt(19.5, 5.5));
@@ -197,19 +231,281 @@ impl<Message> Program<Message> for ToolbarIconCanvas {
     }
 }
 
-pub fn toolbar_icon<'a, Message: 'a>(glyph: ToolbarGlyph, is_light: bool) -> Element<'a, Message> {
-    iced::widget::canvas(ToolbarIconCanvas { glyph, is_light })
-        .width(Length::Fixed(20.0))
-        .height(Length::Fixed(20.0))
+pub fn nav_icon<'a, Message: 'a>(glyph: NavGlyph, color: Color, size: f32) -> Element<'a, Message> {
+    iced::widget::canvas(VectorIconCanvas { glyph, color })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
         .into()
 }
 
 pub fn filter_icon<'a, Message: 'a>(is_light: bool) -> Element<'a, Message> {
-    iced::widget::canvas(ToolbarIconCanvas {
-        glyph: ToolbarGlyph::Filter,
+    nav_icon(NavGlyph::Filter, theme::text_muted(is_light), 15.0)
+}
+
+// =========================================================================
+// Usque Pill Toggle Switch (Ember Orange ON / Matte Track OFF)
+// =========================================================================
+
+struct PillSwitchCanvas {
+    enabled: bool,
+    is_light: bool,
+}
+
+impl<Message> Program<Message> for PillSwitchCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let r = h * 0.5;
+
+        let track_color = if self.enabled {
+            theme::accent(self.is_light)
+        } else if self.is_light {
+            Color::from_rgb(0.855, 0.843, 0.812)
+        } else {
+            Color::from_rgb(0.165, 0.165, 0.188)
+        };
+        let border_color = if self.enabled {
+            Color::TRANSPARENT
+        } else {
+            theme::hairline_strong(self.is_light)
+        };
+
+        // Capsule track built from left circle + center rect + right circle
+        frame.fill(&Path::circle(Point::new(r, r), r), track_color);
+        frame.fill(&Path::circle(Point::new(w - r, r), r), track_color);
+        frame.fill_rectangle(Point::new(r, 0.0), Size::new((w - h).max(0.0), h), track_color);
+
+        if !self.enabled {
+            let outline = Path::new(|b| {
+                b.move_to(Point::new(r, 0.75));
+                b.line_to(Point::new(w - r, 0.75));
+                b.move_to(Point::new(r, h - 0.75));
+                b.line_to(Point::new(w - r, h - 0.75));
+            });
+            frame.stroke(
+                &outline,
+                Stroke::default().with_color(border_color).with_width(1.2),
+            );
+        }
+
+        let thumb_r = if self.enabled { r - 3.2 } else { r - 4.2 };
+        let thumb_x = if self.enabled { w - r } else { r };
+        let thumb_color = if self.enabled {
+            if self.is_light {
+                Color::WHITE
+            } else {
+                Color::from_rgb(0.024, 0.118, 0.180) // Deep sky ink on bright sky blue track
+            }
+        } else if self.is_light {
+            Color::WHITE
+        } else {
+            Color::from_rgb(0.365, 0.365, 0.400)
+        };
+        frame.fill(&Path::circle(Point::new(thumb_x, r), thumb_r), thumb_color);
+
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn pill_switch<'a, Message: 'a>(enabled: bool, is_light: bool) -> Element<'a, Message> {
+    iced::widget::canvas(PillSwitchCanvas { enabled, is_light })
+        .width(Length::Fixed(46.0))
+        .height(Length::Fixed(26.0))
+        .into()
+}
+
+// =========================================================================
+// Usque Hero Connection Ring (60 radial bezel ticks + glowing emerald ring + center button)
+// =========================================================================
+
+struct ConnectionRingCanvas {
+    connected: bool,
+    is_light: bool,
+}
+
+impl<Message> Program<Message> for ConnectionRingCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let side = bounds.width.min(bounds.height);
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let center = Point::new(cx, cy);
+
+        let outer_r = side * 0.47;
+        let inner_tick_r = side * 0.43;
+        let ring_r = side * 0.388;
+        let disc_r = side * 0.250;
+
+        let active_col = theme::success(self.is_light);
+        let track_col = if self.is_light {
+            Color::from_rgb(0.847, 0.831, 0.796) // #D8D4CB
+        } else {
+            Color::from_rgb(0.208, 0.208, 0.231) // #35353B
+        };
+
+        // 60 radial bezel ticks around the outer perimeter
+        for i in 0..60 {
+            let angle = (i as f32) * (TAU / 60.0) - (TAU * 0.25);
+            let major = i % 5 == 0;
+            let r0 = if major { inner_tick_r - 2.0 } else { inner_tick_r };
+            let r1 = outer_r;
+            let p0 = Point::new(cx + angle.cos() * r0, cy + angle.sin() * r0);
+            let p1 = Point::new(cx + angle.cos() * r1, cy + angle.sin() * r1);
+            let tick_col = if self.connected {
+                let alpha = if major { 0.88 } else { 0.55 };
+                Color::from_rgba(active_col.r, active_col.g, active_col.b, alpha)
+            } else {
+                track_col
+            };
+            frame.stroke(
+                &Path::line(p0, p1),
+                Stroke {
+                    style: StrokeStyle::Solid(tick_col),
+                    width: if major { 1.8 } else { 1.2 },
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+        }
+
+        // Glowing concentric inner ring
+        if self.connected {
+            let glow_outer = Color::from_rgba(active_col.r, active_col.g, active_col.b, 0.14);
+            let glow_mid = Color::from_rgba(active_col.r, active_col.g, active_col.b, 0.28);
+            frame.stroke(
+                &Path::circle(center, ring_r),
+                Stroke::default().with_color(glow_outer).with_width(10.0),
+            );
+            frame.stroke(
+                &Path::circle(center, ring_r),
+                Stroke::default().with_color(glow_mid).with_width(5.0),
+            );
+            frame.stroke(
+                &Path::circle(center, ring_r),
+                Stroke::default().with_color(active_col).with_width(2.4),
+            );
+        } else {
+            frame.stroke(
+                &Path::circle(center, ring_r),
+                Stroke::default().with_color(track_col).with_width(2.0),
+            );
+        }
+
+        // Center circular action disc
+        let disc_bg = if self.is_light {
+            Color::from_rgb(0.953, 0.945, 0.925)
+        } else {
+            Color::from_rgb(0.137, 0.137, 0.161) // #232329
+        };
+        let disc_border = if self.connected {
+            Color::from_rgba(active_col.r, active_col.g, active_col.b, 0.42)
+        } else {
+            theme::hairline_strong(self.is_light)
+        };
+        frame.fill(&Path::circle(center, disc_r), disc_bg);
+        frame.stroke(
+            &Path::circle(center, disc_r),
+            Stroke::default().with_color(disc_border).with_width(1.2),
+        );
+
+        // Centered minimalist power / disconnect glyph inside disc
+        let icon_col = if self.connected {
+            theme::text_primary(self.is_light)
+        } else {
+            theme::accent(self.is_light)
+        };
+        let ic_y = cy - 11.0;
+        let ic_r = 9.2;
+        // Power ring arc (broken at top)
+        let arc = Path::new(|b| {
+            let steps = 28;
+            let start_a = -TAU * 0.25 + 0.52;
+            let end_a = TAU * 0.75 - 0.52;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                let a = start_a + (end_a - start_a) * t;
+                let p = Point::new(cx + a.cos() * ic_r, ic_y + a.sin() * ic_r);
+                if step == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+        });
+        frame.stroke(
+            &arc,
+            Stroke {
+                style: StrokeStyle::Solid(icon_col),
+                width: 2.2,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            },
+        );
+        frame.stroke(
+            &Path::line(Point::new(cx, ic_y - ic_r - 2.0), Point::new(cx, ic_y - 1.5)),
+            Stroke {
+                style: StrokeStyle::Solid(icon_col),
+                width: 2.2,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            },
+        );
+        if self.connected {
+            // Subtle slash indicating disconnect action on click
+            frame.stroke(
+                &Path::line(
+                    Point::new(cx - 10.5, ic_y - 9.0),
+                    Point::new(cx + 10.5, ic_y + 9.0),
+                ),
+                Stroke {
+                    style: StrokeStyle::Solid(icon_col),
+                    width: 2.0,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+            );
+        }
+
+        // Action label below glyph inside center disc
+        let label = if self.connected { "Disconnect" } else { "Connect" };
+        let approx_w = (label.len() as f32) * 6.5;
+        frame.fill_text(canvas::Text {
+            content: label.to_string(),
+            position: Point::new(cx - approx_w * 0.5, cy + 8.5),
+            color: theme::text_primary(self.is_light),
+            size: Pixels(12.5),
+            ..canvas::Text::default()
+        });
+
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn connection_ring<'a, Message: 'a>(connected: bool, is_light: bool) -> Element<'a, Message> {
+    iced::widget::canvas(ConnectionRingCanvas {
+        connected,
         is_light,
     })
-    .width(Length::Fixed(15.0))
-    .height(Length::Fixed(15.0))
+    .width(Length::Fixed(208.0))
+    .height(Length::Fixed(208.0))
     .into()
 }
