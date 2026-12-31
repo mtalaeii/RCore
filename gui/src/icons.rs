@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 use iced::mouse;
 use iced::widget::canvas::stroke::{LineCap, LineJoin, Style as StrokeStyle};
 use iced::widget::canvas::{self, Frame, Path, Program, Stroke};
-use iced::{Color, Element, Length, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Element, Length, Pixels, Point, Rectangle, Renderer, Theme};
 
 use crate::theme;
 
@@ -243,84 +243,70 @@ pub fn filter_icon<'a, Message: 'a>(is_light: bool) -> Element<'a, Message> {
 }
 
 // =========================================================================
-// Usque Pill Toggle Switch (Ember Orange ON / Matte Track OFF)
+// Usque Pill Toggle Switch (Pure-Container — zero canvas overhead per frame!)
 // =========================================================================
 
-struct PillSwitchCanvas {
-    enabled: bool,
-    is_light: bool,
-}
+pub fn pill_switch<'a, Message: 'a>(enabled: bool, is_light: bool) -> Element<'a, Message> {
+    use iced::widget::{container, row, space};
+    use iced::{Alignment, Background, Border};
 
-impl<Message> Program<Message> for PillSwitchCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-        let r = h * 0.5;
-
-        let track_color = if self.enabled {
-            theme::accent(self.is_light)
-        } else if self.is_light {
-            Color::from_rgb(0.855, 0.843, 0.812)
-        } else {
-            Color::from_rgb(0.165, 0.165, 0.188)
-        };
-        let border_color = if self.enabled {
-            Color::TRANSPARENT
-        } else {
-            theme::hairline_strong(self.is_light)
-        };
-
-        // Capsule track built from left circle + center rect + right circle
-        frame.fill(&Path::circle(Point::new(r, r), r), track_color);
-        frame.fill(&Path::circle(Point::new(w - r, r), r), track_color);
-        frame.fill_rectangle(Point::new(r, 0.0), Size::new((w - h).max(0.0), h), track_color);
-
-        if !self.enabled {
-            let outline = Path::new(|b| {
-                b.move_to(Point::new(r, 0.75));
-                b.line_to(Point::new(w - r, 0.75));
-                b.move_to(Point::new(r, h - 0.75));
-                b.line_to(Point::new(w - r, h - 0.75));
-            });
-            frame.stroke(
-                &outline,
-                Stroke::default().with_color(border_color).with_width(1.2),
-            );
-        }
-
-        let thumb_r = if self.enabled { r - 3.2 } else { r - 4.2 };
-        let thumb_x = if self.enabled { w - r } else { r };
-        let thumb_color = if self.enabled {
-            if self.is_light {
-                Color::WHITE
-            } else {
-                Color::from_rgb(0.024, 0.118, 0.180) // Deep sky ink on bright sky blue track
-            }
-        } else if self.is_light {
+    let track_color = if enabled {
+        theme::accent(is_light)
+    } else if is_light {
+        Color::from_rgb(0.855, 0.843, 0.812)
+    } else {
+        Color::from_rgb(0.165, 0.165, 0.188)
+    };
+    let border_color = if enabled {
+        Color::TRANSPARENT
+    } else {
+        theme::hairline_strong(is_light)
+    };
+    let thumb_color = if enabled {
+        if is_light {
             Color::WHITE
         } else {
-            Color::from_rgb(0.365, 0.365, 0.400)
-        };
-        frame.fill(&Path::circle(Point::new(thumb_x, r), thumb_r), thumb_color);
+            Color::from_rgb(0.024, 0.118, 0.180)
+        }
+    } else if is_light {
+        Color::WHITE
+    } else {
+        Color::from_rgb(0.380, 0.380, 0.420)
+    };
 
-        vec![frame.into_geometry()]
-    }
-}
+    let thumb = container(space::horizontal().width(Length::Fixed(15.0)))
+        .width(Length::Fixed(15.0))
+        .height(Length::Fixed(15.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(thumb_color)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        });
 
-pub fn pill_switch<'a, Message: 'a>(enabled: bool, is_light: bool) -> Element<'a, Message> {
-    iced::widget::canvas(PillSwitchCanvas { enabled, is_light })
+    let inner = if enabled {
+        row![space::horizontal(), thumb].align_y(Alignment::Center)
+    } else {
+        row![thumb, space::horizontal()].align_y(Alignment::Center)
+    };
+
+    container(inner)
         .width(Length::Fixed(38.0))
         .height(Length::Fixed(21.0))
+        .padding([3, 3])
+        .center_y(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(track_color)),
+            border: Border {
+                color: border_color,
+                width: if enabled { 0.0 } else { 1.0 },
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
 

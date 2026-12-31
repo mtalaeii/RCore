@@ -23,7 +23,7 @@ use iced::font;
 use iced::keyboard;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
-    scrollable, slider, space, stack, text, text_editor, text_input,
+    scrollable, slider, space, stack, text, text_input,
 };
 use iced::{
     clipboard, mouse, time, window, Alignment, Color, Element, Font, Length, Padding, Point, Size,
@@ -133,6 +133,18 @@ enum ActivityTab {
     RuntimeStats,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyTab {
+    GeoShield,
+    Routing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    CoreEngine,
+}
+
 #[derive(Debug, Clone)]
 struct ConnectionEntry {
     destination: String,
@@ -188,6 +200,8 @@ struct App {
     last_traffic_tick: Instant,
     active_section: NavSection,
     activity_tab: ActivityTab,
+    proxy_tab: ProxyTab,
+    settings_tab: SettingsTab,
     context_menu: Option<(u64, Point)>,
     group_menu: Option<(String, Point)>,
     active_modal: Option<Modal>,
@@ -216,10 +230,16 @@ struct App {
     diag_timeout_input: String,
     log_filter: LogFilter,
     log_snapshot: Vec<LogEntry>,
-    log_editor: text_editor::Content,
-    log_editor_dirty: bool,
-    diag_editor: text_editor::Content,
+    filtered_log_lines: Vec<String>,
+    logs_dirty: bool,
+    diag_output: String,
     diag_busy: bool,
+    profiles_scroll_y: f32,
+    profiles_view_h: f32,
+    conns_scroll_y: f32,
+    conns_view_h: f32,
+    logs_scroll_y: f32,
+    logs_view_h: f32,
     connections: Vec<ConnectionEntry>,
     conn_filter: String,
     last_parsed_log_text: Option<String>,
@@ -264,6 +284,11 @@ enum Message {
     WindowResized(Size),
     SelectSection(NavSection),
     SwitchActivityTab(ActivityTab),
+    SwitchProxyTab(ProxyTab),
+    SwitchSettingsTab(SettingsTab),
+    ProfilesScrolled(f32, f32),
+    ConnsScrolled(f32, f32),
+    LogsScrolled(f32, f32),
     ClosePopups,
     CloseModal,
     SetGraphWindow(GraphWindow),
@@ -366,7 +391,6 @@ enum Message {
     WindowOpacityChanged(f32),
     ToggleWindowBlur(bool),
     LogFilterChanged(LogFilter),
-    LogEditorAction(text_editor::Action),
     CopyLogs,
     ClearLogs,
     ConnFilterChanged(String),
@@ -377,7 +401,6 @@ enum Message {
     UnlocksFinished(u64, Result<Vec<String>, String>),
     RunSpeedTest,
     SpeedTestFinished(u64, Result<f32, String>),
-    DiagEditorAction(text_editor::Action),
     CopyDiag,
     ClearDiag,
     GlobalShortcut(GlobalKeyAction),
@@ -387,6 +410,7 @@ enum Message {
 enum GlobalKeyAction {
     Section(NavSection),
     SelectAll,
+    CopySelected,
     Paste,
     OpenFile,
     ToggleAdd,
@@ -484,8 +508,8 @@ impl App {
             .lock()
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
-        let initial_log_text =
-            format_filtered_logs(&initial_logs, LogFilter::All, &state.settings.log_level);
+        let initial_log_lines =
+            collect_filtered_log_lines(&initial_logs, LogFilter::All, &state.settings.log_level);
 
         let (main_id, open_window_task) = window::open(build_window_settings());
 
@@ -497,6 +521,8 @@ impl App {
             last_traffic_tick: Instant::now(),
             active_section: NavSection::Home,
             activity_tab: ActivityTab::Connections,
+            proxy_tab: ProxyTab::GeoShield,
+            settings_tab: SettingsTab::General,
             context_menu: None,
             group_menu: None,
             active_modal,
@@ -523,10 +549,16 @@ impl App {
             diag_timeout_input,
             log_filter: LogFilter::All,
             log_snapshot: initial_logs,
-            log_editor: text_editor::Content::with_text(&initial_log_text),
-            log_editor_dirty: false,
-            diag_editor: text_editor::Content::with_text(&initial_diag),
+            filtered_log_lines: initial_log_lines,
+            logs_dirty: false,
+            diag_output: initial_diag,
             diag_busy: false,
+            profiles_scroll_y: 0.0,
+            profiles_view_h: 480.0,
+            conns_scroll_y: 0.0,
+            conns_view_h: 440.0,
+            logs_scroll_y: 0.0,
+            logs_view_h: 460.0,
             connections: Vec::new(),
             conn_filter: String::new(),
             last_parsed_log_text: None,
@@ -656,6 +688,7 @@ impl App {
                                     NavSection::Settings,
                                 ))),
                                 "a" => Some(Message::GlobalShortcut(GlobalKeyAction::SelectAll)),
+                                "c" => Some(Message::GlobalShortcut(GlobalKeyAction::CopySelected)),
                                 "v" => Some(Message::GlobalShortcut(GlobalKeyAction::Paste)),
                                 "o" => Some(Message::GlobalShortcut(GlobalKeyAction::OpenFile)),
                                 "n" => Some(Message::GlobalShortcut(GlobalKeyAction::ToggleAdd)),
@@ -1006,14 +1039,13 @@ impl App {
         Task::none()
     }
 
-    fn rebuild_log_editor(&mut self) {
-        let content = format_filtered_logs(
+    fn rebuild_log_lines(&mut self) {
+        self.filtered_log_lines = collect_filtered_log_lines(
             &self.log_snapshot,
             self.log_filter,
             &self.state.settings.log_level,
         );
-        self.log_editor = text_editor::Content::with_text(&content);
-        self.log_editor_dirty = false;
+        self.logs_dirty = false;
     }
 
     fn sync_logs_if_visible(&mut self) {
@@ -1033,8 +1065,8 @@ impl App {
                 logs_changed = true;
             }
         }
-        if logs_changed || self.log_editor_dirty {
-            self.rebuild_log_editor();
+        if logs_changed || self.logs_dirty {
+            self.rebuild_log_lines();
         }
     }
 
@@ -1216,7 +1248,7 @@ impl App {
     }
 
     fn set_diag_output(&mut self, out: String) {
-        self.diag_editor = text_editor::Content::with_text(&out);
+        self.diag_output = out;
     }
 
     fn spawn_diagnostic(
@@ -1366,7 +1398,7 @@ impl App {
                 self.group_menu = None;
                 self.active_section = sec;
                 if sec == NavSection::Activity && self.activity_tab == ActivityTab::Logs {
-                    self.log_editor_dirty = true;
+                    self.logs_dirty = true;
                     self.sync_logs_if_visible();
                 }
                 Task::none()
@@ -1375,8 +1407,37 @@ impl App {
                 self.active_section = NavSection::Activity;
                 self.activity_tab = t;
                 if t == ActivityTab::Logs {
-                    self.log_editor_dirty = true;
+                    self.logs_dirty = true;
                     self.sync_logs_if_visible();
+                }
+                Task::none()
+            }
+            Message::SwitchProxyTab(t) => {
+                self.proxy_tab = t;
+                Task::none()
+            }
+            Message::SwitchSettingsTab(t) => {
+                self.settings_tab = t;
+                Task::none()
+            }
+            Message::ProfilesScrolled(y, h) => {
+                self.profiles_scroll_y = y.max(0.0);
+                if h > 60.0 {
+                    self.profiles_view_h = h;
+                }
+                Task::none()
+            }
+            Message::ConnsScrolled(y, h) => {
+                self.conns_scroll_y = y.max(0.0);
+                if h > 60.0 {
+                    self.conns_view_h = h;
+                }
+                Task::none()
+            }
+            Message::LogsScrolled(y, h) => {
+                self.logs_scroll_y = y.max(0.0);
+                if h > 60.0 {
+                    self.logs_view_h = h;
                 }
                 Task::none()
             }
@@ -1419,6 +1480,7 @@ impl App {
                     self.editing_sub_idx = None;
                     self.selected_group = g;
                     self.selected_profile_ids.clear();
+                    self.profiles_scroll_y = 0.0;
                 }
                 Task::none()
             }
@@ -1460,6 +1522,7 @@ impl App {
             }
             Message::SearchChanged(q) => {
                 self.search_query = q;
+                self.profiles_scroll_y = 0.0;
                 Task::none()
             }
             Message::ToggleAddDrawer => {
@@ -2627,7 +2690,7 @@ impl App {
             Message::LogLevelSelected(lvl) => {
                 self.state.settings.log_level = lvl;
                 self.save_state();
-                self.rebuild_log_editor();
+                self.rebuild_log_lines();
                 if self.runtime.is_running() {
                     return self.start_selected();
                 }
@@ -2706,22 +2769,12 @@ impl App {
             }
             Message::LogFilterChanged(f) => {
                 self.log_filter = f;
-                self.rebuild_log_editor();
-                Task::none()
-            }
-            Message::LogEditorAction(action) => {
-                // Allow native virtualized scrolling, selection & navigation; block edits only!
-                if !matches!(action, text_editor::Action::Edit(_)) {
-                    self.log_editor.perform(action);
-                }
+                self.logs_scroll_y = 0.0;
+                self.rebuild_log_lines();
                 Task::none()
             }
             Message::CopyLogs => {
-                let text_to_copy = self
-                    .log_editor
-                    .selection()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| self.log_editor.text());
+                let text_to_copy = self.filtered_log_lines.join("\n");
                 if !text_to_copy.is_empty() {
                     self.status_note = "Copied logs to clipboard".into();
                     return clipboard::write(text_to_copy);
@@ -2731,12 +2784,15 @@ impl App {
             Message::ClearLogs => {
                 self.runtime.clear_logs();
                 self.log_snapshot.clear();
+                self.filtered_log_lines.clear();
                 self.last_parsed_log_text = None;
-                self.rebuild_log_editor();
+                self.logs_scroll_y = 0.0;
+                self.rebuild_log_lines();
                 Task::none()
             }
             Message::ConnFilterChanged(v) => {
                 self.conn_filter = v;
+                self.conns_scroll_y = 0.0;
                 Task::none()
             }
             Message::FilterByApp(app) => {
@@ -2897,22 +2953,10 @@ impl App {
                 }
                 Task::none()
             }
-            Message::DiagEditorAction(action) => {
-                // Allow native virtualized scrolling, selection & navigation; block edits only!
-                if !matches!(action, text_editor::Action::Edit(_)) {
-                    self.diag_editor.perform(action);
-                }
-                Task::none()
-            }
             Message::CopyDiag => {
-                let text_to_copy = self
-                    .diag_editor
-                    .selection()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| self.diag_editor.text());
-                if !text_to_copy.is_empty() {
+                if !self.diag_output.is_empty() {
                     self.status_note = "Copied diagnostics output to clipboard".into();
-                    return clipboard::write(text_to_copy);
+                    return clipboard::write(self.diag_output.clone());
                 }
                 Task::none()
             }
@@ -2925,6 +2969,37 @@ impl App {
                 GlobalKeyAction::SelectAll => {
                     if self.active_modal.is_none() && self.active_section == NavSection::Profiles {
                         return self.update(Message::SelectAllProfiles);
+                    }
+                    Task::none()
+                }
+                GlobalKeyAction::CopySelected => {
+                    if self.active_modal.is_none() && self.active_section == NavSection::Profiles {
+                        let links: Vec<String> = if !self.selected_profile_ids.is_empty() {
+                            self.state
+                                .profiles
+                                .iter()
+                                .filter(|p| self.selected_profile_ids.contains(&p.id))
+                                .map(|p| p.raw.clone())
+                                .collect()
+                        } else if let Some(p) = self.selected_profile() {
+                            vec![p.raw.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        if !links.is_empty() {
+                            let n = links.len();
+                            self.status_note =
+                                format!("Copied {n} selected profile(s) to clipboard");
+                            return clipboard::write(links.join("\n"));
+                        }
+                    } else if self.active_modal.is_none()
+                        && self.active_section == NavSection::Activity
+                    {
+                        if self.activity_tab == ActivityTab::Logs {
+                            return self.update(Message::CopyLogs);
+                        } else if self.activity_tab == ActivityTab::Diagnostics {
+                            return self.update(Message::CopyDiag);
+                        }
                     }
                     Task::none()
                 }
@@ -3625,7 +3700,7 @@ impl App {
         let header = row![
             column![
                 text("Profiles").size(20).color(theme::text_primary(light)),
-                text("Ctrl+V pastes configs OR subscription URLs (creates import_sub) • Ctrl+A selects all")
+                text("Ctrl+V pastes configs/subs (import_sub) • Ctrl+Click / Ctrl+A select • Ctrl+C copies selected")
                     .size(11)
                     .color(theme::text_muted(light)),
             ]
@@ -3872,7 +3947,22 @@ impl App {
                 .width(Length::Fill),
             );
         } else {
-            for (idx, p) in visible.iter().enumerate() {
+            // Virtualized fixed-height viewport: only materialize visible rows so tiny-skia
+            // never stalls even when a subscription has hundreds of servers!
+            const ROW_H: f32 = 34.0;
+            let total = visible.len();
+            let start_idx = ((self.profiles_scroll_y / ROW_H).floor().max(0.0) as usize)
+                .saturating_sub(2)
+                .min(total);
+            let vis_count = ((self.profiles_view_h / ROW_H).ceil().max(12.0) as usize) + 6;
+            let end_idx = (start_idx + vis_count).min(total);
+
+            if start_idx > 0 {
+                rows = rows.push(space::vertical().height(Length::Fixed(start_idx as f32 * ROW_H)));
+            }
+
+            for (idx, p) in visible[start_idx..end_idx].iter().enumerate() {
+                let abs_idx = start_idx + idx;
                 let selected = self.selected_profile_ids.contains(&p.id)
                     || self.state.selected_profile_id == Some(p.id);
                 let running_this = running && self.running_profile_id == Some(p.id);
@@ -3921,7 +4011,7 @@ impl App {
                         .into()
                 } else if !p.unlocks.is_empty() {
                     let mut badges = row![].spacing(3).align_y(Alignment::Center);
-                    let max_show = 5usize;
+                    let max_show = 4usize;
                     for tag in p.unlocks.iter().take(max_show) {
                         let col_b = unlock_badge_color(tag);
                         badges = badges.push(
@@ -3937,10 +4027,7 @@ impl App {
                                 .color(theme::text_muted(light)),
                         );
                     }
-                    container(badges)
-                        .width(Length::Fixed(182.0))
-                        .clip(true)
-                        .into()
+                    container(badges).width(Length::Fixed(182.0)).into()
                 } else if let Some(ref loc) = p.exit_location {
                     text(truncate_middle(loc, 24))
                         .size(11)
@@ -3985,7 +4072,7 @@ impl App {
                 let idx_str = if running_this {
                     "●".to_string()
                 } else {
-                    format!("{}", idx + 1)
+                    format!("{}", abs_idx + 1)
                 };
 
                 let row_inner = container(
@@ -4027,9 +4114,11 @@ impl App {
                     .spacing(6)
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 12])
+                .padding([0, 12])
+                .height(Length::Fixed(ROW_H))
+                .center_y(Length::Fixed(ROW_H))
                 .width(Length::Fill)
-                .style(move |t| theme::table_row(t, idx, selected, running_this, opacity));
+                .style(move |t| theme::table_row(t, abs_idx, selected, running_this, opacity));
 
                 let pid = p.id;
                 let clickable_row = mouse_area(row_inner)
@@ -4038,6 +4127,12 @@ impl App {
                     .on_right_press(Message::RowRightClick(pid));
 
                 rows = rows.push(clickable_row);
+            }
+
+            if end_idx < total {
+                rows = rows.push(
+                    space::vertical().height(Length::Fixed((total - end_idx) as f32 * ROW_H)),
+                );
             }
         }
 
@@ -4056,12 +4151,15 @@ impl App {
             }
         }
         table_col = table_col.push(table_header);
-        table_col = table_col.push(scrollable(rows).height(Length::Fill));
+        table_col = table_col.push(
+            scrollable(rows)
+                .height(Length::Fill)
+                .on_scroll(|vp| Message::ProfilesScrolled(vp.absolute_offset().y, vp.bounds().height)),
+        );
 
         let table_card = container(table_col)
             .width(Length::Fill)
             .height(Length::Fill)
-            .clip(true)
             .style(move |t| theme::table_surface(t, opacity));
 
         col.push(table_card)
@@ -4346,22 +4444,52 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        // Use text_editor's native virtualized viewport scroll (`height(Length::Fill)`) directly —
-        // NOT wrapped in an outer scrollable(Length::Shrink) which stalls tiny-skia!
-        let editor = text_editor(&self.log_editor)
-            .on_action(Message::LogEditorAction)
-            .font(Font::MONOSPACE)
-            .size(11.5)
-            .padding(8)
-            .height(Length::Fill);
+        // Virtualized single-text viewport: renders ONLY visible lines as ONE text run so
+        // tiny-skia avoids per-line clip_mask clears and scrolls smoothly at 60fps!
+        const LINE_H: f32 = 17.0;
+        let total = self.filtered_log_lines.len();
+        let start_idx = ((self.logs_scroll_y / LINE_H).floor().max(0.0) as usize)
+            .saturating_sub(3)
+            .min(total);
+        let vis_count = ((self.logs_view_h / LINE_H).ceil().max(18.0) as usize) + 8;
+        let end_idx = (start_idx + vis_count).min(total);
+
+        let visible_chunk = if start_idx < end_idx {
+            self.filtered_log_lines[start_idx..end_idx].join("\n")
+        } else {
+            String::new()
+        };
+
+        let mut log_col = column![].spacing(0).padding(8).width(Length::Fill);
+        if start_idx > 0 {
+            log_col = log_col.push(space::vertical().height(Length::Fixed(start_idx as f32 * LINE_H)));
+        }
+        if !visible_chunk.is_empty() {
+            log_col = log_col.push(
+                text(visible_chunk)
+                    .font(Font::MONOSPACE)
+                    .size(11.5)
+                    .line_height(1.48)
+                    .color(theme::text_primary(light)),
+            );
+        }
+        if end_idx < total {
+            log_col = log_col.push(
+                space::vertical().height(Length::Fixed((total - end_idx) as f32 * LINE_H)),
+            );
+        }
 
         column![
             toolbar,
-            container(editor)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .style(move |t| theme::terminal_box(t, opacity)),
+            container(
+                scrollable(log_col)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .on_scroll(|vp| Message::LogsScrolled(vp.absolute_offset().y, vp.bounds().height)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |t| theme::terminal_box(t, opacity)),
         ]
         .spacing(8)
         .into()
@@ -4459,7 +4587,21 @@ impl App {
                 .padding(18),
             );
         } else {
-            for (idx, c) in filtered.iter().enumerate() {
+            const CONN_ROW_H: f32 = 30.0;
+            let total = filtered.len();
+            let start_idx = ((self.conns_scroll_y / CONN_ROW_H).floor().max(0.0) as usize)
+                .saturating_sub(2)
+                .min(total);
+            let vis_count = ((self.conns_view_h / CONN_ROW_H).ceil().max(12.0) as usize) + 6;
+            let end_idx = (start_idx + vis_count).min(total);
+
+            if start_idx > 0 {
+                list = list.push(
+                    space::vertical().height(Length::Fixed(start_idx as f32 * CONN_ROW_H)),
+                );
+            }
+            for (idx, c) in filtered[start_idx..end_idx].iter().enumerate() {
+                let abs_idx = start_idx + idx;
                 let ob_col = if c.failed {
                     theme::danger(light)
                 } else if c.outbound.eq_ignore_ascii_case("direct") {
@@ -4513,9 +4655,16 @@ impl App {
                         .spacing(8)
                         .align_y(Alignment::Center),
                     )
-                    .padding([5, 10])
+                    .padding([0, 10])
+                    .height(Length::Fixed(CONN_ROW_H))
+                    .center_y(Length::Fixed(CONN_ROW_H))
                     .width(Length::Fill)
-                    .style(move |t| theme::table_row(t, idx, false, false, opacity)),
+                    .style(move |t| theme::table_row(t, abs_idx, false, false, opacity)),
+                );
+            }
+            if end_idx < total {
+                list = list.push(
+                    space::vertical().height(Length::Fixed((total - end_idx) as f32 * CONN_ROW_H)),
                 );
             }
         }
@@ -4523,11 +4672,21 @@ impl App {
         column![
             toolbar,
             apps_strip,
-            container(column![header, scrollable(list).height(Length::Fill)].spacing(0))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .style(move |t| theme::terminal_box(t, opacity)),
+            container(
+                column![
+                    header,
+                    scrollable(list)
+                        .height(Length::Fill)
+                        .on_scroll(|vp| Message::ConnsScrolled(
+                            vp.absolute_offset().y,
+                            vp.bounds().height
+                        )),
+                ]
+                .spacing(0),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |t| theme::terminal_box(t, opacity)),
         ]
         .spacing(8)
         .into()
@@ -4612,16 +4771,22 @@ impl App {
         .align_y(Alignment::Center);
 
         let output_box = container(
-            text_editor(&self.diag_editor)
-                .on_action(Message::DiagEditorAction)
-                .font(Font::MONOSPACE)
-                .size(11.5)
+            scrollable(
+                container(
+                    text(&self.diag_output)
+                        .font(Font::MONOSPACE)
+                        .size(11.5)
+                        .line_height(1.45)
+                        .color(theme::text_primary(light)),
+                )
                 .padding(10)
-                .height(Length::Fill),
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .clip(true)
         .style(move |t| theme::terminal_box(t, opacity));
 
         column![target_row, url_row, btn_row, output_box]
@@ -4853,15 +5018,30 @@ impl App {
         let running = self.runtime.is_running();
         let using_rcore = s.core == CoreEngine::Rcore;
 
-        let header = column![
-            text("Proxy, Routing & GeoShield")
-                .size(20)
-                .color(theme::text_primary(light)),
-            text("Split-routing modes, custom domain overrides, and built-in pure-Rust GeoShield privacy protection")
-                .size(11)
-                .color(theme::text_muted(light)),
+        let ptab = |label: &'static str, tab: ProxyTab| {
+            let active = self.proxy_tab == tab;
+            button(text(label).size(12))
+                .padding([6, 14])
+                .style(move |t, st| theme::tab_button(t, st, active))
+                .on_press(Message::SwitchProxyTab(tab))
+        };
+
+        let header = row![
+            column![
+                text("Proxy, Routing & GeoShield")
+                    .size(20)
+                    .color(theme::text_primary(light)),
+                text("Split-routing modes, custom domain overrides, and built-in pure-Rust GeoShield privacy protection")
+                    .size(11)
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            ptab("GeoShield", ProxyTab::GeoShield),
+            ptab("Routing Rules", ProxyTab::Routing),
         ]
-        .spacing(2);
+        .spacing(8)
+        .align_y(Alignment::Center);
 
         let mut mode_row = row![].spacing(8).align_y(Alignment::Center);
         for mode in RoutingMode::ALL {
@@ -5142,13 +5322,16 @@ impl App {
         .width(Length::Fill)
         .style(move |t| theme::card(t, opacity));
 
-        scrollable(
-            column![header, routing_card, geoshield_card]
-                .spacing(12)
-                .width(Length::Fill),
-        )
-        .height(Length::Fill)
-        .into()
+        let body: Element<'_, Message> = match self.proxy_tab {
+            ProxyTab::GeoShield => geoshield_card.into(),
+            ProxyTab::Routing => routing_card.into(),
+        };
+
+        column![header, body]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     // =========================================================================
@@ -5160,6 +5343,14 @@ impl App {
         let opacity = self.state.settings.window_opacity;
         let s = &self.state.settings;
 
+        let stab = |label: &'static str, tab: SettingsTab| {
+            let active = self.settings_tab == tab;
+            button(text(label).size(12))
+                .padding([6, 14])
+                .style(move |t, st| theme::tab_button(t, st, active))
+                .on_press(Message::SwitchSettingsTab(tab))
+        };
+
         let header = row![
             column![
                 text("Settings").size(20).color(theme::text_primary(light)),
@@ -5169,6 +5360,8 @@ impl App {
             ]
             .spacing(2),
             space::horizontal(),
+            stab("General & Appearance", SettingsTab::General),
+            stab("Core Engine", SettingsTab::CoreEngine),
             button(text("Restart Core").size(11.5))
                 .padding([6, 12])
                 .style(|t, st| theme::action_pill(t, st, false))
@@ -5349,13 +5542,19 @@ impl App {
         .width(Length::Fill)
         .style(move |t| theme::card(t, opacity));
 
-        scrollable(
-            column![header, appearance_card, network_card, core_card]
+        let body: Element<'_, Message> = match self.settings_tab {
+            SettingsTab::General => column![appearance_card, network_card]
                 .spacing(12)
-                .width(Length::Fill),
-        )
-        .height(Length::Fill)
-        .into()
+                .width(Length::Fill)
+                .into(),
+            SettingsTab::CoreEngine => core_card.into(),
+        };
+
+        column![header, body]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_core_cards(&self) -> Element<'_, Message> {
@@ -5530,7 +5729,7 @@ impl App {
             Self::menu_row_btn("Run Speed Test", "", Message::RunSpeedTest, false),
             rule::horizontal(1),
             Self::menu_row_btn("Show / Export QR Code", "", Message::ShowProfileQr(pid), false),
-            Self::menu_row_btn("Copy Share Link(s)", "", Message::CopyProfileLink(pid), false),
+            Self::menu_row_btn("Copy Share Link(s)", "Ctrl+C", Message::CopyProfileLink(pid), false),
             Self::menu_row_btn(del_label, "Del", Message::DeleteProfile(pid), true),
         ]
         .spacing(1);
@@ -5840,13 +6039,13 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn format_filtered_logs(
+fn collect_filtered_log_lines(
     entries: &[LogEntry],
     filter: LogFilter,
     configured_level: &str,
-) -> String {
+) -> Vec<String> {
     let hide_debug_in_all = matches!(configured_level.trim(), "" | "info");
-    let matching: Vec<&str> = entries
+    let matching: Vec<String> = entries
         .iter()
         .filter(|entry| match filter {
             LogFilter::All => !(hide_debug_in_all && entry.level == LogLevelTag::Debug),
@@ -5855,22 +6054,22 @@ fn format_filtered_logs(
             LogFilter::Error => entry.level == LogLevelTag::Error,
             LogFilter::Debug => entry.level == LogLevelTag::Debug,
         })
-        .map(|e| e.text.as_str())
+        .map(|e| e.text.clone())
         .collect();
 
     if matching.is_empty() && filter == LogFilter::Debug {
         if matches!(configured_level.trim(), "warn" | "error" | "off") {
-            return format!(
+            return vec![format!(
                 "No debug logs captured (Log Level is set to '{configured_level}' — switch Level to 'debug' or 'trace' above to capture core debug logs)."
-            );
+            )];
         }
-        return "No debug logs captured yet — start a profile to capture live core & GUI debug logs."
-            .to_string();
+        return vec![
+            "No debug logs captured yet — start a profile to capture live core & GUI debug logs."
+                .to_string(),
+        ];
     }
 
-    // Keep the most recent 350 matching lines so text_editor layout & scroll stay instantaneous
-    let start = matching.len().saturating_sub(350);
-    matching[start..].join("\n")
+    matching
 }
 
 fn detect_initial_status(engine: CoreEngine, custom: &str) -> String {
