@@ -295,9 +295,8 @@ pub fn pill_switch<'a, Message: 'a>(enabled: bool, is_light: bool) -> Element<'a
 
     container(inner)
         .width(Length::Fixed(38.0))
-        .height(Length::Fixed(21.0))
+        .center_y(Length::Fixed(21.0))
         .padding([3, 3])
-        .center_y(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(track_color)),
             border: Border {

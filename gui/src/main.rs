@@ -22,12 +22,12 @@ use iced::event::{self, Event, Status};
 use iced::font;
 use iced::keyboard;
 use iced::widget::{
-    button, canvas, checkbox, column, container, mouse_area, opaque, pick_list, row, rule,
-    scrollable, slider, space, stack, text, text_input,
+    button, canvas, checkbox, column, container, mouse_area, opaque, operation, pick_list, row,
+    rule, scrollable, slider, space, stack, text, text_input, Id,
 };
 use iced::{
-    clipboard, mouse, time, window, Alignment, Color, Element, Font, Length, Padding, Point, Size,
-    Subscription, Task, Theme,
+    clipboard, mouse, time, window, Alignment, Color, Element, Font, Length, Padding, Pixels,
+    Point, Size, Subscription, Task, Theme,
 };
 
 use core::{
@@ -54,6 +54,34 @@ const VAZIR_BOLD_FONT: Font = Font {
     weight: font::Weight::Bold,
     ..Font::DEFAULT
 };
+
+const PROFILE_ROW_H: f32 = 34.0;
+const LOG_LINE_H: f32 = 18.0;
+const CONN_ROW_H: f32 = 30.0;
+const VIRTUAL_OVERSCAN: usize = 18;
+const VIRTUAL_RECENTER_MARGIN: usize = 6;
+
+const SCROLL_PROFILES_ID: &str = "profiles_scroll";
+const SCROLL_LOGS_ID: &str = "logs_scroll";
+const SCROLL_CONNS_ID: &str = "conns_scroll";
+const SCROLL_DIAG_ID: &str = "diag_scroll";
+const SCROLL_STATS_ID: &str = "stats_scroll";
+const SCROLL_SETTINGS_CORE_ID: &str = "settings_core_scroll";
+const SCROLL_CORES_MODAL_ID: &str = "cores_modal_scroll";
+
+/// Hysteresis-based virtual viewport windowing: slides `win_start` only when scroll offset nears
+/// the edge of the overscan buffer so rows remain rock-steady with zero flicker or jump.
+fn update_virtual_window(scroll_y: f32, view_h: f32, row_h: f32, win_start: &mut usize) {
+    let top_vis = (scroll_y / row_h).floor().max(0.0) as usize;
+    let vis_rows = (view_h / row_h).ceil().max(12.0) as usize;
+    let cur_start = *win_start;
+    let cur_end = cur_start.saturating_add(vis_rows + VIRTUAL_OVERSCAN * 2);
+    let need_shift = (cur_start > 0 && top_vis < cur_start.saturating_add(VIRTUAL_RECENTER_MARGIN))
+        || top_vis.saturating_add(vis_rows + VIRTUAL_RECENTER_MARGIN) > cur_end;
+    if need_shift {
+        *win_start = top_vis.saturating_sub(VIRTUAL_OVERSCAN);
+    }
+}
 
 /// Lock-free cursor tracker updated directly inside `event::listen_with` without emitting
 /// Iced `Message`s on every mouse-move pixel — keeps software scrolling silky smooth!
@@ -236,10 +264,13 @@ struct App {
     diag_busy: bool,
     profiles_scroll_y: f32,
     profiles_view_h: f32,
+    profiles_win_start: usize,
     conns_scroll_y: f32,
     conns_view_h: f32,
+    conns_win_start: usize,
     logs_scroll_y: f32,
     logs_view_h: f32,
+    logs_win_start: usize,
     connections: Vec<ConnectionEntry>,
     conn_filter: String,
     last_parsed_log_text: Option<String>,
@@ -289,6 +320,7 @@ enum Message {
     ProfilesScrolled(f32, f32),
     ConnsScrolled(f32, f32),
     LogsScrolled(f32, f32),
+    WheelScrollBoost(f32),
     ClosePopups,
     CloseModal,
     SetGraphWindow(GraphWindow),
@@ -555,10 +587,13 @@ impl App {
             diag_busy: false,
             profiles_scroll_y: 0.0,
             profiles_view_h: 480.0,
+            profiles_win_start: 0,
             conns_scroll_y: 0.0,
             conns_view_h: 440.0,
+            conns_win_start: 0,
             logs_scroll_y: 0.0,
             logs_view_h: 460.0,
+            logs_win_start: 0,
             connections: Vec::new(),
             conn_filter: String::new(),
             last_parsed_log_text: None,
@@ -652,6 +687,22 @@ impl App {
                     // Store cursor position atomically without triggering any UI redraw!
                     store_cursor_pos(position);
                     None
+                }
+                Event::Mouse(mouse::Event::WheelScrolled { delta })
+                    if status == Status::Captured =>
+                {
+                    // Iced 0.14 natively scrolls only 60px per wheel line; boost to ~200px/notch
+                    // (and 2.5x on pixel-delta trackpads/wheels) for crisp, fast scrolling.
+                    let extra_dy = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } if y.abs() > 0.001 => -y * 140.0,
+                        mouse::ScrollDelta::Pixels { y, .. } if y.abs() > 0.001 => -y * 1.5,
+                        _ => 0.0,
+                    };
+                    if extra_dy.abs() > 0.5 {
+                        Some(Message::WheelScrollBoost(extra_dy))
+                    } else {
+                        None
+                    }
                 }
                 Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                     CTRL_HELD.store(mods.command(), Ordering::Relaxed);
@@ -1425,6 +1476,12 @@ impl App {
                 if h > 60.0 {
                     self.profiles_view_h = h;
                 }
+                update_virtual_window(
+                    self.profiles_scroll_y,
+                    self.profiles_view_h,
+                    PROFILE_ROW_H,
+                    &mut self.profiles_win_start,
+                );
                 Task::none()
             }
             Message::ConnsScrolled(y, h) => {
@@ -1432,6 +1489,12 @@ impl App {
                 if h > 60.0 {
                     self.conns_view_h = h;
                 }
+                update_virtual_window(
+                    self.conns_scroll_y,
+                    self.conns_view_h,
+                    CONN_ROW_H,
+                    &mut self.conns_win_start,
+                );
                 Task::none()
             }
             Message::LogsScrolled(y, h) => {
@@ -1439,7 +1502,95 @@ impl App {
                 if h > 60.0 {
                     self.logs_view_h = h;
                 }
+                update_virtual_window(
+                    self.logs_scroll_y,
+                    self.logs_view_h,
+                    LOG_LINE_H,
+                    &mut self.logs_win_start,
+                );
                 Task::none()
+            }
+            Message::WheelScrollBoost(extra_dy) => {
+                if let Some(modal) = self.active_modal {
+                    return if modal == Modal::FirstRunSetup {
+                        operation::scroll_by(
+                            Id::new(SCROLL_CORES_MODAL_ID),
+                            operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                        )
+                    } else {
+                        Task::none()
+                    };
+                }
+                match self.active_section {
+                    NavSection::Profiles => {
+                        let total = self.visible_profiles().len();
+                        let max_y =
+                            (total as f32 * PROFILE_ROW_H - self.profiles_view_h).max(0.0);
+                        self.profiles_scroll_y =
+                            (self.profiles_scroll_y + extra_dy).clamp(0.0, max_y);
+                        update_virtual_window(
+                            self.profiles_scroll_y,
+                            self.profiles_view_h,
+                            PROFILE_ROW_H,
+                            &mut self.profiles_win_start,
+                        );
+                        operation::scroll_by(
+                            Id::new(SCROLL_PROFILES_ID),
+                            operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                        )
+                    }
+                    NavSection::Activity => match self.activity_tab {
+                        ActivityTab::Logs => {
+                            let total = self.filtered_log_lines.len();
+                            let max_y =
+                                (total as f32 * LOG_LINE_H - self.logs_view_h).max(0.0);
+                            self.logs_scroll_y =
+                                (self.logs_scroll_y + extra_dy).clamp(0.0, max_y);
+                            update_virtual_window(
+                                self.logs_scroll_y,
+                                self.logs_view_h,
+                                LOG_LINE_H,
+                                &mut self.logs_win_start,
+                            );
+                            operation::scroll_by(
+                                Id::new(SCROLL_LOGS_ID),
+                                operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                            )
+                        }
+                        ActivityTab::Connections => {
+                            let total = self.connections.len();
+                            let max_y =
+                                (total as f32 * CONN_ROW_H - self.conns_view_h).max(0.0);
+                            self.conns_scroll_y =
+                                (self.conns_scroll_y + extra_dy).clamp(0.0, max_y);
+                            update_virtual_window(
+                                self.conns_scroll_y,
+                                self.conns_view_h,
+                                CONN_ROW_H,
+                                &mut self.conns_win_start,
+                            );
+                            operation::scroll_by(
+                                Id::new(SCROLL_CONNS_ID),
+                                operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                            )
+                        }
+                        ActivityTab::Diagnostics => operation::scroll_by(
+                            Id::new(SCROLL_DIAG_ID),
+                            operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                        ),
+                        ActivityTab::RuntimeStats => operation::scroll_by(
+                            Id::new(SCROLL_STATS_ID),
+                            operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                        ),
+                    },
+                    NavSection::Settings if self.settings_tab == SettingsTab::CoreEngine => {
+                        operation::scroll_by(
+                            Id::new(SCROLL_SETTINGS_CORE_ID),
+                            operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                        )
+                    }
+                    _ => Task::none(),
+                }
             }
             Message::ClosePopups => {
                 self.context_menu = None;
@@ -1481,6 +1632,11 @@ impl App {
                     self.selected_group = g;
                     self.selected_profile_ids.clear();
                     self.profiles_scroll_y = 0.0;
+                    self.profiles_win_start = 0;
+                    return operation::snap_to(
+                        Id::new(SCROLL_PROFILES_ID),
+                        operation::RelativeOffset::START,
+                    );
                 }
                 Task::none()
             }
@@ -1523,7 +1679,11 @@ impl App {
             Message::SearchChanged(q) => {
                 self.search_query = q;
                 self.profiles_scroll_y = 0.0;
-                Task::none()
+                self.profiles_win_start = 0;
+                operation::snap_to(
+                    Id::new(SCROLL_PROFILES_ID),
+                    operation::RelativeOffset::START,
+                )
             }
             Message::ToggleAddDrawer => {
                 self.context_menu = None;
@@ -2770,8 +2930,9 @@ impl App {
             Message::LogFilterChanged(f) => {
                 self.log_filter = f;
                 self.logs_scroll_y = 0.0;
+                self.logs_win_start = 0;
                 self.rebuild_log_lines();
-                Task::none()
+                operation::snap_to(Id::new(SCROLL_LOGS_ID), operation::RelativeOffset::START)
             }
             Message::CopyLogs => {
                 let text_to_copy = self.filtered_log_lines.join("\n");
@@ -2787,13 +2948,15 @@ impl App {
                 self.filtered_log_lines.clear();
                 self.last_parsed_log_text = None;
                 self.logs_scroll_y = 0.0;
+                self.logs_win_start = 0;
                 self.rebuild_log_lines();
-                Task::none()
+                operation::snap_to(Id::new(SCROLL_LOGS_ID), operation::RelativeOffset::START)
             }
             Message::ConnFilterChanged(v) => {
                 self.conn_filter = v;
                 self.conns_scroll_y = 0.0;
-                Task::none()
+                self.conns_win_start = 0;
+                operation::snap_to(Id::new(SCROLL_CONNS_ID), operation::RelativeOffset::START)
             }
             Message::FilterByApp(app) => {
                 if self.conn_filter.eq_ignore_ascii_case(&app) {
@@ -2801,11 +2964,15 @@ impl App {
                 } else {
                     self.conn_filter = app;
                 }
-                Task::none()
+                self.conns_scroll_y = 0.0;
+                self.conns_win_start = 0;
+                operation::snap_to(Id::new(SCROLL_CONNS_ID), operation::RelativeOffset::START)
             }
             Message::ClearConnections => {
                 self.connections.clear();
-                Task::none()
+                self.conns_scroll_y = 0.0;
+                self.conns_win_start = 0;
+                operation::snap_to(Id::new(SCROLL_CONNS_ID), operation::RelativeOffset::START)
             }
             Message::CheckExitAndUnlocks => {
                 self.context_menu = None;
@@ -3452,10 +3619,8 @@ impl App {
             };
             row![
                 container(nav_icon(glyph, ic_col, 13.0))
-                    .width(Length::Fixed(26.0))
-                    .height(Length::Fixed(26.0))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
+                    .center_x(Length::Fixed(26.0))
+                    .center_y(Length::Fixed(26.0))
                     .style(move |t| theme::icon_badge(t, enabled)),
                 column![
                     text(title).size(13).color(theme::text_primary(light)),
@@ -3947,19 +4112,18 @@ impl App {
                 .width(Length::Fill),
             );
         } else {
-            // Virtualized fixed-height viewport: only materialize visible rows so tiny-skia
-            // never stalls even when a subscription has hundreds of servers!
-            const ROW_H: f32 = 34.0;
+            // Hysteresis-windowed fixed-height viewport: renders only visible rows + generous
+            // overscan with stable child slots & strict single-line cells (zero jitter or jump).
             let total = visible.len();
-            let start_idx = ((self.profiles_scroll_y / ROW_H).floor().max(0.0) as usize)
-                .saturating_sub(2)
-                .min(total);
-            let vis_count = ((self.profiles_view_h / ROW_H).ceil().max(12.0) as usize) + 6;
+            let vis_count =
+                ((self.profiles_view_h / PROFILE_ROW_H).ceil().max(12.0) as usize)
+                    + VIRTUAL_OVERSCAN * 2;
+            let start_idx = self.profiles_win_start.min(total.saturating_sub(vis_count));
             let end_idx = (start_idx + vis_count).min(total);
 
-            if start_idx > 0 {
-                rows = rows.push(space::vertical().height(Length::Fixed(start_idx as f32 * ROW_H)));
-            }
+            rows = rows.push(
+                space::vertical().height(Length::Fixed(start_idx as f32 * PROFILE_ROW_H)),
+            );
 
             for (idx, p) in visible[start_idx..end_idx].iter().enumerate() {
                 let abs_idx = start_idx + idx;
@@ -4006,6 +4170,7 @@ impl App {
                 let exit_cell: Element<'_, Message> = if is_checking_exit {
                     text("Checking...")
                         .size(11)
+                        .wrapping(text::Wrapping::None)
                         .color(theme::inbound(light))
                         .width(Length::Fixed(182.0))
                         .into()
@@ -4015,15 +4180,21 @@ impl App {
                     for tag in p.unlocks.iter().take(max_show) {
                         let col_b = unlock_badge_color(tag);
                         badges = badges.push(
-                            container(text(tag.as_str()).size(9.5).color(col_b))
-                                .padding([1, 4])
-                                .style(move |_| theme::unlock_badge(col_b)),
+                            container(
+                                text(tag.as_str())
+                                    .size(9.5)
+                                    .wrapping(text::Wrapping::None)
+                                    .color(col_b),
+                            )
+                            .padding([1, 4])
+                            .style(move |_| theme::unlock_badge(col_b)),
                         );
                     }
                     if p.unlocks.len() > max_show {
                         badges = badges.push(
                             text(format!("+{}", p.unlocks.len() - max_show))
                                 .size(9.5)
+                                .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                         );
                     }
@@ -4031,17 +4202,23 @@ impl App {
                 } else if let Some(ref loc) = p.exit_location {
                     text(truncate_middle(loc, 24))
                         .size(11)
+                        .wrapping(text::Wrapping::None)
                         .color(theme::text_primary(light))
                         .width(Length::Fixed(182.0))
                         .into()
                 } else if let Some(ref ip) = p.exit_ip {
                     text(ip.as_str())
                         .size(11)
+                        .wrapping(text::Wrapping::None)
                         .color(theme::text_primary(light))
                         .width(Length::Fixed(182.0))
                         .into()
                 } else {
-                    text("").width(Length::Fixed(182.0)).size(11).into()
+                    text("")
+                        .width(Length::Fixed(182.0))
+                        .size(11)
+                        .wrapping(text::Wrapping::None)
+                        .into()
                 };
 
                 let (speed_str, speed_col) = if is_testing_speed {
@@ -4075,11 +4252,15 @@ impl App {
                     format!("{}", abs_idx + 1)
                 };
 
+                let addr_display = truncate_middle(&format!("{}:{}", p.address, p.port), 30);
+                let name_display = truncate_middle(&p.name, 42);
+
                 let row_inner = container(
                     row![
                         text(idx_str)
                             .width(Length::Fixed(30.0))
                             .size(11.5)
+                            .wrapping(text::Wrapping::None)
                             .color(if running_this {
                                 theme::success(light)
                             } else {
@@ -4088,35 +4269,40 @@ impl App {
                         text(&p.protocol)
                             .width(Length::Fixed(68.0))
                             .size(11)
+                            .wrapping(text::Wrapping::None)
                             .color(theme::accent(light)),
-                        text(format!("{}:{}", p.address, p.port))
+                        text(addr_display)
                             .width(Length::FillPortion(2))
                             .size(11)
+                            .wrapping(text::Wrapping::None)
                             .color(theme::text_muted(light)),
-                        text(&p.name)
+                        text(name_display)
                             .width(Length::FillPortion(3))
                             .size(11.5)
+                            .wrapping(text::Wrapping::None)
                             .color(theme::text_primary(light)),
                         text(test_text)
                             .width(Length::Fixed(96.0))
                             .size(11)
+                            .wrapping(text::Wrapping::None)
                             .color(test_color),
                         exit_cell,
                         text(speed_str)
                             .width(Length::Fixed(78.0))
                             .size(11)
+                            .wrapping(text::Wrapping::None)
                             .color(speed_col),
                         text(traffic_str)
                             .width(Length::Fixed(112.0))
                             .size(10.5)
+                            .wrapping(text::Wrapping::None)
                             .color(theme::text_muted(light)),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
                 )
                 .padding([0, 12])
-                .height(Length::Fixed(ROW_H))
-                .center_y(Length::Fixed(ROW_H))
+                .center_y(Length::Fixed(PROFILE_ROW_H))
                 .width(Length::Fill)
                 .style(move |t| theme::table_row(t, abs_idx, selected, running_this, opacity));
 
@@ -4129,11 +4315,10 @@ impl App {
                 rows = rows.push(clickable_row);
             }
 
-            if end_idx < total {
-                rows = rows.push(
-                    space::vertical().height(Length::Fixed((total - end_idx) as f32 * ROW_H)),
-                );
-            }
+            rows = rows.push(
+                space::vertical()
+                    .height(Length::Fixed((total - end_idx) as f32 * PROFILE_ROW_H)),
+            );
         }
 
         let mut table_col = column![].spacing(0);
@@ -4153,6 +4338,7 @@ impl App {
         table_col = table_col.push(table_header);
         table_col = table_col.push(
             scrollable(rows)
+                .id(Id::new(SCROLL_PROFILES_ID))
                 .height(Length::Fill)
                 .on_scroll(|vp| Message::ProfilesScrolled(vp.absolute_offset().y, vp.bounds().height)),
         );
@@ -4444,14 +4630,12 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        // Virtualized single-text viewport: renders ONLY visible lines as ONE text run so
-        // tiny-skia avoids per-line clip_mask clears and scrolls smoothly at 60fps!
-        const LINE_H: f32 = 17.0;
+        // Hysteresis-windowed single-text viewport with exact absolute line height and no line
+        // wrapping: total content height is mathematically invariant so scrolling never jumps!
         let total = self.filtered_log_lines.len();
-        let start_idx = ((self.logs_scroll_y / LINE_H).floor().max(0.0) as usize)
-            .saturating_sub(3)
-            .min(total);
-        let vis_count = ((self.logs_view_h / LINE_H).ceil().max(18.0) as usize) + 8;
+        let vis_count = ((self.logs_view_h / LOG_LINE_H).ceil().max(18.0) as usize)
+            + VIRTUAL_OVERSCAN * 2;
+        let start_idx = self.logs_win_start.min(total.saturating_sub(vis_count));
         let end_idx = (start_idx + vis_count).min(total);
 
         let visible_chunk = if start_idx < end_idx {
@@ -4460,29 +4644,28 @@ impl App {
             String::new()
         };
 
-        let mut log_col = column![].spacing(0).padding(8).width(Length::Fill);
-        if start_idx > 0 {
-            log_col = log_col.push(space::vertical().height(Length::Fixed(start_idx as f32 * LINE_H)));
-        }
-        if !visible_chunk.is_empty() {
-            log_col = log_col.push(
-                text(visible_chunk)
-                    .font(Font::MONOSPACE)
-                    .size(11.5)
-                    .line_height(1.48)
-                    .color(theme::text_primary(light)),
-            );
-        }
-        if end_idx < total {
-            log_col = log_col.push(
-                space::vertical().height(Length::Fixed((total - end_idx) as f32 * LINE_H)),
-            );
-        }
+        let log_col = column![
+            space::vertical().height(Length::Fixed(start_idx as f32 * LOG_LINE_H)),
+            text(visible_chunk)
+                .font(Font::MONOSPACE)
+                .size(11.5)
+                .line_height(text::LineHeight::Absolute(Pixels(LOG_LINE_H)))
+                .wrapping(text::Wrapping::None)
+                .color(theme::text_primary(light)),
+            space::vertical().height(Length::Fixed((total - end_idx) as f32 * LOG_LINE_H)),
+        ]
+        .spacing(0)
+        .padding(8);
 
         column![
             toolbar,
             container(
                 scrollable(log_col)
+                    .id(Id::new(SCROLL_LOGS_ID))
+                    .direction(scrollable::Direction::Both {
+                        vertical: scrollable::Scrollbar::default(),
+                        horizontal: scrollable::Scrollbar::default(),
+                    })
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .on_scroll(|vp| Message::LogsScrolled(vp.absolute_offset().y, vp.bounds().height)),
@@ -4587,19 +4770,15 @@ impl App {
                 .padding(18),
             );
         } else {
-            const CONN_ROW_H: f32 = 30.0;
             let total = filtered.len();
-            let start_idx = ((self.conns_scroll_y / CONN_ROW_H).floor().max(0.0) as usize)
-                .saturating_sub(2)
-                .min(total);
-            let vis_count = ((self.conns_view_h / CONN_ROW_H).ceil().max(12.0) as usize) + 6;
+            let vis_count = ((self.conns_view_h / CONN_ROW_H).ceil().max(12.0) as usize)
+                + VIRTUAL_OVERSCAN * 2;
+            let start_idx = self.conns_win_start.min(total.saturating_sub(vis_count));
             let end_idx = (start_idx + vis_count).min(total);
 
-            if start_idx > 0 {
-                list = list.push(
-                    space::vertical().height(Length::Fixed(start_idx as f32 * CONN_ROW_H)),
-                );
-            }
+            list = list.push(
+                space::vertical().height(Length::Fixed(start_idx as f32 * CONN_ROW_H)),
+            );
             for (idx, c) in filtered[start_idx..end_idx].iter().enumerate() {
                 let abs_idx = start_idx + idx;
                 let ob_col = if c.failed {
@@ -4618,7 +4797,12 @@ impl App {
                 } else {
                     c.outbound.clone()
                 };
-                let app_text = if c.app.is_empty() { "—" } else { c.app.as_str() };
+                let app_text = if c.app.is_empty() {
+                    "—".to_string()
+                } else {
+                    truncate_middle(&c.app, 18)
+                };
+                let dest_text = truncate_middle(&c.destination, 56);
                 let app_col = if c.app.is_empty() {
                     theme::text_muted(light)
                 } else {
@@ -4630,43 +4814,46 @@ impl App {
                             text(c.last_seen.as_str())
                                 .width(Length::Fixed(72.0))
                                 .size(11)
+                                .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                             text(app_text)
                                 .width(Length::Fixed(126.0))
                                 .size(11)
+                                .wrapping(text::Wrapping::None)
                                 .color(app_col),
                             text(c.protocol.as_str())
                                 .width(Length::Fixed(76.0))
                                 .size(11)
+                                .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
-                            text(c.destination.as_str())
+                            text(dest_text)
                                 .width(Length::Fill)
                                 .size(11.5)
+                                .wrapping(text::Wrapping::None)
                                 .color(theme::text_primary(light)),
                             text(ob_label)
                                 .width(Length::Fixed(98.0))
                                 .size(11)
+                                .wrapping(text::Wrapping::None)
                                 .color(ob_col),
                             text(c.hits.to_string())
                                 .width(Length::Fixed(48.0))
                                 .size(11)
+                                .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                     )
                     .padding([0, 10])
-                    .height(Length::Fixed(CONN_ROW_H))
                     .center_y(Length::Fixed(CONN_ROW_H))
                     .width(Length::Fill)
                     .style(move |t| theme::table_row(t, abs_idx, false, false, opacity)),
                 );
             }
-            if end_idx < total {
-                list = list.push(
-                    space::vertical().height(Length::Fixed((total - end_idx) as f32 * CONN_ROW_H)),
-                );
-            }
+            list = list.push(
+                space::vertical().height(Length::Fixed((total - end_idx) as f32 * CONN_ROW_H)),
+            );
         }
 
         column![
@@ -4676,6 +4863,7 @@ impl App {
                 column![
                     header,
                     scrollable(list)
+                        .id(Id::new(SCROLL_CONNS_ID))
                         .height(Length::Fill)
                         .on_scroll(|vp| Message::ConnsScrolled(
                             vp.absolute_offset().y,
@@ -4782,6 +4970,7 @@ impl App {
                 .padding(10)
                 .width(Length::Fill),
             )
+            .id(Id::new(SCROLL_DIAG_ID))
             .width(Length::Fill)
             .height(Length::Fill),
         )
@@ -5003,6 +5192,7 @@ impl App {
         .style(move |t| theme::sub_card(t, opacity));
 
         scrollable(row![left_card, right_card].spacing(14).width(Length::Fill))
+            .id(Id::new(SCROLL_STATS_ID))
             .height(Length::Fill)
             .into()
     }
@@ -5224,10 +5414,8 @@ impl App {
                         },
                         13.0
                     ))
-                    .width(Length::Fixed(26.0))
-                    .height(Length::Fixed(26.0))
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
+                    .center_x(Length::Fixed(26.0))
+                    .center_y(Length::Fixed(26.0))
                     .style(move |t| theme::icon_badge(t, gs_enabled)),
                     column![
                         text("GeoShield Privacy Shield")
@@ -5547,7 +5735,10 @@ impl App {
                 .spacing(12)
                 .width(Length::Fill)
                 .into(),
-            SettingsTab::CoreEngine => core_card.into(),
+            SettingsTab::CoreEngine => scrollable(core_card)
+                .id(Id::new(SCROLL_SETTINGS_CORE_ID))
+                .height(Length::Fill)
+                .into(),
         };
 
         column![header, body]
@@ -5917,7 +6108,9 @@ impl App {
                 .size(11.5)
                 .color(theme::text_muted(light)),
             rule::horizontal(1),
-            scrollable(self.view_core_cards()).height(Length::Fixed(370.0)),
+            scrollable(self.view_core_cards())
+                .id(Id::new(SCROLL_CORES_MODAL_ID))
+                .height(Length::Fixed(370.0)),
             row![
                 space::horizontal(),
                 button(
@@ -6054,7 +6247,17 @@ fn collect_filtered_log_lines(
             LogFilter::Error => entry.level == LogLevelTag::Error,
             LogFilter::Debug => entry.level == LogLevelTag::Debug,
         })
-        .map(|e| e.text.clone())
+        .flat_map(|e| {
+            let mut lines: Vec<String> = e
+                .text
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect();
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines
+        })
         .collect();
 
     if matching.is_empty() && filter == LogFilter::Debug {
