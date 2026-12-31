@@ -271,6 +271,17 @@ fn default_window_opacity() -> f32 {
     0.82
 }
 
+/// Core capture log level: when the GUI setting is `"info"` (default), launch the core
+/// at `"debug"` so clicking the `Debug` filter tab in Logs immediately displays debug output
+/// without requiring a manual setting change & reconnect. Explicit `"warn"`/`"error"`/`"off"`
+/// and `"debug"`/`"trace"` settings are honored verbatim.
+pub fn effective_core_log_level(configured: &str) -> &str {
+    match configured.trim() {
+        "" | "info" => "debug",
+        other => other,
+    }
+}
+
 impl Default for GuiSettings {
     fn default() -> Self {
         Self {
@@ -1188,10 +1199,11 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
     // configured SOCKS/HTTP(Mixed)/TUN ports so HTTP & System Proxy always match GUI settings.
     if profile.raw.trim().starts_with('{') {
         let mut root: Value = serde_json::from_str(profile.raw.trim())?;
+        let core_log_level = effective_core_log_level(&settings.log_level);
         if let Some(obj) = root.as_object_mut() {
             obj.insert(
                 "log".into(),
-                json!({ "level": settings.log_level, "timestamp": true }),
+                json!({ "level": core_log_level, "timestamp": true }),
             );
             obj.insert("inbounds".into(), Value::Array(inbounds));
 
@@ -1242,10 +1254,11 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
         json!({ "type": "direct", "tag": "direct" }),
     ];
 
+    let core_log_level = effective_core_log_level(&settings.log_level);
     let mut root = Map::new();
     root.insert(
         "log".into(),
-        json!({ "level": settings.log_level, "timestamp": true }),
+        json!({ "level": core_log_level, "timestamp": true }),
     );
     if settings.system_tun {
         root.insert(
@@ -1361,8 +1374,9 @@ fn generate_xray_runtime_config(profile: &Profile, settings: &GuiSettings) -> Re
         }
     }
 
+    let core_log_level = effective_core_log_level(&settings.log_level);
     let xray_cfg = json!({
-        "log": { "loglevel": settings.log_level },
+        "log": { "loglevel": core_log_level },
         "inbounds": [
             {
                 "tag": "socks-in",

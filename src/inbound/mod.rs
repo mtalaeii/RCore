@@ -24,6 +24,15 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         bail!("no inbounds configured (pass --socks, --http, --mixed, --tun, or a config file)");
     }
 
+    log_debug!(
+        "core",
+        "booting {} inbound(s), {} outbound(s), {} route rule(s), {} rule_set(s)",
+        cfg.inbounds.len(),
+        cfg.outbounds.len(),
+        cfg.route.rules.len(),
+        cfg.route.rule_sets.len(),
+    );
+
     // If a previous `rcore --tun` crashed or got SIGKILLed, restore /etc/resolv.conf
     // BEFORE attempting to resolve proxy server hostnames!
     tun::dns::recover_stale_resolv_conf();
@@ -331,6 +340,7 @@ async fn wait_shutdown_signal() {
         let mut ctrl_shutdown = win_sig::ctrl_shutdown().ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
+            _ = crate::elevate::wait_elevated_shutdown() => {}
             _ = async {
                 if let Some(ref mut s) = ctrl_break {
                     s.recv().await;

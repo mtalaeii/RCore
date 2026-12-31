@@ -154,6 +154,7 @@ struct App {
     last_traffic_tick: Instant,
     open_menu: Option<TopMenu>,
     context_menu: Option<(u64, Point)>,
+    group_menu: Option<(String, Point)>,
     active_modal: Option<Modal>,
     bottom_tab: BottomTab,
     selected_group: String,
@@ -225,6 +226,11 @@ enum Message {
     SwitchBottomTab(BottomTab),
     SetGraphWindow(GraphWindow),
     SelectGroup(String),
+    GroupTabLeftClick(String),
+    GroupTabRightClick(String),
+    OpenGroupMenu(String),
+    EditGroupFromMenu(usize),
+    CopySubscriptionUrl(usize),
     ToggleSearch,
     SearchChanged(String),
     RowLeftClick(u64),
@@ -356,6 +362,19 @@ impl App {
                 state.settings.core.short_label()
             ),
         );
+        runtime.push_log(
+            LogLevelTag::Debug,
+            format!(
+                "[DEBUG] [gui] initialized: os={} core={} log_level={} tun={} sysproxy={} socks={} http={}",
+                std::env::consts::OS,
+                state.settings.core.binary_name(),
+                state.settings.log_level,
+                state.settings.system_tun,
+                state.settings.system_proxy,
+                state.settings.socks_port,
+                state.settings.http_port,
+            ),
+        );
 
         let socks_port_input = state.settings.socks_port.to_string();
         let http_port_input = state.settings.http_port.to_string();
@@ -400,7 +419,8 @@ impl App {
             .lock()
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
-        let initial_log_text = format_filtered_logs(&initial_logs, LogFilter::All);
+        let initial_log_text =
+            format_filtered_logs(&initial_logs, LogFilter::All, &state.settings.log_level);
 
         let (main_id, open_window_task) = window::open(build_window_settings());
 
@@ -412,6 +432,7 @@ impl App {
             last_traffic_tick: Instant::now(),
             open_menu: None,
             context_menu: None,
+            group_menu: None,
             active_modal,
             bottom_tab: BottomTab::TrafficGraph,
             selected_group: first_group,
@@ -803,7 +824,11 @@ impl App {
     }
 
     fn rebuild_log_editor(&mut self) {
-        let content = format_filtered_logs(&self.log_snapshot, self.log_filter);
+        let content = format_filtered_logs(
+            &self.log_snapshot,
+            self.log_filter,
+            &self.state.settings.log_level,
+        );
         self.log_editor = text_editor::Content::with_text(&content);
         self.log_editor_dirty = false;
     }
@@ -827,16 +852,16 @@ impl App {
         }
     }
 
-    fn sync_connections_from_logs(&mut self) {
+    fn sync_connections_from_logs(&mut self) -> bool {
         let new_lines: Vec<String> = {
             let Ok(q) = self.runtime.logs.lock() else {
-                return;
+                return false;
             };
             let Some(back) = q.back() else {
-                return;
+                return false;
             };
             if self.last_parsed_log_text.as_deref() == Some(back.text.as_str()) {
-                return;
+                return false;
             }
             let mut collected = Vec::new();
             for entry in q.iter().rev() {
@@ -850,12 +875,15 @@ impl App {
             collected
         };
 
+        let mut had_unresolved_port = false;
         for line in new_lines {
             if let Some(mut parsed) = parse_connection_log(&line) {
                 if parsed.app.is_empty() {
                     if let Some(sp) = parsed.src_port {
                         if let Some(app) = self.port_app_cache.get(&sp) {
                             parsed.app = app.clone();
+                        } else {
+                            had_unresolved_port = true;
                         }
                     }
                 }
@@ -899,9 +927,10 @@ impl App {
                 }
             }
         }
+        had_unresolved_port
     }
 
-    fn sync_vpn_apps_if_needed(&mut self, running: bool) {
+    fn sync_vpn_apps_if_needed(&mut self, running: bool, force: bool) {
         if !running {
             if !self.active_vpn_apps.is_empty() || !self.port_app_cache.is_empty() {
                 self.active_vpn_apps.clear();
@@ -909,7 +938,14 @@ impl App {
             }
             return;
         }
-        if self.window_hidden || self.last_app_scan.elapsed() < Duration::from_secs(2) {
+        let min_interval = if force {
+            Duration::from_millis(350)
+        } else if self.bottom_tab == BottomTab::Connections {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(2)
+        };
+        if self.window_hidden || self.last_app_scan.elapsed() < min_interval {
             return;
         }
         self.last_app_scan = Instant::now();
@@ -934,6 +970,26 @@ impl App {
                 }
             }
         }
+
+        // Also surface apps observed on recent logged TUN/proxy connections (e.g., Windows UDP/QUIC
+        // bound to 0.0.0.0 whose source port matched in `port_app_cache`) if not already listed.
+        let mut seen_apps: HashMap<String, usize> = self
+            .active_vpn_apps
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.app_name.clone(), i))
+            .collect();
+        for c in self.connections.iter().take(48) {
+            if !c.app.is_empty() && !seen_apps.contains_key(&c.app) {
+                let idx = self.active_vpn_apps.len();
+                seen_apps.insert(c.app.clone(), idx);
+                self.active_vpn_apps.push(proc_apps::AppVpnUsage {
+                    app_name: c.app.clone(),
+                    connections: c.hits.max(1) as usize,
+                });
+            }
+        }
+        self.active_vpn_apps.truncate(32);
 
         // Ensure every live active VPN app socket is visible in the Connections tab immediately
         // (even before/without per-connection core logs, e.g., when log_level is warn/error or using xray).
@@ -1007,8 +1063,10 @@ impl App {
             Message::Tick => {
                 self.sync_logs_if_visible();
                 let running = self.runtime.is_running();
-                self.sync_vpn_apps_if_needed(running);
-                self.sync_connections_from_logs();
+                self.sync_vpn_apps_if_needed(running, false);
+                if self.sync_connections_from_logs() {
+                    self.sync_vpn_apps_if_needed(running, true);
+                }
                 if self.last_traffic_tick.elapsed() >= Duration::from_secs(1) {
                     self.last_traffic_tick = Instant::now();
                     let (d_down, d_up) = self.traffic.sample(
@@ -1075,6 +1133,7 @@ impl App {
                 if self.tray.is_some() {
                     self.open_menu = None;
                     self.context_menu = None;
+                    self.group_menu = None;
                     self.window_hidden = true;
                     self.main_window_id = None;
                     window_fx::reset_window_opacity_state();
@@ -1101,6 +1160,7 @@ impl App {
             Message::HideToTray => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 if let Some(id) = self.main_window_id {
                     if self.tray.is_some() {
                         self.window_hidden = true;
@@ -1135,6 +1195,7 @@ impl App {
             }
             Message::ToggleTopMenu(menu) => {
                 self.context_menu = None;
+                self.group_menu = None;
                 self.open_menu = if self.open_menu == Some(menu) {
                     None
                 } else {
@@ -1145,11 +1206,13 @@ impl App {
             Message::ClosePopups => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 Task::none()
             }
             Message::OpenModal(m) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 self.active_modal = Some(m);
                 Task::none()
             }
@@ -1181,7 +1244,59 @@ impl App {
             Message::SelectGroup(g) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 self.selected_group = g;
+                Task::none()
+            }
+            Message::GroupTabLeftClick(g) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                if self.selected_group == g {
+                    if self
+                        .group_menu
+                        .as_ref()
+                        .map(|(cur, _)| cur == &g)
+                        .unwrap_or(false)
+                    {
+                        self.group_menu = None;
+                    } else {
+                        self.group_menu = Some((g, self.cursor_pos));
+                    }
+                } else {
+                    self.group_menu = None;
+                    self.selected_group = g;
+                }
+                Task::none()
+            }
+            Message::GroupTabRightClick(g) | Message::OpenGroupMenu(g) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                self.selected_group = g.clone();
+                self.group_menu = Some((g, self.cursor_pos));
+                Task::none()
+            }
+            Message::EditGroupFromMenu(idx) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                self.group_menu = None;
+                if let Some(sub) = self.state.subscriptions.get(idx) {
+                    self.editing_sub_idx = Some(idx);
+                    self.edit_sub_name = sub.name.clone();
+                    self.edit_sub_url = sub.url.clone();
+                    self.edit_sub_header = sub.header.clone();
+                    self.active_modal = Some(Modal::GroupsManager);
+                }
+                Task::none()
+            }
+            Message::CopySubscriptionUrl(idx) => {
+                self.group_menu = None;
+                if let Some(sub) = self.state.subscriptions.get(idx) {
+                    if !sub.url.trim().is_empty() {
+                        let url = sub.url.clone();
+                        self.status_note = format!("Copied subscription URL for '{}'", sub.name);
+                        return clipboard::write(url);
+                    }
+                }
                 Task::none()
             }
             Message::ToggleSearch => {
@@ -1198,6 +1313,7 @@ impl App {
             Message::RowLeftClick(id) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.save_state();
                 Task::none()
@@ -1205,12 +1321,14 @@ impl App {
             Message::RowDoubleClick(id) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.save_state();
                 self.start_selected()
             }
             Message::RowRightClick(id) | Message::OpenRowMenu(id) => {
                 self.open_menu = None;
+                self.group_menu = None;
                 self.state.selected_profile_id = Some(id);
                 self.context_menu = Some((id, self.cursor_pos));
                 Task::none()
@@ -1319,6 +1437,7 @@ impl App {
             Message::ShowSubscriptionQr(idx) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 let Some(sub) = self.state.subscriptions.get(idx).cloned() else {
                     return Task::none();
                 };
@@ -1606,6 +1725,7 @@ impl App {
             }
             Message::UpdateSubscription(idx) => {
                 self.open_menu = None;
+                self.group_menu = None;
                 let Some(sub) = self.state.subscriptions.get(idx).cloned() else {
                     return Task::none();
                 };
@@ -1732,6 +1852,7 @@ impl App {
             }
             Message::DeleteCurrentGroup => {
                 self.open_menu = None;
+                self.group_menu = None;
                 let g = self.selected_group.clone();
                 if g == "Default" {
                     self.state.profiles.retain(|p| p.group != "Default");
@@ -1856,6 +1977,7 @@ impl App {
             Message::TestGroup(kind) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.group_menu = None;
                 let list: Vec<Profile> = self.visible_profiles().into_iter().cloned().collect();
                 if list.is_empty() {
                     return Task::none();
@@ -1889,6 +2011,7 @@ impl App {
             }
             Message::ClearGroupTestResults => {
                 self.open_menu = None;
+                self.group_menu = None;
                 let grp = self.selected_group.clone();
                 for p in &mut self.state.profiles {
                     if p.group == grp {
@@ -2100,6 +2223,10 @@ impl App {
             Message::LogLevelSelected(lvl) => {
                 self.state.settings.log_level = lvl;
                 self.save_state();
+                self.rebuild_log_editor();
+                if self.runtime.is_running() {
+                    return self.start_selected();
+                }
                 Task::none()
             }
             Message::DiagUrlChanged(v) => {
@@ -2368,6 +2495,7 @@ impl App {
                 GlobalKeyAction::Escape => {
                     self.open_menu = None;
                     self.context_menu = None;
+                    self.group_menu = None;
                     if self.editing_sub_idx.is_some() {
                         self.editing_sub_idx = None;
                     } else if self.active_modal.is_some()
@@ -2452,6 +2580,11 @@ impl App {
         // Row context menu overlay (right-click or Actions ▾)
         if let Some((pid, pos)) = self.context_menu {
             layers = layers.push(self.view_context_menu_overlay(pid, pos));
+        }
+
+        // Group / Subscription tab menu overlay (Throne-style left-click active tab / right-click any tab / sub name)
+        if let Some((ref grp, pos)) = self.group_menu {
+            layers = layers.push(self.view_group_menu_overlay(grp, pos));
         }
 
         // Modal dialog overlay (First-run Core Setup, Core Manager, Settings, Groups, New Profile)
@@ -2591,12 +2724,15 @@ impl App {
         let mut tabs = row![].spacing(2).align_y(Alignment::Center);
         for g in self.groups_list() {
             let active = self.selected_group == g;
-            let g_msg = g.clone();
+            let label = if active { format!("{g} ▾") } else { g.clone() };
+            let g_left = g.clone();
+            let g_right = g;
+            let tab_btn = button(text(label).size(12))
+                .padding([5, 13])
+                .style(move |t, s| theme::tab_button(t, s, active))
+                .on_press(Message::GroupTabLeftClick(g_left));
             tabs = tabs.push(
-                button(text(g).size(12))
-                    .padding([5, 13])
-                    .style(move |t, s| theme::tab_button(t, s, active))
-                    .on_press(Message::SelectGroup(g_msg)),
+                mouse_area(tab_btn).on_right_press(Message::GroupTabRightClick(g_right)),
             );
         }
         tabs = tabs.push(
@@ -2945,7 +3081,12 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or(&sub.name);
 
-        let mut bar = row![text(title).size(12.5)]
+        let sub_name_btn = button(text(format!("{title} ▾")).size(12.5))
+            .padding([2, 6])
+            .style(|t, s| theme::menu_item(t, s, false))
+            .on_press(Message::OpenGroupMenu(sub.name.clone()));
+
+        let mut bar = row![sub_name_btn]
             .spacing(10)
             .align_y(Alignment::Center);
 
@@ -3214,6 +3355,20 @@ impl App {
             fbtn("Warn", LogFilter::Warn),
             fbtn("Error", LogFilter::Error),
             fbtn("Debug", LogFilter::Debug),
+            space::horizontal().width(Length::Fixed(8.0)),
+            text("Level:")
+                .size(11)
+                .color(Color::from_rgb(0.62, 0.68, 0.75)),
+            pick_list(
+                &LOG_LEVELS[..],
+                LOG_LEVELS
+                    .iter()
+                    .copied()
+                    .find(|l| *l == self.state.settings.log_level),
+                |s: &str| Message::LogLevelSelected(s.to_string()),
+            )
+            .text_size(11)
+            .padding([2, 6]),
             space::horizontal(),
             text("Drag to select • Ctrl+C to copy")
                 .size(10.5)
@@ -4008,6 +4163,131 @@ impl App {
             .into()
     }
 
+    /// Floating Throne-style Group / Subscription menu triggered by left-clicking an active
+    /// group/sub tab, left-clicking the subscription name banner, or right-clicking any group tab.
+    fn view_group_menu_overlay<'a>(&'a self, group_name: &'a str, pos: Point) -> Element<'a, Message> {
+        let menu_w = 248.0f32;
+        let menu_h = 360.0f32;
+        let left = pos
+            .x
+            .clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
+        let top = pos
+            .y
+            .clamp(86.0, (self.window_size.height - menu_h - 12.0).max(86.0));
+
+        let sub_entry = self
+            .state
+            .subscriptions
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.name == group_name);
+
+        let mut items = column![].spacing(1);
+        if let Some((idx, sub)) = sub_entry {
+            let has_url =
+                sub.url.starts_with("http://") || sub.url.starts_with("https://");
+            if has_url {
+                items = items.push(Self::menu_row_btn(
+                    "↻ Update Subscription",
+                    "Ctrl+U",
+                    Message::UpdateSubscription(idx),
+                    false,
+                ));
+            }
+            items = items.push(Self::menu_row_btn(
+                "✎ Edit Group / Subscription",
+                "",
+                Message::EditGroupFromMenu(idx),
+                false,
+            ));
+            if has_url {
+                items = items.push(Self::menu_row_btn(
+                    "Show Subscription QR",
+                    "",
+                    Message::ShowSubscriptionQr(idx),
+                    false,
+                ));
+                items = items.push(Self::menu_row_btn(
+                    "Copy Subscription URL",
+                    "",
+                    Message::CopySubscriptionUrl(idx),
+                    false,
+                ));
+            }
+            items = items.push(rule::horizontal(1));
+        }
+
+        items = items
+            .push(Self::menu_row_btn(
+                "Real-Delay Test Group",
+                "Ctrl+Shift+G",
+                Message::TestGroup(DiagnosticKind::RealDelay),
+                false,
+            ))
+            .push(Self::menu_row_btn(
+                "WebSocket (WS) Test Group",
+                "",
+                Message::TestGroup(DiagnosticKind::Ws),
+                false,
+            ))
+            .push(Self::menu_row_btn(
+                "TCPing Test Group",
+                "",
+                Message::TestGroup(DiagnosticKind::Tcping),
+                false,
+            ))
+            .push(Self::menu_row_btn(
+                "Packet Loss Test Group",
+                "",
+                Message::TestGroup(DiagnosticKind::Loss),
+                false,
+            ))
+            .push(Self::menu_row_btn(
+                "Clear Group Test Results",
+                "Ctrl+Shift+C",
+                Message::ClearGroupTestResults,
+                false,
+            ))
+            .push(rule::horizontal(1))
+            .push(Self::menu_row_btn(
+                "Manage / Add Groups...",
+                "",
+                Message::OpenModal(Modal::GroupsManager),
+                false,
+            ))
+            .push(Self::menu_row_btn(
+                if group_name == "Default" {
+                    "Clear Default Group"
+                } else {
+                    "Delete Group"
+                },
+                "",
+                Message::DeleteCurrentGroup,
+                true,
+            ));
+
+        let popup = opaque(
+            container(items)
+                .padding(5)
+                .width(Length::Fixed(menu_w))
+                .style(theme::popup_menu),
+        );
+
+        let positioned = container(popup)
+            .padding(Padding {
+                top,
+                left,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        mouse_area(positioned)
+            .on_press(Message::ClosePopups)
+            .into()
+    }
+
     /// Centered modal overlay for First-Run Core Setup, Core Manager, Settings, Groups, and New Profile.
     fn view_modal_overlay(&self, modal: Modal) -> Element<'_, Message> {
         let content: Element<'_, Message> = match modal {
@@ -4742,11 +5022,16 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn format_filtered_logs(entries: &[LogEntry], filter: LogFilter) -> String {
+fn format_filtered_logs(
+    entries: &[LogEntry],
+    filter: LogFilter,
+    configured_level: &str,
+) -> String {
+    let hide_debug_in_all = matches!(configured_level.trim(), "" | "info");
     let mut out = String::new();
     for entry in entries {
         let show = match filter {
-            LogFilter::All => true,
+            LogFilter::All => !(hide_debug_in_all && entry.level == LogLevelTag::Debug),
             LogFilter::Info => entry.level == LogLevelTag::Info,
             LogFilter::Warn => entry.level == LogLevelTag::Warn,
             LogFilter::Error => entry.level == LogLevelTag::Error,
@@ -4759,6 +5044,15 @@ fn format_filtered_logs(entries: &[LogEntry], filter: LogFilter) -> String {
             out.push('\n');
         }
         out.push_str(&entry.text);
+    }
+    if out.is_empty() && filter == LogFilter::Debug {
+        if matches!(configured_level.trim(), "warn" | "error" | "off") {
+            return format!(
+                "No debug logs captured (Log Level is set to '{configured_level}' — switch Level to 'debug' or 'trace' above to capture core debug logs)."
+            );
+        }
+        return "No debug logs captured yet — start a profile to capture live core & GUI debug logs."
+            .to_string();
     }
     out
 }

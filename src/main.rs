@@ -133,6 +133,18 @@ struct Cli {
     #[arg(long = "no-color", global = true)]
     no_color: bool,
 
+    /// Internal: named pipe for streaming logs back from an elevated Windows TUN worker
+    #[arg(long = "elevate-log-pipe", hide = true, global = true)]
+    elevate_log_pipe: Option<String>,
+
+    /// Internal: named pipe for receiving shutdown signals in an elevated Windows TUN worker
+    #[arg(long = "elevate-ctl-pipe", hide = true, global = true)]
+    elevate_ctl_pipe: Option<String>,
+
+    /// Internal: preserve ANSI color over Windows elevated log pipe when parent is a TTY
+    #[arg(long = "elevate-color", hide = true, global = true)]
+    elevate_color: bool,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -552,6 +564,10 @@ async fn main() {
 
 async fn run_main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(ref lp) = cli.elevate_log_pipe {
+        elevate::attach_elevated_session(lp, cli.elevate_ctl_pipe.as_deref(), cli.elevate_color);
+    }
 
     let mut base_log = LogConfig::default();
     if let Some(ref lvl) = cli.log_level {

@@ -13,9 +13,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
 use crate::downloader::managed_cores_dir;
-use crate::profile::{runtime_config_path, CoreEngine, GuiSettings, Profile};
+use crate::profile::{
+    effective_core_log_level, runtime_config_path, CoreEngine, GuiSettings, Profile,
+};
 
-const MAX_LOG_LINES: usize = 400;
+const MAX_LOG_LINES: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -34,16 +36,43 @@ pub enum LogLevelTag {
 impl LogLevelTag {
     pub fn classify(line: &str) -> Self {
         let up = line.to_ascii_uppercase();
-        if up.contains("[ERROR]") || up.contains("[FATAL]") || up.contains(" ERROR ") || up.contains("FATAL") {
+        if up.contains("[ERROR]")
+            || up.contains("[FATAL]")
+            || up.contains("[ERR]")
+            || up.contains(" ERROR ")
+            || up.contains("ERROR[")
+            || up.starts_with("ERROR")
+            || up.contains("FATAL")
+        {
             Self::Error
-        } else if up.contains("[WARN") || up.contains(" WARN ") {
+        } else if up.contains("[WARN")
+            || up.contains(" WARN ")
+            || up.contains("WARN[")
+            || up.starts_with("WARN")
+        {
             Self::Warn
-        } else if up.contains("[DEBUG]") || up.contains("[TRACE]") {
+        } else if up.contains("[DEBUG]")
+            || up.contains("[TRACE]")
+            || up.contains("[DBG]")
+            || up.contains(" DEBUG ")
+            || up.contains("DEBUG[")
+            || up.starts_with("DEBUG")
+            || up.contains(" TRACE ")
+            || up.contains("TRACE[")
+            || up.starts_with("TRACE")
+        {
             Self::Debug
         } else {
             Self::Info
         }
     }
+}
+
+fn parse_elevated_worker_pid(line: &str) -> Option<u32> {
+    let idx = line.find("elevated worker ready (pid=")?;
+    let rest = &line[idx + "elevated worker ready (pid=".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
 /// Resolve the binary path for a chosen `CoreEngine`:
@@ -109,6 +138,7 @@ pub struct CoreRuntime {
     pub running: Arc<AtomicBool>,
     pub logs: Arc<Mutex<VecDeque<LogEntry>>>,
     child_pid: Arc<Mutex<Option<u32>>>,
+    worker_pid: Arc<Mutex<Option<u32>>>,
     kill_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     pub started_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -119,13 +149,18 @@ impl CoreRuntime {
             running: Arc::new(AtomicBool::new(false)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             child_pid: Arc::new(Mutex::new(None)),
+            worker_pid: Arc::new(Mutex::new(None)),
             kill_tx: Arc::new(Mutex::new(None)),
             started_at: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn core_pid(&self) -> Option<u32> {
-        self.child_pid.lock().ok().and_then(|g| *g)
+        self.worker_pid
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .or_else(|| self.child_pid.lock().ok().and_then(|g| *g))
     }
 
     pub fn push_log(&self, level: LogLevelTag, text: impl Into<String>) {
@@ -183,15 +218,20 @@ impl CoreRuntime {
         let use_pkexec_exec = false;
 
         let mut cmd = build_core_command(&bin, engine, &cfg_str, settings, use_pkexec_exec);
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(Stdio::null());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // On Windows, keep stdin piped so dropping stdin signals our hidden elevated
+        // `rcore.exe` TUN wrapper to cleanly shut down Wintun and restore routes/DNS.
+        #[cfg(windows)]
+        cmd.stdin(Stdio::piped());
+        #[cfg(not(windows))]
+        cmd.stdin(Stdio::null());
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning core '{}' ({})", engine, bin.display()))?;
         let pid = child.id();
 
+        let child_stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -199,9 +239,29 @@ impl CoreRuntime {
         if let Ok(mut g) = self.child_pid.lock() {
             *g = pid;
         }
+        if let Ok(mut g) = self.worker_pid.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = self.started_at.lock() {
             *g = Some(Instant::now());
         }
+
+        self.push_log(
+            LogLevelTag::Debug,
+            format!(
+                "[DEBUG] [gui] spawn engine={} pid={:?} bin={} cfg={} level={} (capture={}) tun={} sysproxy={} socks={} http={}",
+                engine.binary_name(),
+                pid,
+                bin.display(),
+                cfg_path.display(),
+                settings.log_level,
+                effective_core_log_level(&settings.log_level),
+                settings.system_tun,
+                settings.system_proxy,
+                settings.socks_port,
+                settings.http_port,
+            ),
+        );
 
         let (ktx, mut krx) = tokio::sync::oneshot::channel::<()>();
         if let Ok(mut g) = self.kill_tx.lock() {
@@ -209,12 +269,18 @@ impl CoreRuntime {
         }
 
         let logs_out = self.logs.clone();
+        let worker_pid_out = self.worker_pid.clone();
         let tun_via_setcap = settings.system_tun && !use_pkexec_exec;
         if let Some(out) = stdout {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out).lines();
                 let mut hinted = false;
                 while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(wpid) = parse_elevated_worker_pid(&line) {
+                        if let Ok(mut g) = worker_pid_out.lock() {
+                            *g = Some(wpid);
+                        }
+                    }
                     let lvl = LogLevelTag::classify(&line);
                     let needs_hint = tun_via_setcap
                         && !hinted
@@ -234,11 +300,17 @@ impl CoreRuntime {
         }
 
         let logs_err = self.logs.clone();
+        let worker_pid_err = self.worker_pid.clone();
         if let Some(err) = stderr {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(err).lines();
                 let mut hinted = false;
                 while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(wpid) = parse_elevated_worker_pid(&line) {
+                        if let Ok(mut g) = worker_pid_err.lock() {
+                            *g = Some(wpid);
+                        }
+                    }
                     let lvl = LogLevelTag::classify(&line);
                     let needs_hint = tun_via_setcap
                         && !hinted
@@ -260,12 +332,17 @@ impl CoreRuntime {
         let running_flag = self.running.clone();
         let logs_exit = self.logs.clone();
         let pid_arc = self.child_pid.clone();
+        let worker_pid_arc = self.worker_pid.clone();
         let started_arc = self.started_at.clone();
         let engine_label = engine.short_label().to_string();
 
         tokio::spawn(async move {
+            let mut held_stdin = child_stdin;
             tokio::select! {
                 _ = &mut krx => {
+                    // Drop stdin first so Windows elevated `rcore` wrapper detects EOF and
+                    // cleanly tears down Wintun & routes before any hard kill.
+                    drop(held_stdin.take());
                     // Send SIGTERM first on Unix so `rcore` TUN cleanly restores routes & /etc/resolv.conf.
                     #[cfg(unix)]
                     if let Some(p) = child.id() {
@@ -282,12 +359,15 @@ impl CoreRuntime {
                     }
                     #[cfg(not(unix))]
                     {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        if tokio::time::timeout(Duration::from_millis(2500), child.wait()).await.is_err() {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
                     }
                     push_log_to(&logs_exit, LogLevelTag::Info, format!("[gui] stopped {engine_label}"));
                 }
                 status = child.wait() => {
+                    drop(held_stdin.take());
                     let msg = match status {
                         Ok(s) => format!("[gui] {engine_label} exited ({s})"),
                         Err(e) => format!("[gui] {engine_label} wait error: {e}"),
@@ -297,6 +377,9 @@ impl CoreRuntime {
             }
             running_flag.store(false, Ordering::Release);
             if let Ok(mut g) = pid_arc.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = worker_pid_arc.lock() {
                 *g = None;
             }
             if let Ok(mut g) = started_arc.lock() {
@@ -331,7 +414,7 @@ impl CoreRuntime {
     /// Stop the core and wait briefly for the child process to exit cleanly
     /// (used when completely exiting the application so TUN/proxy shuts down cleanly).
     pub fn stop_and_wait(&self) {
-        let pid = self.core_pid();
+        let pid = self.child_pid.lock().ok().and_then(|g| *g);
         self.stop();
         if let Some(p) = pid {
             #[cfg(unix)]
@@ -342,11 +425,11 @@ impl CoreRuntime {
                     .stderr(Stdio::null())
                     .status();
             }
-            for _ in 0..35 {
-                if self.core_pid().is_none() {
+            for _ in 0..55 {
+                if self.child_pid.lock().ok().and_then(|g| *g).is_none() {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(40));
             }
             #[cfg(unix)]
             {
@@ -387,13 +470,14 @@ fn build_core_command(
     settings: &GuiSettings,
     use_pkexec: bool,
 ) -> Command {
+    let core_log_level = effective_core_log_level(&settings.log_level);
     let mut args: Vec<String> = match engine {
         CoreEngine::Rcore => vec![
             "run".into(),
             "-c".into(),
             cfg_path.into(),
             "-L".into(),
-            settings.log_level.clone(),
+            core_log_level.into(),
             "--no-color".into(),
         ],
         CoreEngine::SingBox => vec!["run".into(), "-c".into(), cfg_path.into()],

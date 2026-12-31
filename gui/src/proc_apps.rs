@@ -364,20 +364,69 @@ mod linux_impl {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, INVALID_HANDLE_VALUE, NO_ERROR,
+    };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     const AF_INET_U32: u32 = 2;
-    const MIB_TCP_STATE_SYN_SENT: u32 = 3;
-    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    const AF_INET6_U32: u32 = 23;
+    const MIB_TCP_STATE_CLOSED: u32 = 1;
+    const MIB_TCP_STATE_LISTEN: u32 = 2;
+    const MIB_TCP_STATE_TIME_WAIT: u32 = 11;
+    const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
 
-    fn process_name_for_pid(pid: u32) -> Option<String> {
+    /// Build a PID -> executable name map using ToolHelp snapshot, which works for EVERY
+    /// process on Windows (normal, elevated, UWP, and protected system services) without
+    /// requiring `OpenProcess` permissions.
+    fn snapshot_process_names() -> HashMap<u32, String> {
+        let mut map = HashMap::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return map;
+            }
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let nul_pos = pe
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.szExeFile.len());
+                    if nul_pos > 0 {
+                        let name = String::from_utf16_lossy(&pe.szExeFile[..nul_pos])
+                            .trim()
+                            .to_string();
+                        if !name.is_empty() {
+                            map.insert(pe.th32ProcessID, name);
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        map
+    }
+
+    fn process_name_for_pid_fallback(pid: u32) -> Option<String> {
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
@@ -405,6 +454,109 @@ mod windows_impl {
         }
     }
 
+    fn is_core_or_gui_exe(name: &str) -> bool {
+        let low = name.to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "rcore.exe" | "rcore-gui.exe" | "sing-box.exe" | "xray.exe"
+        )
+    }
+
+    fn is_active_tcp_state(state: u32) -> bool {
+        !matches!(
+            state,
+            MIB_TCP_STATE_CLOSED
+                | MIB_TCP_STATE_LISTEN
+                | MIB_TCP_STATE_TIME_WAIT
+                | MIB_TCP_STATE_DELETE_TCB
+        )
+    }
+
+    fn fetch_extended_tcp_table(af: u32) -> Option<Vec<u32>> {
+        let mut size: u32 = 0;
+        unsafe {
+            let rc = GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+                return None;
+            }
+            for _ in 0..3 {
+                // Add headroom so new connections opened between calls don't fail the fetch,
+                // and ALWAYS update `size` to the actual buffer byte length.
+                let alloc_bytes = (size as usize).saturating_add(4096);
+                let mut buf = vec![0u32; (alloc_bytes + 3) / 4];
+                size = (buf.len() * 4) as u32;
+                let rc = GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    af,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                );
+                if rc == NO_ERROR {
+                    return Some(buf);
+                }
+                if rc != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn fetch_extended_udp_table(af: u32) -> Option<Vec<u32>> {
+        let mut size: u32 = 0;
+        unsafe {
+            let rc = GetExtendedUdpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                af,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+                return None;
+            }
+            for _ in 0..3 {
+                let alloc_bytes = (size as usize).saturating_add(4096);
+                let mut buf = vec![0u32; (alloc_bytes + 3) / 4];
+                size = (buf.len() * 4) as u32;
+                let rc = GetExtendedUdpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    af,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                );
+                if rc == NO_ERROR {
+                    return Some(buf);
+                }
+                if rc != ERROR_INSUFFICIENT_BUFFER {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_app(pid: u32, pid_names: &mut HashMap<u32, String>) -> String {
+        pid_names
+            .entry(pid)
+            .or_insert_with(|| {
+                process_name_for_pid_fallback(pid).unwrap_or_else(|| format!("pid:{pid}"))
+            })
+            .clone()
+    }
+
     pub fn scan(
         socks_port: u16,
         http_port: u16,
@@ -413,121 +565,271 @@ mod windows_impl {
     ) -> VpnAppSnapshot {
         let lo4 = u32::from_ne_bytes([127, 0, 0, 1]);
         let tun4 = u32::from_ne_bytes([172, 19, 0, 1]);
+        let lo6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let lo6_mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+        let tun6: [u8; 16] = [
+            0xfd, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let tun6_mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 172, 19, 0, 1];
+
         let self_pid = std::process::id();
+        let mut pid_names = snapshot_process_names();
+        let mut app_counts: HashMap<String, usize> = HashMap::new();
+        let mut port_to_app: HashMap<u16, String> = HashMap::new();
+        let mut active_sockets: Vec<LiveSocketConn> = Vec::new();
 
-        let mut size: u32 = 0;
-        unsafe {
-            let rc = GetExtendedTcpTable(
-                std::ptr::null_mut(),
-                &mut size,
-                0,
-                AF_INET_U32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-            if rc != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-                return VpnAppSnapshot::default();
-            }
-            let mut buf = vec![0u8; size as usize + 64];
-            let rc = GetExtendedTcpTable(
-                buf.as_mut_ptr().cast(),
-                &mut size,
-                0,
-                AF_INET_U32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-            if rc != NO_ERROR {
-                return VpnAppSnapshot::default();
-            }
+        // 1. IPv4 TCP table (proxy clients + TUN IPv4 TCP sockets)
+        if let Some(buf) = fetch_extended_tcp_table(AF_INET_U32) {
+            unsafe {
+                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let max_rows = (buf.len() * 4).saturating_sub(4)
+                    / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let rows = std::slice::from_raw_parts(
+                    table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID,
+                    count.min(max_rows),
+                );
+                for row in rows {
+                    if !is_active_tcp_state(row.dwState) {
+                        continue;
+                    }
+                    let pid = row.dwOwningPid;
+                    if pid == 0 || pid == self_pid || core_pid == Some(pid) {
+                        continue;
+                    }
+                    let local_port = u16::from_be(row.dwLocalPort as u16);
+                    let rem_port = u16::from_be(row.dwRemotePort as u16);
 
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            let count = table.dwNumEntries as usize;
-            let rows_ptr = table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID;
-            let rows = std::slice::from_raw_parts(rows_ptr, count);
+                    let is_proxy = row.dwRemoteAddr == lo4
+                        && (rem_port == socks_port || rem_port == http_port);
+                    let is_tun = tun_active && row.dwLocalAddr == tun4;
+                    if !is_proxy && !is_tun {
+                        continue;
+                    }
 
-            let mut pid_names: HashMap<u32, String> = HashMap::new();
-            let mut app_counts: HashMap<String, usize> = HashMap::new();
-            let mut port_to_app: HashMap<u16, String> = HashMap::new();
-            let mut active_sockets: Vec<LiveSocketConn> = Vec::new();
-
-            for row in rows {
-                if row.dwState != MIB_TCP_STATE_ESTAB && row.dwState != MIB_TCP_STATE_SYN_SENT {
-                    continue;
-                }
-                let pid = row.dwOwningPid;
-                if pid == 0 || pid == self_pid || core_pid == Some(pid) {
-                    continue;
-                }
-                let local_port = u16::from_be(row.dwLocalPort as u16);
-                let rem_port = u16::from_be(row.dwRemotePort as u16);
-
-                let is_proxy =
-                    row.dwRemoteAddr == lo4 && (rem_port == socks_port || rem_port == http_port);
-                let is_tun = tun_active && row.dwLocalAddr == tun4;
-                if !is_proxy && !is_tun {
-                    continue;
-                }
-
-                let app = pid_names
-                    .entry(pid)
-                    .or_insert_with(|| {
-                        process_name_for_pid(pid).unwrap_or_else(|| format!("pid:{pid}"))
-                    })
-                    .clone();
-                *app_counts.entry(app.clone()).or_insert(0) += 1;
-                if port_to_app.len() < MAX_PORT_MAP {
-                    port_to_app.insert(local_port, app.clone());
-                }
-                if active_sockets.len() < MAX_LIVE_SOCKETS {
-                    let (protocol, destination, outbound) = if is_proxy {
-                        let proto = if rem_port == socks_port {
-                            "socks5"
+                    let app = resolve_app(pid, &mut pid_names);
+                    if is_core_or_gui_exe(&app) {
+                        continue;
+                    }
+                    *app_counts.entry(app.clone()).or_insert(0) += 1;
+                    if port_to_app.len() < MAX_PORT_MAP {
+                        port_to_app.insert(local_port, app.clone());
+                    }
+                    if active_sockets.len() < MAX_LIVE_SOCKETS {
+                        let (protocol, destination, outbound) = if is_proxy {
+                            let proto = if rem_port == socks_port {
+                                "socks5"
+                            } else {
+                                "http"
+                            };
+                            (
+                                proto.to_string(),
+                                format!("127.0.0.1:{rem_port} (src :{local_port})"),
+                                "proxy".to_string(),
+                            )
                         } else {
-                            "http"
+                            let ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+                            (
+                                "tun/tcp".to_string(),
+                                format!("{ip}:{rem_port}"),
+                                "tun".to_string(),
+                            )
                         };
-                        (
-                            proto.to_string(),
-                            format!("127.0.0.1:{rem_port} (src :{local_port})"),
-                            "proxy".to_string(),
-                        )
-                    } else {
-                        let ip = std::net::Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
-                        (
-                            "tun/tcp".to_string(),
-                            format!("{ip}:{rem_port}"),
-                            "tun".to_string(),
-                        )
-                    };
-                    active_sockets.push(LiveSocketConn {
-                        app_name: app,
-                        protocol,
-                        destination,
-                        outbound,
-                        src_port: local_port,
-                    });
+                        active_sockets.push(LiveSocketConn {
+                            app_name: app,
+                            protocol,
+                            destination,
+                            outbound,
+                            src_port: local_port,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. IPv6 TCP table (::1 / ::ffff:127.0.0.1 proxy clients + IPv6 TUN TCP sockets)
+        if let Some(buf) = fetch_extended_tcp_table(AF_INET6_U32) {
+            unsafe {
+                let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let max_rows = (buf.len() * 4).saturating_sub(4)
+                    / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let rows = std::slice::from_raw_parts(
+                    table.table.as_ptr() as *const MIB_TCP6ROW_OWNER_PID,
+                    count.min(max_rows),
+                );
+                for row in rows {
+                    if !is_active_tcp_state(row.dwState) {
+                        continue;
+                    }
+                    let pid = row.dwOwningPid;
+                    if pid == 0 || pid == self_pid || core_pid == Some(pid) {
+                        continue;
+                    }
+                    let local_port = u16::from_be(row.dwLocalPort as u16);
+                    let rem_port = u16::from_be(row.dwRemotePort as u16);
+
+                    let is_proxy = (row.ucRemoteAddr == lo6 || row.ucRemoteAddr == lo6_mapped)
+                        && (rem_port == socks_port || rem_port == http_port);
+                    let is_tun = tun_active
+                        && (row.ucLocalAddr == tun6 || row.ucLocalAddr == tun6_mapped);
+                    if !is_proxy && !is_tun {
+                        continue;
+                    }
+
+                    let app = resolve_app(pid, &mut pid_names);
+                    if is_core_or_gui_exe(&app) {
+                        continue;
+                    }
+                    *app_counts.entry(app.clone()).or_insert(0) += 1;
+                    if port_to_app.len() < MAX_PORT_MAP {
+                        port_to_app.insert(local_port, app.clone());
+                    }
+                    if active_sockets.len() < MAX_LIVE_SOCKETS {
+                        let (protocol, destination, outbound) = if is_proxy {
+                            let proto = if rem_port == socks_port {
+                                "socks5"
+                            } else {
+                                "http"
+                            };
+                            (
+                                proto.to_string(),
+                                format!("[::1]:{rem_port} (src :{local_port})"),
+                                "proxy".to_string(),
+                            )
+                        } else {
+                            let ip = Ipv6Addr::from(row.ucRemoteAddr);
+                            (
+                                "tun/tcp".to_string(),
+                                format!("[{ip}]:{rem_port}"),
+                                "tun".to_string(),
+                            )
+                        };
+                        active_sockets.push(LiveSocketConn {
+                            app_name: app,
+                            protocol,
+                            destination,
+                            outbound,
+                            src_port: local_port,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. IPv4 & IPv6 UDP tables when TUN is active (QUIC / HTTP3 / DNS / VoIP):
+        //    - Map local UDP ports -> app name in `port_to_app` so `tun/udp` logs resolve their app.
+        //    - Record explicitly TUN-bound UDP sockets directly in `active_apps` / `active_sockets`.
+        if tun_active {
+            if let Some(buf) = fetch_extended_udp_table(AF_INET_U32) {
+                unsafe {
+                    let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
+                    let count = table.dwNumEntries as usize;
+                    let max_rows = (buf.len() * 4).saturating_sub(4)
+                        / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+                    let rows = std::slice::from_raw_parts(
+                        table.table.as_ptr() as *const MIB_UDPROW_OWNER_PID,
+                        count.min(max_rows),
+                    );
+                    for row in rows {
+                        let pid = row.dwOwningPid;
+                        if pid == 0 || pid == self_pid || core_pid == Some(pid) {
+                            continue;
+                        }
+                        let local_port = u16::from_be(row.dwLocalPort as u16);
+                        if local_port == 0 {
+                            continue;
+                        }
+                        let app = resolve_app(pid, &mut pid_names);
+                        if is_core_or_gui_exe(&app) {
+                            continue;
+                        }
+                        if row.dwLocalAddr == tun4 {
+                            *app_counts.entry(app.clone()).or_insert(0) += 1;
+                            if port_to_app.len() < MAX_PORT_MAP {
+                                port_to_app.insert(local_port, app.clone());
+                            }
+                            if active_sockets.len() < MAX_LIVE_SOCKETS {
+                                active_sockets.push(LiveSocketConn {
+                                    app_name: app,
+                                    protocol: "tun/udp".to_string(),
+                                    destination: format!("172.19.0.1:{local_port} (UDP)"),
+                                    outbound: "tun".to_string(),
+                                    src_port: local_port,
+                                });
+                            }
+                        } else if row.dwLocalAddr == 0 && port_to_app.len() < MAX_PORT_MAP {
+                            // Wildcard UDP socket: populate port->app for `tun/udp` log correlation
+                            port_to_app.entry(local_port).or_insert(app);
+                        }
+                    }
                 }
             }
 
-            let mut active_apps: Vec<AppVpnUsage> = app_counts
-                .into_iter()
-                .map(|(app_name, connections)| AppVpnUsage {
-                    app_name,
-                    connections,
-                })
-                .collect();
-            active_apps.sort_by(|a, b| {
-                b.connections
-                    .cmp(&a.connections)
-                    .then_with(|| a.app_name.cmp(&b.app_name))
-            });
-            active_apps.truncate(MAX_ACTIVE_APPS);
-
-            VpnAppSnapshot {
-                active_apps,
-                port_to_app,
-                active_sockets,
+            if let Some(buf) = fetch_extended_udp_table(AF_INET6_U32) {
+                unsafe {
+                    let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+                    let count = table.dwNumEntries as usize;
+                    let max_rows = (buf.len() * 4).saturating_sub(4)
+                        / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+                    let rows = std::slice::from_raw_parts(
+                        table.table.as_ptr() as *const MIB_UDP6ROW_OWNER_PID,
+                        count.min(max_rows),
+                    );
+                    let unspec6 = [0u8; 16];
+                    for row in rows {
+                        let pid = row.dwOwningPid;
+                        if pid == 0 || pid == self_pid || core_pid == Some(pid) {
+                            continue;
+                        }
+                        let local_port = u16::from_be(row.dwLocalPort as u16);
+                        if local_port == 0 {
+                            continue;
+                        }
+                        let app = resolve_app(pid, &mut pid_names);
+                        if is_core_or_gui_exe(&app) {
+                            continue;
+                        }
+                        if row.ucLocalAddr == tun6 || row.ucLocalAddr == tun6_mapped {
+                            *app_counts.entry(app.clone()).or_insert(0) += 1;
+                            if port_to_app.len() < MAX_PORT_MAP {
+                                port_to_app.insert(local_port, app.clone());
+                            }
+                            if active_sockets.len() < MAX_LIVE_SOCKETS {
+                                active_sockets.push(LiveSocketConn {
+                                    app_name: app,
+                                    protocol: "tun/udp".to_string(),
+                                    destination: format!("[fdfe:dcba:9876::1]:{local_port} (UDP)"),
+                                    outbound: "tun".to_string(),
+                                    src_port: local_port,
+                                });
+                            }
+                        } else if row.ucLocalAddr == unspec6 && port_to_app.len() < MAX_PORT_MAP {
+                            port_to_app.entry(local_port).or_insert(app);
+                        }
+                    }
+                }
             }
+        }
+
+        let mut active_apps: Vec<AppVpnUsage> = app_counts
+            .into_iter()
+            .map(|(app_name, connections)| AppVpnUsage {
+                app_name,
+                connections,
+            })
+            .collect();
+        active_apps.sort_by(|a, b| {
+            b.connections
+                .cmp(&a.connections)
+                .then_with(|| a.app_name.cmp(&b.app_name))
+        });
+        active_apps.truncate(MAX_ACTIVE_APPS);
+
+        VpnAppSnapshot {
+            active_apps,
+            port_to_app,
+            active_sockets,
         }
     }
 }

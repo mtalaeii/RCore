@@ -138,7 +138,9 @@ struct LoggerState {
     format: LogFormat,
     timestamp: bool,
     color: bool,
+    force_color: bool,
     file: Option<File>,
+    pipe_sink: Option<File>,
 }
 
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
@@ -150,9 +152,26 @@ fn state() -> &'static Mutex<LoggerState> {
             format: LogFormat::Text,
             timestamp: true,
             color: is_stderr_tty(),
+            force_color: false,
             file: None,
+            pipe_sink: None,
         })
     })
+}
+
+/// Returns `true` if stderr is currently attached to an interactive terminal/console.
+#[allow(dead_code)]
+pub fn stderr_is_tty() -> bool {
+    is_stderr_tty()
+}
+
+/// Redirect primary log output from stderr to an elevated-session pipe handle (Windows hidden UAC relay).
+#[allow(dead_code)]
+pub fn set_pipe_sink(pipe: File, force_color: bool) {
+    let mut g = state().lock().unwrap();
+    g.pipe_sink = Some(pipe);
+    g.force_color = force_color;
+    g.color = force_color;
 }
 
 fn is_stderr_tty() -> bool {
@@ -209,7 +228,7 @@ pub fn init(cfg: &LogConfig) -> Result<()> {
     let mut g = state().lock().unwrap();
     g.format = cfg.format;
     g.timestamp = cfg.timestamp;
-    g.color = cfg.color && is_stderr_tty();
+    g.color = cfg.color && (g.force_color || is_stderr_tty());
     g.file = file;
     Ok(())
 }
@@ -381,8 +400,13 @@ pub fn emit(level: LogLevel, comp: &str, args: fmt::Arguments<'_>) {
         let _ = f.write_all(plain.as_bytes());
     }
 
-    let mut stderr = io::stderr().lock();
-    let _ = stderr.write_all(line.as_bytes());
+    if let Some(ref mut p) = g.pipe_sink {
+        let _ = p.write_all(line.as_bytes());
+        let _ = p.flush();
+    } else {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+    }
 }
 
 #[macro_export]

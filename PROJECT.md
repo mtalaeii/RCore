@@ -12,7 +12,7 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 ```
 src/
   main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/--tun/--socks/--http/--mixed/-L/--log-format/--log-file
-  elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (UAC ShellExecuteExW runas)
+  elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (hidden UAC `SW_HIDE` + named-pipe log/shutdown relay into parent cmd or GUI)
   log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & OS errno diagnostics)
   common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)
   config/
@@ -51,7 +51,7 @@ gui/                         Separate Cargo workspace package (`rcore-gui`, Iced
   src/
     main.rs                  Throne 1.4.7-faithful translucent desktop UI (balanced colored vector toolbar + Start/Stop button, Tun Mode + System Proxy HTTP/SOCKS5/Both, Server Table with `# | Type | Address | Name | Latency | Exit IP (unlock badges) | Speed | Traffic`, bottom Logs / Connections (with active VPN app detection) / Diagnostics / Traffic Graph / Runtime Stats tabs, Exit Country/City status bar, native opacity slider)
     window_fx.rs             Native OS window opacity (`wp_alpha_modifier_v1` on Linux Wayland, `_NET_WM_WINDOW_OPACITY` on X11, `WS_EX_LAYERED`/`LWA_ALPHA` on Windows) without `wgpu` RAM overhead + automatic Linux `.desktop` & PNG icon installer for KDE Plasma Wayland
-    proc_apps.rs             Zero-leak active VPN application detector (Linux `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd`, Windows `GetExtendedTcpTable` + `QueryFullProcessImageNameW`, strictly bounded cache)
+    proc_apps.rs             Zero-leak active VPN application detector (Linux `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd`, Windows IPv4/IPv6 `GetExtendedTcpTable`/`GetExtendedUdpTable` + ToolHelp32 process snapshot, strictly bounded cache)
     qr.rs                    Pure-Rust QR code encoder (`qrcode`), vector Iced `canvas` renderer, PNG exporter (`image`), image-file QR decoder (`rqrr`), and cross-platform screen QR scanner (Linux Spectacle/grim/gnome-screenshot/scrot/import, Windows GDI)
     icons.rs                 Pure-Rust `iced::widget::canvas` minimalist colored toolbar & Start/Stop/Filter icons (`Program`, `Settings`, `Groups`, `Routing`, `Tools`, `Start`, `Stop`, `Filter`)
     downloader.rs            Pure-Rust GitHub Releases auto-downloader (`rcore`, `sing-box`, `xray`), live HTTP(S) subscription fetcher + header info parser, proxied Exit GeoIP lookup, AI/streaming Unlock checker, and Cloudflare download Speed Test
