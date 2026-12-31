@@ -365,6 +365,101 @@ fn parse_freeipapi(d: &Value) -> Option<GeoLocationInfo> {
     })
 }
 
+fn parse_cloudflare_meta(d: &Value) -> Option<GeoLocationInfo> {
+    let ip = d.get("clientIp")?.as_str()?.trim().to_string();
+    if ip.is_empty() {
+        return None;
+    }
+    let cc = str_field(d, "country", "US").to_ascii_uppercase();
+    let city = str_field(d, "city", "Unknown");
+    let region = str_field(d, "region", "");
+    let org = str_field(d, "asOrganization", "Unknown");
+    let asn = d
+        .get("asn")
+        .and_then(|x| x.as_u64())
+        .map(|n| format!("AS{n}"))
+        .unwrap_or_default();
+    let preset_match = super::presets::location_presets()
+        .into_iter()
+        .find(|p| p.country_code.eq_ignore_ascii_case(&cc));
+    let (country, iana, win_tz) = match preset_match {
+        Some(p) => (p.country, p.iana_timezone, Some(p.windows_timezone)),
+        None => (cc.clone(), "UTC".to_string(), iana_to_windows_timezone("UTC").map(String::from)),
+    };
+    Some(GeoLocationInfo {
+        ip,
+        ipv6: None,
+        country,
+        country_code: cc,
+        region,
+        city,
+        latitude: num_field(d, "latitude"),
+        longitude: num_field(d, "longitude"),
+        windows_timezone: win_tz,
+        iana_timezone: iana,
+        utc_offset: String::new(),
+        isp: org.clone(),
+        org,
+        asn,
+        provider: "speed.cloudflare.com".into(),
+        fetched_at: utc_iso_now(),
+    })
+}
+
+/// Fast, zero-rate-limit proxy tunnel liveness probe (`generate_204`) routed directly
+/// through `outbound`. Used by GeoShield's Kill Switch so third-party GeoIP API rate-limits
+/// NEVER falsely cut off a healthy VPN connection.
+pub async fn probe_proxy_alive(outbound: Option<Arc<dyn Outbound>>) -> bool {
+    let urls = [
+        "https://www.gstatic.com/generate_204",
+        "https://cp.cloudflare.com/generate_204",
+        "http://connectivitycheck.gstatic.com/generate_204",
+    ];
+    let futs = urls.into_iter().map(|url| {
+        let ob = outbound.clone();
+        Box::pin(async move {
+            let target = Target::parse(url, &[("https", true), ("http", false)]).map_err(|_| ())?;
+            let fut = async move {
+                let mut stream: BoxStream = match ob {
+                    Some(o) => {
+                        let addr = TargetAddr::from_host_port(&target.host, target.port);
+                        o.connect_tcp(&addr).await.ok()?
+                    }
+                    None => {
+                        let tcp = TcpStream::connect((target.host.as_str(), target.port))
+                            .await
+                            .ok()?;
+                        Box::new(tcp)
+                    }
+                };
+                if target.tls {
+                    stream = wrap_tls(stream, &target.host).await.ok()?;
+                }
+                let path = if target.path.is_empty() { "/" } else { target.path.as_str() };
+                let req = format!(
+                    "HEAD {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    target.host
+                );
+                stream.write_all(req.as_bytes()).await.ok()?;
+                stream.flush().await.ok()?;
+                let mut buf = [0u8; 64];
+                let n = stream.read(&mut buf).await.ok()?;
+                if n > 0 && buf[..n].starts_with(b"HTTP/") {
+                    Some(())
+                } else {
+                    None
+                }
+            };
+            tokio::time::timeout(Duration::from_millis(4500), fut)
+                .await
+                .ok()
+                .flatten()
+                .ok_or(())
+        })
+    });
+    futures_util::future::select_ok(futs).await.is_ok()
+}
+
 type GeoParser = fn(&Value) -> Option<GeoLocationInfo>;
 
 async fn race_geoip_batch(
@@ -393,6 +488,7 @@ pub async fn fetch_exit_geoip(outbound: Option<Arc<dyn Outbound>>) -> Option<Geo
     let primary: &[(&'static str, GeoParser)] = &[
         ("https://ipwho.is/", parse_ipwho),
         ("https://ip.realix.pro/api/ip", parse_realix),
+        ("https://speed.cloudflare.com/meta", parse_cloudflare_meta),
     ];
     let fallback: &[(&'static str, GeoParser)] = &[
         ("https://ipapi.co/json/", parse_ipapi),

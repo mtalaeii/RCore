@@ -176,7 +176,7 @@ pub fn sub_card(theme: &Theme, _opacity: f32) -> container::Style {
     }
 }
 
-/// Rounded square icon badge (`10px` radius) used in TUN / System Proxy / GeoShield rows.
+/// Compact rounded square icon badge (`8px` radius) used in TUN / System Proxy / GeoShield rows.
 pub fn icon_badge(theme: &Theme, active: bool) -> container::Style {
     let light = is_light(theme);
     let (bg, border) = if active {
@@ -194,7 +194,7 @@ pub fn icon_badge(theme: &Theme, active: bool) -> container::Style {
         border: Border {
             color: border,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 7.0.into(),
         },
         ..Default::default()
     }

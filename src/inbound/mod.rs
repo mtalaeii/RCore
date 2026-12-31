@@ -232,22 +232,58 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         match inbound {
             InboundConfig::Socks { listen, auth, .. } => {
                 handles.push(tokio::spawn(async move {
-                    if let Err(e) = socks5::serve(listen, r, auth, sd).await {
-                        log_error!("socks5", "fatal inbound error: {}", format_error_chain(&e));
+                    let mut attempts = 0u8;
+                    loop {
+                        match socks5::serve(listen, r.clone(), auth.clone(), sd.clone()).await {
+                            Ok(()) => break,
+                            Err(e) if is_addr_in_use(&e) && attempts < 8 => {
+                                attempts += 1;
+                                log_debug!("socks5", "port {listen} busy during restart (retry {attempts}/8)...");
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            }
+                            Err(e) => {
+                                log_error!("socks5", "fatal inbound error: {}", format_error_chain(&e));
+                                break;
+                            }
+                        }
                     }
                 }));
             }
             InboundConfig::Http { listen, auth, .. } => {
                 handles.push(tokio::spawn(async move {
-                    if let Err(e) = http::serve(listen, r, auth, sd).await {
-                        log_error!("http", "fatal inbound error: {}", format_error_chain(&e));
+                    let mut attempts = 0u8;
+                    loop {
+                        match http::serve(listen, r.clone(), auth.clone(), sd.clone()).await {
+                            Ok(()) => break,
+                            Err(e) if is_addr_in_use(&e) && attempts < 8 => {
+                                attempts += 1;
+                                log_debug!("http", "port {listen} busy during restart (retry {attempts}/8)...");
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            }
+                            Err(e) => {
+                                log_error!("http", "fatal inbound error: {}", format_error_chain(&e));
+                                break;
+                            }
+                        }
                     }
                 }));
             }
             InboundConfig::Mixed { listen, auth, .. } => {
                 handles.push(tokio::spawn(async move {
-                    if let Err(e) = mixed::serve(listen, r, auth, sd).await {
-                        log_error!("mixed", "fatal inbound error: {}", format_error_chain(&e));
+                    let mut attempts = 0u8;
+                    loop {
+                        match mixed::serve(listen, r.clone(), auth.clone(), sd.clone()).await {
+                            Ok(()) => break,
+                            Err(e) if is_addr_in_use(&e) && attempts < 8 => {
+                                attempts += 1;
+                                log_debug!("mixed", "port {listen} busy during restart (retry {attempts}/8)...");
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            }
+                            Err(e) => {
+                                log_error!("mixed", "fatal inbound error: {}", format_error_chain(&e));
+                                break;
+                            }
+                        }
                     }
                 }));
             }
@@ -361,11 +397,22 @@ async fn wait_shutdown_signal() {
     #[cfg(windows)]
     {
         use tokio::signal::windows as win_sig;
+        // CRITICAL: when launched with CREATE_NO_WINDOW (from GUI) or after FreeConsole()
+        // (elevated hidden TUN/GeoShield worker), installing console ctrl handlers can return
+        // Err. Guard ALL of them (including ctrl_c!) with Option::ok() + pending() so a missing
+        // console never triggers an immediate false shutdown right after connecting!
+        let mut ctrl_c = win_sig::ctrl_c().ok();
         let mut ctrl_break = win_sig::ctrl_break().ok();
         let mut ctrl_close = win_sig::ctrl_close().ok();
         let mut ctrl_shutdown = win_sig::ctrl_shutdown().ok();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = ctrl_c {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
             _ = crate::elevate::wait_elevated_shutdown() => {}
             _ = async {
                 if let Some(ref mut s) = ctrl_break {
@@ -394,6 +441,17 @@ async fn wait_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn is_addr_in_use(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(ioe) = cause.downcast_ref::<std::io::Error>() {
+            if ioe.kind() == std::io::ErrorKind::AddrInUse {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -176,9 +176,8 @@ mod windows_impl {
     const WCA_ACCENT_POLICY: u32 = 19;
     const ACCENT_DISABLED: u32 = 0;
     const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
-    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
-    unsafe fn apply_accent_policy(hwnd: HWND, enable_blur: bool, opacity: f32, is_light: bool) -> bool {
+    unsafe fn apply_accent_policy_win10(hwnd: HWND, enable_blur: bool) -> bool {
         let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
         if user32.is_null() {
             return false;
@@ -190,30 +189,16 @@ mod windows_impl {
         };
         let set_wca: SetWindowCompositionAttributeFn = std::mem::transmute(proc_addr);
 
-        if !enable_blur {
-            let mut policy = AccentPolicy {
-                accent_state: ACCENT_DISABLED,
-                accent_flags: 0,
-                gradient_color: 0,
-                animation_id: 0,
-            };
-            let mut data = WindowCompositionAttribData {
-                attrib: WCA_ACCENT_POLICY,
-                pv_data: (&mut policy as *mut AccentPolicy).cast(),
-                cb_data: std::mem::size_of::<AccentPolicy>(),
-            };
-            return set_wca(hwnd, &mut data) != 0;
-        }
-
-        // ABGR tint matching Usque Dark (#0E0E10) or Usque Light (#F5F4F1)
-        let tint_alpha = ((opacity * 0.85) * 255.0).round().clamp(96.0, 230.0) as u32;
-        let bgr: u32 = if is_light { 0x00F1_F4F5 } else { 0x0010_0E0E };
-        let gradient = (tint_alpha << 24) | bgr;
-
+        // Use ACCENT_ENABLE_BLURBEHIND (3) rather than legacy Win10 ACCENT_ENABLE_ACRYLICBLURBEHIND (4),
+        // which causes severe DWM mouse/scroll stuttering when combined with WS_EX_LAYERED.
         let mut policy = AccentPolicy {
-            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            accent_flags: 2,
-            gradient_color: gradient,
+            accent_state: if enable_blur {
+                ACCENT_ENABLE_BLURBEHIND
+            } else {
+                ACCENT_DISABLED
+            },
+            accent_flags: 0,
+            gradient_color: 0,
             animation_id: 0,
         };
         let mut data = WindowCompositionAttribData {
@@ -221,11 +206,6 @@ mod windows_impl {
             pv_data: (&mut policy as *mut AccentPolicy).cast(),
             cb_data: std::mem::size_of::<AccentPolicy>(),
         };
-        if set_wca(hwnd, &mut data) != 0 {
-            return true;
-        }
-        // Fallback to classic Win10 blur-behind if Acrylic is unsupported
-        policy.accent_state = ACCENT_ENABLE_BLURBEHIND;
         set_wca(hwnd, &mut data) != 0
     }
 
@@ -278,13 +258,20 @@ mod windows_impl {
             } else {
                 DWMSBT_NONE
             };
-            let _ = DwmSetWindowAttribute(
+            let win11_backdrop_ok = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE as u32,
                 (&backdrop as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
-            );
-            let blur_ok = apply_accent_policy(hwnd, want_blur, opacity, is_light);
+            ) == 0;
+            // On Windows 11, native DWMWA_SYSTEMBACKDROP_TYPE is smooth & hardware-accelerated.
+            // Only invoke SetWindowCompositionAttribute(BLURBEHIND) on Windows 10 where
+            // DWMWA_SYSTEMBACKDROP_TYPE is unavailable.
+            let win10_blur_ok = if !win11_backdrop_ok {
+                apply_accent_policy_win10(hwnd, want_blur)
+            } else {
+                false
+            };
 
             // Apply smooth window-level alpha over tiny-skia/softbuffer surface
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -298,10 +285,10 @@ mod windows_impl {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as i32));
             }
 
-            let blur_tag = if want_blur && blur_ok {
-                " + DWM Acrylic blur"
-            } else if want_blur {
-                " + DWM backdrop"
+            let blur_tag = if want_blur && win11_backdrop_ok {
+                " + Win11 DWM Acrylic"
+            } else if want_blur && win10_blur_ok {
+                " + Win10 DWM blur"
             } else {
                 ""
             };

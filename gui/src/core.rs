@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -137,6 +137,7 @@ fn apply_no_window(_cmd: &mut Command) {}
 pub struct CoreRuntime {
     pub running: Arc<AtomicBool>,
     pub logs: Arc<Mutex<VecDeque<LogEntry>>>,
+    generation: Arc<AtomicU64>,
     child_pid: Arc<Mutex<Option<u32>>>,
     worker_pid: Arc<Mutex<Option<u32>>>,
     kill_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
@@ -148,6 +149,7 @@ impl CoreRuntime {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
+            generation: Arc::new(AtomicU64::new(0)),
             child_pid: Arc::new(Mutex::new(None)),
             worker_pid: Arc::new(Mutex::new(None)),
             kill_tx: Arc::new(Mutex::new(None)),
@@ -194,9 +196,24 @@ impl CoreRuntime {
         settings: &GuiSettings,
         runtime_json: &str,
     ) -> Result<String> {
+        // Stop any previous core and wait briefly for it to exit cleanly so local ports
+        // (1080/8080/47821) and Wintun adapter `rcore0` are released BEFORE the new core binds.
+        let had_prev = self.child_pid.lock().ok().and_then(|g| *g).is_some();
         self.stop();
+        if had_prev {
+            for _ in 0..45 {
+                if self.child_pid.lock().ok().and_then(|g| *g).is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
 
+        let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let engine = settings.core;
+        let is_windows_elevated = cfg!(windows)
+            && engine == CoreEngine::Rcore
+            && (settings.system_tun || settings.geoshield_enabled);
         let Some(bin) = resolve_core_binary(engine, settings.custom_path_for(engine)) else {
             bail!(
                 "Core binary '{}' not found! Place it next to rcore-gui, add it to PATH, or set its path in Core Manager.",
@@ -330,6 +347,7 @@ impl CoreRuntime {
         }
 
         let running_flag = self.running.clone();
+        let gen_arc = self.generation.clone();
         let logs_exit = self.logs.clone();
         let pid_arc = self.child_pid.clone();
         let worker_pid_arc = self.worker_pid.clone();
@@ -359,7 +377,15 @@ impl CoreRuntime {
                     }
                     #[cfg(not(unix))]
                     {
-                        if tokio::time::timeout(Duration::from_millis(2500), child.wait()).await.is_err() {
+                        if is_windows_elevated {
+                            // Elevated wrapper watches stdin EOF and signals Wintun/GeoShield restore
+                            if tokio::time::timeout(Duration::from_millis(2200), child.wait()).await.is_err() {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                            }
+                        } else {
+                            // Non-elevated child doesn't watch stdin EOF — terminate right away so
+                            // switching profiles frees SOCKS/HTTP ports immediately without hanging.
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                         }
@@ -375,15 +401,18 @@ impl CoreRuntime {
                     push_log_to(&logs_exit, LogLevelTag::Warn, msg);
                 }
             }
-            running_flag.store(false, Ordering::Release);
-            if let Ok(mut g) = pid_arc.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = worker_pid_arc.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = started_arc.lock() {
-                *g = None;
+            // Only clear live state if no newer core generation has been started since us!
+            if gen_arc.load(Ordering::Acquire) == my_gen {
+                running_flag.store(false, Ordering::Release);
+                if let Ok(mut g) = pid_arc.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = worker_pid_arc.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = started_arc.lock() {
+                    *g = None;
+                }
             }
         });
 
@@ -400,6 +429,7 @@ impl CoreRuntime {
     }
 
     pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.kill_tx.lock() {
             if let Some(tx) = g.take() {
                 let _ = tx.send(());
@@ -763,48 +793,56 @@ pub async fn run_rcore_diagnostic(
     kind: DiagnosticKind,
     diag_url: String,
     ws_url: String,
+    count: u32,
+    timeout_per_probe: u32,
 ) -> (u64, DiagnosticKind, Option<String>, Option<u32>, String) {
+    let n_val = count.clamp(1, 50);
+    let t_val = timeout_per_probe.clamp(2, 30);
+    let n_str = n_val.to_string();
+    let t_str = t_val.to_string();
+
     if let Some(rcore_bin) = resolve_core_binary(CoreEngine::Rcore, &rcore_custom_path) {
         let mut cmd = Command::new(&rcore_bin);
         let timeout_secs: u64 = match kind {
             DiagnosticKind::RealDelay => {
-                cmd.args(["real-delay", "-c", &profile.raw, "-n", "2", "-t", "6", "--no-color"]);
+                cmd.args(["real-delay", "-c", &profile.raw, "-n", &n_str, "-t", &t_str, "--no-color"]);
                 if !diag_url.trim().is_empty() {
                     cmd.args(["--url", diag_url.trim()]);
                 }
-                14
+                (n_val as u64 * t_val as u64).clamp(12, 90)
             }
             DiagnosticKind::Ws => {
-                cmd.args(["ws", "-c", &profile.raw, "-n", "3", "-t", "6", "--no-color"]);
+                cmd.args(["ws", "-c", &profile.raw, "-n", &n_str, "-t", &t_str, "--no-color"]);
                 if !ws_url.trim().is_empty() {
                     cmd.args(["--url", ws_url.trim()]);
                 }
-                24
+                (n_val as u64 * t_val as u64 + 8).clamp(20, 120)
             }
             DiagnosticKind::Tcping => {
-                cmd.args(["tcping", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
-                12
+                cmd.args(["tcping", "-c", &profile.raw, "-n", &n_str, "-t", &t_str, "--no-color"]);
+                (n_val as u64 * t_val as u64 + 4).clamp(10, 60)
             }
             DiagnosticKind::Ping => {
-                cmd.args(["ping", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
-                12
+                cmd.args(["ping", "-c", &profile.raw, "-n", &n_str, "-t", &t_str, "--no-color"]);
+                (n_val as u64 * t_val as u64 + 4).clamp(10, 60)
             }
             DiagnosticKind::Loss => {
-                cmd.args(["loss", "-c", &profile.raw, "-n", "5", "-t", "5", "--no-color"]);
+                let loss_n = n_val.max(5).to_string();
+                cmd.args(["loss", "-c", &profile.raw, "-n", &loss_n, "-t", &t_str, "--no-color"]);
                 if !diag_url.trim().is_empty() {
                     cmd.args(["--url", diag_url.trim()]);
                 }
-                45
+                (n_val.max(5) as u64 * t_val as u64 + 15).clamp(35, 180)
             }
             DiagnosticKind::All => {
-                cmd.args(["all", "-c", &profile.raw, "-n", "3", "-t", "5", "--no-color"]);
+                cmd.args(["all", "-c", &profile.raw, "-n", &n_str, "-t", &t_str, "--no-color"]);
                 if !diag_url.trim().is_empty() {
                     cmd.args(["--url", diag_url.trim()]);
                 }
                 if !ws_url.trim().is_empty() {
                     cmd.args(["--ws-url", ws_url.trim()]);
                 }
-                60
+                (n_val as u64 * t_val as u64 * 3 + 15).clamp(45, 180)
             }
             DiagnosticKind::Info => {
                 cmd.args(["info", "-c", &profile.raw, "--no-color"]);
@@ -1172,6 +1210,8 @@ pub async fn probe_profile_latency(
         DiagnosticKind::RealDelay,
         diag_url,
         String::new(),
+        2,
+        6,
     )
     .await;
     (id, ms, badge, out)

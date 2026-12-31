@@ -630,18 +630,18 @@ mod platform {
         }
 
         // 4. Zero-ECS DNS-over-HTTPS browser policies + DisableSmartNameResolution (SMHNR)
+        // Note: Do NOT set Windows DNSClient EnableAutoDoh=2 globally, as it breaks DNS
+        // resolution against local TUN DNS hijack adapters (172.19.0.1:53).
         if cfg.dns_doh_protection {
             snap.add_registry_backup_once(query_reg(
                 DNS_CLIENT_POLICY_KEY,
                 "DisableSmartNameResolution",
             ));
-            snap.add_registry_backup_once(query_reg(DNS_CLIENT_POLICY_KEY, "EnableAutoDoh"));
             let _ = set_reg_dword_if_changed(
                 DNS_CLIENT_POLICY_KEY,
                 "DisableSmartNameResolution",
                 1,
             );
-            let _ = set_reg_dword_if_changed(DNS_CLIENT_POLICY_KEY, "EnableAutoDoh", 2);
 
             for key in CHROMIUM_POLICY_KEYS {
                 snap.add_registry_backup_once(query_reg(key, "BuiltInDnsClientEnabled"));

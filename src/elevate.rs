@@ -44,6 +44,16 @@ pub fn attach_elevated_session(log_pipe: &str, ctl_pipe: Option<&str>, force_col
     platform::attach_elevated_session(log_pipe, ctl_pipe, force_color);
 }
 
+/// Windows only: install/update and start the one-time UAC elevation service (`RcoreElevationService`).
+pub fn install_elevation_service() -> Result<()> {
+    platform::install_elevation_service()
+}
+
+/// Windows only: Windows Service Control Manager entry point (`--service-worker`).
+pub fn run_elevation_service() -> Result<()> {
+    platform::run_elevation_service()
+}
+
 /// Ensure the process has privileges required for TUN mode and/or GeoShield OS sync.
 ///
 /// - Returns `Ok(None)` if the process is ALREADY sufficiently privileged (continue running normally).
@@ -214,6 +224,12 @@ mod platform {
     }
 
     pub fn attach_elevated_session(_log_pipe: &str, _ctl_pipe: Option<&str>, _force_color: bool) {}
+    pub fn install_elevation_service() -> Result<()> {
+        Ok(())
+    }
+    pub fn run_elevation_service() -> Result<()> {
+        Ok(())
+    }
 
     pub fn ensure_privileges(
         needs_tun: bool,
@@ -315,18 +331,22 @@ mod platform {
     use super::{quote_win_arg, trigger_elevated_shutdown};
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io::{self, Read, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use anyhow::{bail, Context, Result};
+    use serde::{Deserialize, Serialize};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        ERROR_SERVICE_ALREADY_RUNNING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        NO_ERROR, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::{
         GetTokenInformation, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
@@ -335,7 +355,7 @@ mod platform {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileType, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_TYPE_PIPE,
-        OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
     };
     use windows_sys::Win32::System::Console::{
         FreeConsole, GetConsoleWindow, GetStdHandle, SetConsoleCtrlHandler, STD_INPUT_HANDLE,
@@ -344,6 +364,15 @@ mod platform {
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, OpenSCManagerW,
+        OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+        StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_SHUTDOWN,
+        SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken,
@@ -354,9 +383,936 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
-    use crate::{log_debug, log_info};
+    use crate::{log_debug, log_info, log_warn};
+
+    const SERVICE_NAME: &str = "RcoreElevationService";
+    const SERVICE_DISPLAY_NAME: &str = "rcore Elevation Helper Service";
+    const SERVICE_PIPE_NAME: &str = r"\\.\pipe\rcore-svc-v1";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     static STOP_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static SVC_STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static SVC_STOP_EVENT: AtomicUsize = AtomicUsize::new(0);
+    static SVC_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Serialize, Deserialize)]
+    struct ServiceRunRequest {
+        caller_size: u64,
+        args: Vec<String>,
+        cwd: Option<String>,
+        log_pipe: String,
+        ctl_pipe: String,
+        color: bool,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct ServiceRunResponse {
+        ok: bool,
+        #[serde(default)]
+        pid: u32,
+        #[serde(default)]
+        error: Option<String>,
+    }
+
+    fn service_install_exe_path() -> PathBuf {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("rcore").join("rcore-service.exe")
+    }
+
+    fn current_exe_size() -> u64 {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    fn make_local_pipe_sa(sd: &mut SECURITY_DESCRIPTOR) -> SECURITY_ATTRIBUTES {
+        let sd_ok = unsafe {
+            InitializeSecurityDescriptor(sd as *mut _ as PSECURITY_DESCRIPTOR, 1) != 0
+                && SetSecurityDescriptorDacl(sd as *mut _ as PSECURITY_DESCRIPTOR, 1, null(), 0) != 0
+        };
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: if sd_ok {
+                sd as *mut _ as *mut _
+            } else {
+                null_mut()
+            },
+            bInheritHandle: 0,
+        }
+    }
+
+    fn report_svc_status(state: u32, win32_exit: u32, wait_hint: u32) {
+        let h = SVC_STATUS_HANDLE.load(Ordering::Acquire) as SERVICE_STATUS_HANDLE;
+        if h.is_null() {
+            return;
+        }
+        let controls = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        };
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls,
+            dwWin32ExitCode: win32_exit,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: wait_hint,
+        };
+        unsafe {
+            SetServiceStatus(h, &status);
+        }
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        dwcontrol: u32,
+        _dweventtype: u32,
+        _lpeventdata: *mut core::ffi::c_void,
+        _lpcontext: *mut core::ffi::c_void,
+    ) -> u32 {
+        match dwcontrol {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                SVC_STOP_FLAG.store(true, Ordering::Release);
+                report_svc_status(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+                let ev = SVC_STOP_EVENT.load(Ordering::Acquire) as HANDLE;
+                if !ev.is_null() {
+                    SetEvent(ev);
+                }
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
+        }
+    }
+
+    fn write_all_overlapped(pipe: HANDLE, data: &[u8]) {
+        unsafe {
+            let ev = CreateEventW(null(), 1, 0, null());
+            if ev.is_null() {
+                return;
+            }
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = ev;
+                let mut written: u32 = 0;
+                let ok = WriteFile(
+                    pipe,
+                    data[offset..].as_ptr(),
+                    (data.len() - offset) as u32,
+                    &mut written,
+                    &mut ov,
+                );
+                let n = if ok != 0 {
+                    written as usize
+                } else if GetLastError() == ERROR_IO_PENDING {
+                    if WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0 {
+                        CancelIoEx(pipe, &ov);
+                        let _ = GetOverlappedResult(pipe, &ov, &mut written, 1);
+                        break;
+                    }
+                    if GetOverlappedResult(pipe, &ov, &mut written, 1) != 0 {
+                        written as usize
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                offset += n;
+            }
+            CloseHandle(ev);
+        }
+    }
+
+    fn read_line_overlapped(pipe: HANDLE) -> Option<String> {
+        unsafe {
+            let ev = CreateEventW(null(), 1, 0, null());
+            if ev.is_null() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(512);
+            let mut buf = [0u8; 1024];
+            while out.len() < 65536 {
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = ev;
+                let mut read_n: u32 = 0;
+                let ok = ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut read_n, &mut ov);
+                let n = if ok != 0 {
+                    read_n as usize
+                } else if GetLastError() == ERROR_IO_PENDING {
+                    if WaitForSingleObject(ev, 5000) != WAIT_OBJECT_0 {
+                        CancelIoEx(pipe, &ov);
+                        let _ = GetOverlappedResult(pipe, &ov, &mut read_n, 1);
+                        break;
+                    }
+                    if GetOverlappedResult(pipe, &ov, &mut read_n, 1) != 0 {
+                        read_n as usize
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+                if out.contains(&b'\n') {
+                    break;
+                }
+            }
+            CloseHandle(ev);
+            if out.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&out).into_owned())
+            }
+        }
+    }
+
+    fn send_svc_response(pipe: HANDLE, resp: &ServiceRunResponse) {
+        if let Ok(mut js) = serde_json::to_string(resp) {
+            js.push('\n');
+            write_all_overlapped(pipe, js.as_bytes());
+        }
+    }
+
+    fn handle_service_client_pipe(pipe_raw: usize) {
+        let pipe = pipe_raw as HANDLE;
+        let Some(line) = read_line_overlapped(pipe) else {
+            unsafe { CloseHandle(pipe) };
+            return;
+        };
+        let req: ServiceRunRequest = match serde_json::from_str(line.trim()) {
+            Ok(r) => r,
+            Err(e) => {
+                send_svc_response(
+                    pipe,
+                    &ServiceRunResponse {
+                        ok: false,
+                        pid: 0,
+                        error: Some(format!("invalid request: {e}")),
+                    },
+                );
+                unsafe { CloseHandle(pipe) };
+                return;
+            }
+        };
+
+        // Security guard: only allow `rcore` `run` or `geoshield` subcommands
+        let allowed_cmd = req.args.iter().any(|a| a == "run" || a == "geoshield");
+        if !allowed_cmd {
+            send_svc_response(
+                pipe,
+                &ServiceRunResponse {
+                    ok: false,
+                    pid: 0,
+                    error: Some("disallowed command".into()),
+                },
+            );
+            unsafe { CloseHandle(pipe) };
+            return;
+        }
+
+        // If the user upgraded `rcore.exe`, tell the caller so it refreshes the service binary once
+        let my_size = current_exe_size();
+        if req.caller_size != 0 && my_size != 0 && req.caller_size != my_size {
+            send_svc_response(
+                pipe,
+                &ServiceRunResponse {
+                    ok: false,
+                    pid: 0,
+                    error: Some("version_mismatch".into()),
+                },
+            );
+            unsafe { CloseHandle(pipe) };
+            return;
+        }
+
+        let Ok(self_exe) = std::env::current_exe() else {
+            unsafe { CloseHandle(pipe) };
+            return;
+        };
+        let mut cmd = std::process::Command::new(&self_exe);
+        cmd.args(&req.args);
+        cmd.arg("--elevate-log-pipe").arg(&req.log_pipe);
+        cmd.arg("--elevate-ctl-pipe").arg(&req.ctl_pipe);
+        if req.color {
+            cmd.arg("--elevate-color");
+        }
+        if let Some(ref cwd) = req.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                send_svc_response(
+                    pipe,
+                    &ServiceRunResponse {
+                        ok: true,
+                        pid,
+                        error: None,
+                    },
+                );
+                // Reap worker in background so handles never leak
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => {
+                send_svc_response(
+                    pipe,
+                    &ServiceRunResponse {
+                        ok: false,
+                        pid: 0,
+                        error: Some(format!("spawn failed: {e}")),
+                    },
+                );
+            }
+        }
+        unsafe { CloseHandle(pipe) };
+    }
+
+    unsafe extern "system" fn service_main(
+        _argc: u32,
+        _argv: *mut windows_sys::core::PWSTR,
+    ) {
+        let name_w = to_wide_null(OsStr::new(SERVICE_NAME));
+        let h_status = RegisterServiceCtrlHandlerExW(
+            name_w.as_ptr(),
+            Some(service_ctrl_handler),
+            null(),
+        );
+        if h_status.is_null() {
+            return;
+        }
+        SVC_STATUS_HANDLE.store(h_status as usize, Ordering::Release);
+        SVC_STOP_FLAG.store(false, Ordering::Release);
+        report_svc_status(SERVICE_START_PENDING, NO_ERROR, 3000);
+
+        let stop_ev = CreateEventW(null(), 1, 0, null());
+        if stop_ev.is_null() {
+            report_svc_status(SERVICE_STOPPED, 1, 0);
+            return;
+        }
+        SVC_STOP_EVENT.store(stop_ev as usize, Ordering::Release);
+        report_svc_status(SERVICE_RUNNING, NO_ERROR, 0);
+
+        let pipe_w = to_wide_null(OsStr::new(SERVICE_PIPE_NAME));
+        while !SVC_STOP_FLAG.load(Ordering::Acquire) {
+            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let sa = make_local_pipe_sa(&mut sd);
+            let pipe = CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                16,
+                8192,
+                16384,
+                0,
+                &sa,
+            );
+            if pipe.is_null() || pipe == INVALID_HANDLE_VALUE {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+
+            let conn_ev = CreateEventW(null(), 1, 0, null());
+            if conn_ev.is_null() {
+                CloseHandle(pipe);
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = conn_ev;
+
+            let connected = if ConnectNamedPipe(pipe, &mut ov) != 0 {
+                true
+            } else {
+                let err = GetLastError();
+                if err == ERROR_PIPE_CONNECTED {
+                    true
+                } else if err == ERROR_IO_PENDING {
+                    let handles = [conn_ev, stop_ev];
+                    let wr = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+                    if wr == WAIT_OBJECT_0 {
+                        let mut dummy: u32 = 0;
+                        GetOverlappedResult(pipe, &ov, &mut dummy, 1) != 0
+                    } else {
+                        CancelIoEx(pipe, &ov);
+                        let mut dummy: u32 = 0;
+                        let _ = GetOverlappedResult(pipe, &ov, &mut dummy, 1);
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            CloseHandle(conn_ev);
+
+            if connected && !SVC_STOP_FLAG.load(Ordering::Acquire) {
+                let raw = pipe as usize;
+                std::thread::spawn(move || handle_service_client_pipe(raw));
+            } else {
+                CloseHandle(pipe);
+            }
+        }
+
+        SVC_STOP_EVENT.store(0, Ordering::Release);
+        CloseHandle(stop_ev);
+        report_svc_status(SERVICE_STOPPED, NO_ERROR, 0);
+    }
+
+    pub fn run_elevation_service() -> Result<()> {
+        let mut name_w = to_wide_null(OsStr::new(SERVICE_NAME));
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: name_w.as_mut_ptr(),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("StartServiceCtrlDispatcherW failed");
+        }
+        Ok(())
+    }
+
+    pub fn install_elevation_service() -> Result<()> {
+        // Hide any console window when launched via ShellExecuteExW("runas")
+        unsafe {
+            let hwnd = GetConsoleWindow();
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            FreeConsole();
+        }
+
+        let self_exe = std::env::current_exe().context("resolving current rcore.exe path")?;
+        let target_exe = service_install_exe_path();
+        if let Some(parent) = target_exe.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS) };
+        if scm.is_null() {
+            return Err(std::io::Error::last_os_error()).context("OpenSCManagerW");
+        }
+
+        let svc_name_w = to_wide_null(OsStr::new(SERVICE_NAME));
+        let display_w = to_wide_null(OsStr::new(SERVICE_DISPLAY_NAME));
+        let bin_cmd = format!(
+            "\"{}\" --service-worker",
+            target_exe.to_string_lossy()
+        );
+        let bin_cmd_w = to_wide_null(OsStr::new(&bin_cmd));
+
+        // If service already exists, stop it first so we can safely update `rcore-service.exe`
+        let existing = unsafe { OpenServiceW(scm, svc_name_w.as_ptr(), SERVICE_ALL_ACCESS) };
+        if !existing.is_null() {
+            let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            unsafe {
+                ControlService(existing, SERVICE_CONTROL_STOP, &mut st);
+            }
+            for _ in 0..40 {
+                let mut qst: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                if unsafe { QueryServiceStatus(existing, &mut qst) } != 0
+                    && qst.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        // Copy current `rcore.exe` to `%ProgramData%\rcore\rcore-service.exe` so the user's
+        // working `rcore.exe` is NEVER locked by the background service!
+        if self_exe != target_exe {
+            let mut copied = false;
+            for _ in 0..10 {
+                if std::fs::copy(&self_exe, &target_exe).is_ok() {
+                    copied = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if !copied {
+                if !existing.is_null() {
+                    unsafe { CloseServiceHandle(existing) };
+                }
+                unsafe { CloseServiceHandle(scm) };
+                bail!("failed copying rcore.exe to '{}'", target_exe.display());
+            }
+        }
+
+        let svc = if !existing.is_null() {
+            unsafe {
+                ChangeServiceConfigW(
+                    existing,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_cmd_w.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                    display_w.as_ptr(),
+                );
+            }
+            existing
+        } else {
+            let created = unsafe {
+                CreateServiceW(
+                    scm,
+                    svc_name_w.as_ptr(),
+                    display_w.as_ptr(),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    bin_cmd_w.as_ptr(),
+                    null(),
+                    null_mut(),
+                    null(),
+                    null(),
+                    null(),
+                )
+            };
+            if created.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe { CloseServiceHandle(scm) };
+                return Err(err).context("CreateServiceW");
+            }
+            created
+        };
+
+        let started = unsafe { StartServiceW(svc, 0, null()) };
+        if started == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_SERVICE_ALREADY_RUNNING {
+                unsafe {
+                    CloseServiceHandle(svc);
+                    CloseServiceHandle(scm);
+                }
+                return Err(std::io::Error::from_raw_os_error(err as i32))
+                    .context("StartServiceW");
+            }
+        }
+
+        // Wait up to 4s for SERVICE_RUNNING
+        for _ in 0..40 {
+            let mut qst: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            if unsafe { QueryServiceStatus(svc, &mut qst) } != 0
+                && qst.dwCurrentState == SERVICE_RUNNING
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        unsafe {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+        }
+        Ok(())
+    }
+
+    enum ServiceCallOutcome {
+        Started(u32),
+        VersionMismatch,
+        Unavailable,
+    }
+
+    fn call_elevation_service(req: &ServiceRunRequest) -> ServiceCallOutcome {
+        let wide = to_wide_null(OsStr::new(SERVICE_PIPE_NAME));
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return ServiceCallOutcome::Unavailable;
+        }
+        let mut pipe_file = unsafe { File::from_raw_handle(h as _) };
+        let Ok(payload) = serde_json::to_string(req) else {
+            return ServiceCallOutcome::Unavailable;
+        };
+        if writeln!(pipe_file, "{payload}").is_err() || pipe_file.flush().is_err() {
+            return ServiceCallOutcome::Unavailable;
+        }
+        let mut resp_line = String::new();
+        let mut reader = BufReader::new(&mut pipe_file);
+        if reader.read_line(&mut resp_line).is_err() {
+            return ServiceCallOutcome::Unavailable;
+        }
+        match serde_json::from_str::<ServiceRunResponse>(resp_line.trim()) {
+            Ok(r) if r.ok => ServiceCallOutcome::Started(r.pid),
+            Ok(r) if r.error.as_deref() == Some("version_mismatch") => {
+                ServiceCallOutcome::VersionMismatch
+            }
+            _ => ServiceCallOutcome::Unavailable,
+        }
+    }
+
+    fn run_one_time_service_install_uac(exe: &PathBuf, reason: &str) -> Result<bool> {
+        log_info!(
+            "core/elevate",
+            "{reason}: installing one-time Windows elevation service (UAC prompt shown once — future runs will not ask again)..."
+        );
+        let verb_w = to_wide_null(OsStr::new("runas"));
+        let file_w = to_wide_null(exe.as_os_str());
+        let params_w = to_wide_null(OsStr::new("--install-service"));
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb_w.as_ptr();
+        sei.lpFile = file_w.as_ptr();
+        sei.lpParameters = params_w.as_ptr();
+        sei.nShow = SW_HIDE;
+
+        if unsafe { ShellExecuteExW(&mut sei) } == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                bail!("Windows UAC Administrator prompt was cancelled by user ({reason} requires Administrator privileges)");
+            }
+            return Ok(false);
+        }
+        if sei.hProcess.is_null() {
+            return Ok(false);
+        }
+        unsafe {
+            WaitForSingleObject(sei.hProcess, 15_000);
+        }
+        let mut code: u32 = 1;
+        unsafe {
+            GetExitCodeProcess(sei.hProcess, &mut code);
+            CloseHandle(sei.hProcess);
+        }
+        Ok(code == 0)
+    }
+
+    fn spawn_log_relay_thread_with_done(pipe: HANDLE, done_ev: HANDLE) -> std::thread::JoinHandle<()> {
+        let pipe_raw = pipe as usize;
+        let done_raw = done_ev as usize;
+        std::thread::spawn(move || {
+            let pipe = pipe_raw as HANDLE;
+            let done_ev = done_raw as HANDLE;
+            let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+            let mut buf = [0u8; 4096];
+            if !ev.is_null() {
+                loop {
+                    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                    ov.hEvent = ev;
+                    let mut n: u32 = 0;
+                    let ok = unsafe {
+                        ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut n, &mut ov)
+                    };
+                    let bytes = if ok != 0 {
+                        n as usize
+                    } else {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_IO_PENDING {
+                            let res = unsafe { GetOverlappedResult(pipe, &ov, &mut n, 1) };
+                            if res != 0 {
+                                n as usize
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    };
+                    if bytes == 0 {
+                        break;
+                    }
+                    let mut stderr = io::stderr().lock();
+                    let _ = stderr.write_all(&buf[..bytes]);
+                    let _ = stderr.flush();
+                }
+                unsafe { CloseHandle(ev) };
+            }
+            unsafe {
+                CloseHandle(pipe);
+                if !done_ev.is_null() {
+                    SetEvent(done_ev);
+                }
+            }
+        })
+    }
+
+    fn run_via_elevation_service(
+        raw_args: &[String],
+        has_color: bool,
+        reason: &str,
+        exe: &PathBuf,
+    ) -> Result<Option<i32>> {
+        let pid = std::process::id();
+        let nonce: u64 = rand::random();
+        let log_pipe_name = format!(r"\\.\pipe\rcore-log-{pid}-{nonce:016x}");
+        let ctl_pipe_name = format!(r"\\.\pipe\rcore-ctl-{pid}-{nonce:016x}");
+
+        let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let sa = make_local_pipe_sa(&mut sd);
+
+        let log_pipe = create_overlapped_pipe(&log_pipe_name, PIPE_ACCESS_INBOUND, 0, 65536, &sa)?;
+        let ctl_pipe =
+            match create_overlapped_pipe(&ctl_pipe_name, PIPE_ACCESS_OUTBOUND, 4096, 0, &sa) {
+                Ok(h) => h,
+                Err(e) => {
+                    unsafe { CloseHandle(log_pipe) };
+                    return Err(e);
+                }
+            };
+
+        let log_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let ctl_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if log_ev.is_null() || ctl_ev.is_null() {
+            unsafe {
+                if !log_ev.is_null() {
+                    CloseHandle(log_ev);
+                }
+                if !ctl_ev.is_null() {
+                    CloseHandle(ctl_ev);
+                }
+                CloseHandle(log_pipe);
+                CloseHandle(ctl_pipe);
+            }
+            return Ok(None);
+        }
+
+        let mut log_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        log_ov.hEvent = log_ev;
+        let mut ctl_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ctl_ov.hEvent = ctl_ev;
+
+        let log_already = match start_connect(log_pipe, &mut log_ov) {
+            Ok(b) => b,
+            Err(_) => {
+                unsafe {
+                    CloseHandle(log_ev);
+                    CloseHandle(ctl_ev);
+                    CloseHandle(log_pipe);
+                    CloseHandle(ctl_pipe);
+                }
+                return Ok(None);
+            }
+        };
+        let ctl_already = match start_connect(ctl_pipe, &mut ctl_ov) {
+            Ok(b) => b,
+            Err(_) => {
+                unsafe {
+                    CancelIoEx(log_pipe, &log_ov);
+                    let mut d: u32 = 0;
+                    let _ = GetOverlappedResult(log_pipe, &log_ov, &mut d, 1);
+                    CloseHandle(log_ev);
+                    CloseHandle(ctl_ev);
+                    CloseHandle(log_pipe);
+                    CloseHandle(ctl_pipe);
+                }
+                return Ok(None);
+            }
+        };
+
+        let req = ServiceRunRequest {
+            caller_size: current_exe_size(),
+            args: raw_args.to_vec(),
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string()),
+            log_pipe: log_pipe_name,
+            ctl_pipe: ctl_pipe_name,
+            color: has_color,
+        };
+
+        let mut outcome = call_elevation_service(&req);
+        if matches!(
+            outcome,
+            ServiceCallOutcome::Unavailable | ServiceCallOutcome::VersionMismatch
+        ) {
+            if matches!(outcome, ServiceCallOutcome::VersionMismatch) {
+                log_info!(
+                    "core/elevate",
+                    "detected updated rcore.exe — refreshing Windows elevation service once..."
+                );
+            }
+            if run_one_time_service_install_uac(exe, reason)? {
+                // Retry connecting to the newly started service pipe (up to 3s)
+                for _ in 0..30 {
+                    outcome = call_elevation_service(&req);
+                    if matches!(outcome, ServiceCallOutcome::Started(_)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+
+        let worker_pid = match outcome {
+            ServiceCallOutcome::Started(wpid) => wpid,
+            _ => {
+                unsafe {
+                    CancelIoEx(log_pipe, &log_ov);
+                    CancelIoEx(ctl_pipe, &ctl_ov);
+                    let mut d: u32 = 0;
+                    let _ = GetOverlappedResult(log_pipe, &log_ov, &mut d, 1);
+                    let _ = GetOverlappedResult(ctl_pipe, &ctl_ov, &mut d, 1);
+                    CloseHandle(log_ev);
+                    CloseHandle(ctl_ev);
+                    CloseHandle(log_pipe);
+                    CloseHandle(ctl_pipe);
+                }
+                return Ok(None);
+            }
+        };
+
+        if worker_pid != 0 {
+            log_debug!("core/elevate", "elevated worker ready (pid={worker_pid})");
+        }
+
+        // Wait for worker to connect to log_pipe and ctl_pipe
+        let log_connected = if log_already {
+            true
+        } else if unsafe { WaitForSingleObject(log_ev, 15_000) } == WAIT_OBJECT_0 {
+            let mut d: u32 = 0;
+            unsafe { GetOverlappedResult(log_pipe, &log_ov, &mut d, 1) != 0 }
+        } else {
+            unsafe {
+                CancelIoEx(log_pipe, &log_ov);
+                let mut d: u32 = 0;
+                let _ = GetOverlappedResult(log_pipe, &log_ov, &mut d, 1);
+            }
+            false
+        };
+        unsafe { CloseHandle(log_ev) };
+
+        let worker_done_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let log_thread = if log_connected {
+            Some(spawn_log_relay_thread_with_done(log_pipe, worker_done_ev))
+        } else {
+            unsafe {
+                CloseHandle(log_pipe);
+                if !worker_done_ev.is_null() {
+                    SetEvent(worker_done_ev);
+                }
+            }
+            None
+        };
+
+        let ctl_connected = if ctl_already {
+            true
+        } else if unsafe { WaitForSingleObject(ctl_ev, 8_000) } == WAIT_OBJECT_0 {
+            let mut d: u32 = 0;
+            unsafe { GetOverlappedResult(ctl_pipe, &ctl_ov, &mut d, 1) != 0 }
+        } else {
+            unsafe {
+                CancelIoEx(ctl_pipe, &ctl_ov);
+                let mut d: u32 = 0;
+                let _ = GetOverlappedResult(ctl_pipe, &ctl_ov, &mut d, 1);
+            }
+            false
+        };
+        unsafe { CloseHandle(ctl_ev) };
+        let mut ctl_handle_open = if ctl_connected {
+            true
+        } else {
+            unsafe { CloseHandle(ctl_pipe) };
+            false
+        };
+
+        let stop_ev = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let mut ctrl_handler_installed = false;
+        if !stop_ev.is_null() {
+            STOP_EVENT_HANDLE.store(stop_ev as usize, Ordering::Release);
+            ctrl_handler_installed =
+                unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) != 0 };
+
+            let stdin_h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if !stdin_h.is_null()
+                && stdin_h != INVALID_HANDLE_VALUE
+                && unsafe { GetFileType(stdin_h) == FILE_TYPE_PIPE }
+            {
+                let _ = std::thread::Builder::new()
+                    .name("rcore-stdin-watch".into())
+                    .spawn(move || {
+                        let mut stdin = io::stdin();
+                        let mut buf = [0u8; 64];
+                        loop {
+                            match stdin.read(&mut buf) {
+                                Ok(0) | Err(_) => {
+                                    let h = STOP_EVENT_HANDLE.load(Ordering::Acquire);
+                                    if h != 0 {
+                                        unsafe { SetEvent(h as HANDLE) };
+                                    }
+                                    break;
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    });
+            }
+        }
+
+        if !stop_ev.is_null() && !worker_done_ev.is_null() {
+            let handles = [worker_done_ev, stop_ev];
+            let wr = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wr == WAIT_OBJECT_0 + 1 {
+                if ctl_handle_open {
+                    send_stop_overlapped(ctl_pipe);
+                    unsafe { CloseHandle(ctl_pipe) };
+                    ctl_handle_open = false;
+                }
+                unsafe {
+                    WaitForSingleObject(worker_done_ev, 6_000);
+                }
+            }
+        }
+
+        if ctrl_handler_installed {
+            unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 0) };
+        }
+        STOP_EVENT_HANDLE.store(0, Ordering::Release);
+        if !stop_ev.is_null() {
+            unsafe { CloseHandle(stop_ev) };
+        }
+        if !worker_done_ev.is_null() {
+            unsafe { CloseHandle(worker_done_ev) };
+        }
+        if ctl_handle_open {
+            unsafe { CloseHandle(ctl_pipe) };
+        }
+        if let Some(t) = log_thread {
+            let _ = t.join();
+        }
+        Ok(Some(0))
+    }
 
     fn to_wide_null(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -604,6 +1560,19 @@ mod platform {
         }
 
         let exe = std::env::current_exe().context("resolving current rcore.exe path")?;
+        let has_no_color = raw_args.iter().any(|a| a == "--no-color");
+        let use_color = !has_no_color && crate::log::stderr_is_tty();
+
+        // Preferred path: one-time UAC Windows Service (`RcoreElevationService`),
+        // so Windows only asks for Administrator ONCE on first run (just like Linux setcap!).
+        if let Some(code) = run_via_elevation_service(&raw_args, use_color, reason, &exe)? {
+            return Ok(Some(code));
+        }
+        log_warn!(
+            "core/elevate",
+            "Windows elevation service unavailable — falling back to single-run UAC prompt"
+        );
+
         let pid = std::process::id();
         let nonce: u64 = rand::random();
         let log_pipe_name = format!(r"\\.\pipe\rcore-log-{pid}-{nonce:016x}");
@@ -880,6 +1849,12 @@ mod platform {
     use anyhow::Result;
 
     pub fn attach_elevated_session(_log_pipe: &str, _ctl_pipe: Option<&str>, _force_color: bool) {}
+    pub fn install_elevation_service() -> Result<()> {
+        Ok(())
+    }
+    pub fn run_elevation_service() -> Result<()> {
+        Ok(())
+    }
 
     pub fn ensure_privileges(
         _needs_tun: bool,

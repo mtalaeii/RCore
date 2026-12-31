@@ -28,7 +28,7 @@ use crate::outbound::Outbound;
 use crate::{log_debug, log_info, log_warn};
 
 use bridge::{BridgeProfilePayload, LocalBridgeServer};
-use geoip::{fetch_exit_geoip, GeoLocationInfo};
+use geoip::{fetch_exit_geoip, probe_proxy_alive, GeoLocationInfo};
 use os_shield::GeoShieldGuard;
 use presets::{find_preset, get_country_metadata, iana_to_windows_timezone, location_presets};
 
@@ -318,6 +318,16 @@ impl GeoShieldRuntime {
             let mut consecutive_failures: u32 = 0;
             let poll_secs = cfg_bg.poll_interval_secs.clamp(15, 600);
 
+            // Give TUN routes and inbounds a moment to finish coming up before first probe
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+
             loop {
                 match fetch_exit_geoip(proxy_outbound.clone()).await {
                     Some(geo) => {
@@ -368,26 +378,43 @@ impl GeoShieldRuntime {
                         }
                     }
                     None => {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        log_debug!(
-                            "geoshield/geoip",
-                            "exit GeoIP probe failed (attempt #{consecutive_failures})"
-                        );
-                        if cfg_bg.kill_switch
-                            && consecutive_failures >= 2
-                            && !policy_bg.is_kill_switch_engaged()
-                        {
-                            policy_bg.kill_switch_engaged.store(true, Ordering::Release);
-                            log_warn!(
-                                "geoshield/killswitch",
-                                "proxy exit unreachable ({consecutive_failures} consecutive failures) — Kill Switch ENGAGED (blocking non-LAN traffic until tunnel recovers)"
+                        // Verify true proxy liveness before counting toward Kill Switch so
+                        // third-party GeoIP API rate-limits (HTTP 429) never drop a healthy VPN!
+                        if probe_proxy_alive(proxy_outbound.clone()).await {
+                            if policy_bg.is_kill_switch_engaged() {
+                                policy_bg.kill_switch_engaged.store(false, Ordering::Release);
+                                log_info!(
+                                    "geoshield/killswitch",
+                                    "proxy connectivity recovered — Kill Switch disengaged"
+                                );
+                            }
+                            consecutive_failures = 0;
+                            log_debug!(
+                                "geoshield/geoip",
+                                "GeoIP providers rate-limited/slow, but proxy tunnel is healthy (keeping connection active)"
                             );
+                        } else {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            log_debug!(
+                                "geoshield/geoip",
+                                "proxy connectivity check failed (attempt #{consecutive_failures}/3)"
+                            );
+                            if cfg_bg.kill_switch
+                                && consecutive_failures >= 3
+                                && !policy_bg.is_kill_switch_engaged()
+                            {
+                                policy_bg.kill_switch_engaged.store(true, Ordering::Release);
+                                log_warn!(
+                                    "geoshield/killswitch",
+                                    "proxy tunnel unreachable ({consecutive_failures} consecutive checks failed) — Kill Switch ENGAGED (blocking non-LAN traffic until tunnel recovers)"
+                                );
+                            }
                         }
                     }
                 }
 
                 let sleep_dur = if consecutive_failures > 0 {
-                    Duration::from_secs(8)
+                    Duration::from_secs(6)
                 } else {
                     Duration::from_secs(poll_secs)
                 };

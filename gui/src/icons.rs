@@ -319,8 +319,8 @@ impl<Message> Program<Message> for PillSwitchCanvas {
 
 pub fn pill_switch<'a, Message: 'a>(enabled: bool, is_light: bool) -> Element<'a, Message> {
     iced::widget::canvas(PillSwitchCanvas { enabled, is_light })
-        .width(Length::Fixed(46.0))
-        .height(Length::Fixed(26.0))
+        .width(Length::Fixed(38.0))
+        .height(Length::Fixed(21.0))
         .into()
 }
 

@@ -194,6 +194,14 @@ struct Cli {
     #[arg(long = "elevate-color", hide = true, global = true)]
     elevate_color: bool,
 
+    /// Internal (Windows): install/update the one-time UAC elevation service and exit
+    #[arg(long = "install-service", hide = true, global = true)]
+    install_service: bool,
+
+    /// Internal (Windows): run as Windows SCM elevation service worker
+    #[arg(long = "service-worker", hide = true, global = true)]
+    service_worker: bool,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -627,6 +635,15 @@ async fn main() {
 }
 
 async fn run_main() -> Result<()> {
+    // Handle Windows one-time UAC elevation service flags before clap requires a subcommand
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.iter().any(|a| a == "--service-worker") {
+        return elevate::run_elevation_service();
+    }
+    if raw_args.iter().any(|a| a == "--install-service") {
+        return elevate::install_elevation_service();
+    }
+
     let cli = Cli::parse();
 
     if let Some(ref lp) = cli.elevate_log_pipe {

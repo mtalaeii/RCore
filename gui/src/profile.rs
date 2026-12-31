@@ -246,6 +246,10 @@ pub struct GuiSettings {
     pub diag_url: String,
     #[serde(default = "default_ws_url")]
     pub ws_url: String,
+    #[serde(default = "default_diag_count")]
+    pub diag_count: u32,
+    #[serde(default = "default_diag_timeout")]
+    pub diag_timeout: u32,
     #[serde(default)]
     pub theme: AppTheme,
     #[serde(default = "default_window_opacity")]
@@ -421,8 +425,14 @@ fn default_diag_url() -> String {
 fn default_ws_url() -> String {
     "wss://echo.websocket.org/".into()
 }
+fn default_diag_count() -> u32 {
+    3
+}
+fn default_diag_timeout() -> u32 {
+    6
+}
 fn default_window_opacity() -> f32 {
-    0.82
+    0.84
 }
 
 /// Core capture log level: when the GUI setting is `"info"` (default), launch the core
@@ -457,6 +467,8 @@ impl Default for GuiSettings {
             log_level: default_log_level(),
             diag_url: default_diag_url(),
             ws_url: default_ws_url(),
+            diag_count: default_diag_count(),
+            diag_timeout: default_diag_timeout(),
             theme: AppTheme::TokyoNight,
             window_opacity: default_window_opacity(),
             window_blur: true,

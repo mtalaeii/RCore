@@ -12,7 +12,7 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 ```
 src/
   main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/--tun/--socks/--http/--mixed/-L/--log-format/--log-file
-  elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (hidden UAC `SW_HIDE` + named-pipe log/shutdown relay into parent cmd or GUI)
+  elevate.rs                 Cross-platform TUN & GeoShield elevation: Linux (sudo -> su root fallback) & Windows (one-time UAC `RcoreElevationService` Windows Service in `%ProgramData%\rcore\rcore-service.exe` + hidden `SW_HIDE` named-pipe log/shutdown relay with single-run UAC fallback)
   geoshield/                 100% pure-Rust built-in GeoShield privacy engine (zero external helpers):
     mod.rs                   GeoShieldConfig, lock-free Router GeoShieldPolicy (WebRTC STUN block, IPv6 leak block, fail-closed Kill Switch), live runtime & CLI leak audit
     geo_data.rs              Sorted CLDR 600 IANA->Windows TZ, 144 Windows TZ offsets, and 249 ISO 3166-1 GeoID/BCP-47 locale tables
@@ -56,9 +56,9 @@ src/
 
 gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + `tiny-skia` software renderer + canvas, zero `wgpu`/Vulkan bloat, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest
-  assets/                    Embedded custom V2/Rust shield app & tray icon assets (`icon_128.png`, `icon_64.rgba`, `icon_32.rgba`)
+  assets/                    Embedded custom V2/Rust shield app & tray icon assets (`icon_128.png`, `icon_64.rgba`, `icon_32.rgba`) + bundled `Vazirmatn-Bold.ttf` UI font
   src/
-    main.rs                  Usque-inspired translucent frosted-glass desktop UI (compact left navigation rail [Home | Profiles | Activity | Proxy | Settings], Home dashboard with Hero Connection Ring + TUN/System Proxy/GeoShield pill switches + Local Proxies + smooth Traffic card, Profiles with Throne-style left/right group & server menus + sub info bar, Activity [Connections + active VPN apps, Logs, Diagnostics, Runtime Stats], inline Proxy/Routing & GeoShield Control Center, Settings with Opacity + Background Blur toggle & Core Manager)
+    main.rs                  Usque-inspired Sky Blue translucent frosted-glass desktop UI with Vazirmatn Bold font (compact left rail [Home | Profiles | Activity | Proxy | Settings], Hero Connection Ring + compact TUN/System Proxy/GeoShield controls + Local Proxies + smooth Traffic card, unified inline Add Config/Subscription drawer + smart `Ctrl+V` `import_sub` auto-import + inline rename + `Ctrl+Click` / `Ctrl+A` multi-select + stay-on-Profiles test results, fast native-scroll Logs/Diagnostics with custom URL/WS/count/timeout controls, inline GeoShield Control Center, Settings with Dark+Blur defaults)
     window_fx.rs             Native OS window opacity + frosted background blur without `wgpu` RAM overhead (Wayland `wp_alpha_modifier_v1` + KDE KWin `org_kde_kwin_blur_manager`, X11 `_NET_WM_WINDOW_OPACITY` + `_KDE_NET_WM_BLUR_BEHIND_REGION`, Windows 10/11 DWM Acrylic backdrop + `SetWindowCompositionAttribute` + `WS_EX_LAYERED` + dark titlebar) + automatic Linux `.desktop` & PNG icon installer
     proc_apps.rs             Zero-leak active VPN application detector (Linux `/proc/net/{tcp,tcp6,udp,udp6}` + `/proc/<pid>/fd`, Windows IPv4/IPv6 `GetExtendedTcpTable`/`GetExtendedUdpTable` + ToolHelp32 process snapshot, strictly bounded cache)
     qr.rs                    Pure-Rust QR code encoder (`qrcode`), vector Iced `canvas` renderer, PNG exporter (`image`), image-file QR decoder (`rqrr`), and cross-platform screen QR scanner (Linux Spectacle/grim/gnome-screenshot/scrot/import, Windows GDI)
