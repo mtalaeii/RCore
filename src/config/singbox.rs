@@ -1923,6 +1923,7 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
         inbounds,
         outbounds,
         route,
+        geoshield: Default::default(),
     })
 }
 

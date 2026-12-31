@@ -472,14 +472,42 @@ fn build_core_command(
 ) -> Command {
     let core_log_level = effective_core_log_level(&settings.log_level);
     let mut args: Vec<String> = match engine {
-        CoreEngine::Rcore => vec![
-            "run".into(),
-            "-c".into(),
-            cfg_path.into(),
-            "-L".into(),
-            core_log_level.into(),
-            "--no-color".into(),
-        ],
+        CoreEngine::Rcore => {
+            let mut a = vec![
+                "run".into(),
+                "-c".into(),
+                cfg_path.into(),
+                "-L".into(),
+                core_log_level.into(),
+                "--no-color".into(),
+            ];
+            if settings.geoshield_enabled {
+                a.push("--geoshield".into());
+                a.push("--geoshield-port".into());
+                a.push(settings.geoshield_bridge_port.to_string());
+                let preset = settings.geoshield_preset.trim();
+                if !preset.is_empty() {
+                    a.push("--geoshield-preset".into());
+                    a.push(preset.into());
+                }
+                if !settings.geoshield_sync_tz {
+                    a.push("--geoshield-no-tz".into());
+                }
+                if !settings.geoshield_sync_locale {
+                    a.push("--geoshield-no-locale".into());
+                }
+                if !settings.geoshield_webrtc {
+                    a.push("--geoshield-no-webrtc".into());
+                }
+                if !settings.geoshield_block_ipv6 {
+                    a.push("--geoshield-no-ipv6-block".into());
+                }
+                if !settings.geoshield_kill_switch {
+                    a.push("--geoshield-no-kill-switch".into());
+                }
+            }
+            a
+        }
         CoreEngine::SingBox => vec!["run".into(), "-c".into(), cfg_path.into()],
         CoreEngine::Xray => vec!["run".into(), "-c".into(), cfg_path.into()],
     };
@@ -684,6 +712,7 @@ pub enum DiagnosticKind {
     Loss,
     All,
     Info,
+    GeoShieldCheck,
 }
 
 impl DiagnosticKind {
@@ -696,6 +725,7 @@ impl DiagnosticKind {
             Self::Loss => "Packet Loss",
             Self::All => "Full Diagnostics",
             Self::Info => "Profile Info",
+            Self::GeoShieldCheck => "GeoShield Leak Audit",
         }
     }
 }
@@ -755,6 +785,10 @@ pub async fn run_rcore_diagnostic(
             DiagnosticKind::Info => {
                 cmd.args(["info", "-c", &profile.raw, "--no-color"]);
                 8
+            }
+            DiagnosticKind::GeoShieldCheck => {
+                cmd.args(["geoshield", "check", "-c", &profile.raw, "--no-color"]);
+                20
             }
         };
         apply_no_window(&mut cmd);
@@ -958,7 +992,7 @@ fn summarize_diagnostic_output(
     text: &str,
     ok: bool,
 ) -> (Option<String>, Option<u32>) {
-    if kind == DiagnosticKind::Info {
+    if matches!(kind, DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck) {
         return (None, None);
     }
     if !ok {
@@ -1089,7 +1123,7 @@ fn summarize_diagnostic_output(
                 (Some("Fail".into()), None)
             }
         }
-        DiagnosticKind::Info => (None, None),
+        DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck => (None, None),
     }
 }
 

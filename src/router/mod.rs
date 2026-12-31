@@ -12,7 +12,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::common::{BoxPacketConn, BoxStream, TargetAddr};
 use crate::config::RouteConfig;
-use crate::outbound::Outbound;
+use crate::geoshield::GeoShieldPolicy;
+use crate::outbound::{block::BlockOutbound, Outbound};
 use crate::router::ruleset::RuleSet;
 
 #[derive(Debug, Clone, Copy)]
@@ -167,6 +168,8 @@ pub struct Router {
     rules: Vec<CompiledRule>,
     bypass_ips: Vec<IpAddr>,
     bypass_lan: bool,
+    geoshield: Arc<GeoShieldPolicy>,
+    block_outbound: Arc<dyn Outbound>,
 }
 
 impl Router {
@@ -214,12 +217,23 @@ impl Router {
             rules,
             bypass_ips,
             bypass_lan: cfg.bypass_lan,
+            geoshield: Arc::new(GeoShieldPolicy::default()),
+            block_outbound: Arc::new(BlockOutbound::new("geoshield-block".into())),
         })
+    }
+
+    pub fn with_geoshield(mut self, policy: Arc<GeoShieldPolicy>) -> Self {
+        self.geoshield = policy;
+        self
     }
 
     pub fn direct_outbound(&self) -> Option<(&str, Arc<dyn Outbound>)> {
         let tag = self.direct_tag.as_deref()?;
         Some((tag, self.outbounds.get(tag)?.clone()))
+    }
+
+    pub fn default_outbound(&self) -> Option<Arc<dyn Outbound>> {
+        self.outbounds.get(&self.default_tag).cloned()
     }
 
     pub fn select(&self, target: &TargetAddr) -> (&str, Arc<dyn Outbound>) {
@@ -246,6 +260,24 @@ impl Router {
             if self.bypass_ips.contains(&ip) {
                 return (dtag.as_str(), self.outbounds[dtag].clone());
             }
+        }
+        // 1b. GeoShield core-level Kill Switch: block all non-LAN, non-proxy-server traffic
+        //     while the tunnel is down (LAN & proxy server remain reachable for auto-reconnect).
+        if self.geoshield.is_kill_switch_engaged() {
+            if let (Some(ip), Some(dtag)) = (ip, &self.direct_tag) {
+                if is_private_or_local(ip) {
+                    return (dtag.as_str(), self.outbounds[dtag].clone());
+                }
+            }
+            return ("geoshield-killswitch", self.block_outbound.clone());
+        }
+        // 1c. GeoShield core-level WebRTC/STUN leak block (ports 3478, 3479, 5349, 19302-19309).
+        if self.geoshield.should_block_stun(port) {
+            return ("geoshield-webrtc", self.block_outbound.clone());
+        }
+        // 1d. GeoShield core-level global IPv6 leak block on IPv4-only exits.
+        if self.geoshield.should_block_ipv6(ip) {
+            return ("geoshield-ipv6", self.block_outbound.clone());
         }
         // 2. Explicit user rules in order (supports domain, IP/CIDR, ip_is_private, rule_set).
         for rule in &self.rules {

@@ -13,6 +13,15 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 src/
   main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/--tun/--socks/--http/--mixed/-L/--log-format/--log-file
   elevate.rs                 Cross-platform TUN elevation: Linux (sudo -> su root fallback) & Windows (hidden UAC `SW_HIDE` + named-pipe log/shutdown relay into parent cmd or GUI)
+  geoshield/                 100% pure-Rust built-in GeoShield privacy engine (zero external helpers):
+    mod.rs                   GeoShieldConfig, lock-free Router GeoShieldPolicy (WebRTC STUN block, IPv6 leak block, fail-closed Kill Switch), live runtime & CLI leak audit
+    geo_data.rs              Sorted CLDR 600 IANA->Windows TZ, 144 Windows TZ offsets, and 249 ISO 3166-1 GeoID/BCP-47 locale tables
+    presets.rs               59 built-in city presets & O(log n) lookup helpers
+    geoip.rs                 Pure-Rust Exit GeoIP + IPv6 detector routed directly through `rcore` Outbound + `rustls`
+    stun.rs                  Pure-Rust RFC 5389 UDP STUN reflexive-IP leak tester (`XOR-MAPPED-ADDRESS` + `MAPPED-ADDRESS`)
+    timezone.rs              Native OS timezone engine (Win32 `SetDynamicTimeZoneInformation`/`SeTimeZonePrivilege` + Linux atomic `/etc/localtime` symlink)
+    os_shield.rs             RAII + crash-recovery OS & browser privacy shield (Win32 Registry / Linux `/etc/*` WebRTC & Zero-ECS DoH policies, location sensor lockdown)
+    bridge.rs                Pure-Rust local HTTP bridge (`127.0.0.1:47821`) wire-compatible with GeoShield Browser Companion (MV3)
   log.rs                     Pure-Rust structured debug logger (trace|debug|info|warn|error|fatal|off, text/json, file sink, exact error chains & OS errno diagnostics)
   common/mod.rs              TargetAddr, BoxStream, PacketConn (UDP), dial_tcp/bind_udp (SO_BINDTODEVICE)
   config/
@@ -112,6 +121,7 @@ gui/                         Separate Cargo workspace package (`rcore-gui`, Iced
 - [x] Native Shadowsocks Classic AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) + Shadowsocks 2022 (`2022-blake3-*` + EIH) TCP & UDP outbound (`ss://` SIP002/legacy/2022 + `sing-box` JSON)
 - [x] Native userspace WireGuard outbound (pure-Rust Noise_IKpsk2 + `smoltcp` TCP/UDP + WARP `reserved` + `wg://`/`wireguard://` + `sing-box` outbound & 1.11+ `endpoints` JSON)
 - [x] Native Hysteria2 outbound (pure-Rust `quinn` QUIC + HTTP/3 `/auth` status `233` + Salamander BLAKE2b-256 obfs + TCP `0x401` + fragmented UDP datagrams + `hy2://`/`hysteria2://` + `sing-box` JSON)
+- [x] Built-in 100% pure-Rust GeoShield privacy suite (`--geoshield`, `rcore geoshield check|presets|restore`: auto exit GeoIP/59 city presets, native OS timezone/locale sync with RAII & crash recovery, browser WebRTC + Zero-ECS DoH policies, core Router STUN/IPv6 leak shield & fail-closed Kill Switch, and `127.0.0.1:47821` Browser Companion HTTP bridge)
 - [ ] VMess ChunkMasking + GlobalPadding
 - [ ] Speed test + bulk/subscription testing + JSON output
 - [x] Desktop GUI package (`rcore-gui` in Rust + Iced 0.14, Throne 1.4.1-faithful toolbar/table/menus/Traffic Graph, left/double/right-click + global `Ctrl+V` clipboard paste, full `rcore` diagnostics [`real-delay`/`ws`/`tcping`/`ping`/`loss`/`all`/`info`], GitHub Releases core auto-downloader + native `Browse...`, System TUN + selectable HTTP/SOCKS5/Both System Proxy, selectable `rcore` [recommended] / `sing-box` / `xray` cores)

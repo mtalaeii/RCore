@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub use share_link::ProxyLink;
 pub use singbox::{parse_json_config, to_singbox_json_pretty};
 pub use subscription::{fetch_subscription, is_subscription_url, SubscriptionOptions};
+use crate::geoshield::GeoShieldConfig;
 use crate::log::LogConfig;
 use crate::router::ruleset::RuleSetConfig;
 use crate::transport::{SecurityConfig, TransportConfig};
@@ -38,6 +39,8 @@ pub struct CoreConfig {
     pub outbounds: Vec<OutboundConfig>,
     #[serde(default)]
     pub route: RouteConfig,
+    #[serde(default)]
+    pub geoshield: GeoShieldConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,6 +336,7 @@ impl CoreConfig {
                 OutboundConfig::Block { tag: "block".into() },
             ],
             route: RouteConfig::default(),
+            geoshield: GeoShieldConfig::default(),
         })
     }
 }

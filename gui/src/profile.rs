@@ -250,6 +250,29 @@ pub struct GuiSettings {
     pub theme: AppTheme,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f32,
+    #[serde(default)]
+    pub geoshield_enabled: bool,
+    #[serde(default)]
+    pub geoshield_preset: String,
+    #[serde(default = "default_true")]
+    pub geoshield_sync_tz: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_sync_locale: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_webrtc: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_block_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub geoshield_kill_switch: bool,
+    #[serde(default = "default_geoshield_port")]
+    pub geoshield_bridge_port: u16,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_geoshield_port() -> u16 {
+    47821
 }
 
 fn default_socks_port() -> u16 {
@@ -305,6 +328,14 @@ impl Default for GuiSettings {
             ws_url: default_ws_url(),
             theme: AppTheme::TokyoNight,
             window_opacity: default_window_opacity(),
+            geoshield_enabled: false,
+            geoshield_preset: String::new(),
+            geoshield_sync_tz: true,
+            geoshield_sync_locale: true,
+            geoshield_webrtc: true,
+            geoshield_block_ipv6: true,
+            geoshield_kill_switch: true,
+            geoshield_bridge_port: default_geoshield_port(),
         }
     }
 }

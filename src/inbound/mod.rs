@@ -14,6 +14,7 @@ use anyhow::{bail, Result};
 use tokio::sync::watch;
 
 use crate::config::{CoreConfig, InboundConfig};
+use crate::geoshield::{GeoShieldPolicy, GeoShieldRuntime};
 use crate::log::{emit_diagnostic, format_error_chain, Diagnostic, LogLevel};
 use crate::outbound;
 use crate::router::{ruleset, Router};
@@ -33,9 +34,10 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         cfg.route.rule_sets.len(),
     );
 
-    // If a previous `rcore --tun` crashed or got SIGKILLed, restore /etc/resolv.conf
-    // BEFORE attempting to resolve proxy server hostnames!
+    // If a previous `rcore --tun` or `--geoshield` crashed or got SIGKILLed,
+    // restore `/etc/resolv.conf` and GeoShield OS state BEFORE booting!
     tun::dns::recover_stale_resolv_conf();
+    crate::geoshield::os_shield::recover_stale_geoshield();
 
     let has_tun_auto_route = cfg.inbounds.iter().any(|i| {
         matches!(
@@ -204,13 +206,19 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         }
     }
 
-    let router = Arc::new(Router::new(
-        &cfg.route,
-        outbounds,
-        loaded_rule_sets,
-        bypass_ips.clone(),
-        direct_tag,
-    )?);
+    let geoshield_cfg = cfg.geoshield.clone();
+    let geoshield_policy = Arc::new(GeoShieldPolicy::from_config(&geoshield_cfg));
+
+    let router = Arc::new(
+        Router::new(
+            &cfg.route,
+            outbounds,
+            loaded_rule_sets,
+            bypass_ips.clone(),
+            direct_tag,
+        )?
+        .with_geoshield(geoshield_policy.clone()),
+    );
 
     let sysproxy_target = sysproxy::SystemProxyTarget::from_inbounds(&cfg.inbounds);
 
@@ -296,11 +304,29 @@ pub async fn run_core(cfg: CoreConfig) -> Result<()> {
         None
     };
 
+    let geoshield_runtime = if geoshield_cfg.enabled {
+        let proxy_ob = router.default_outbound();
+        Some(
+            GeoShieldRuntime::start(
+                geoshield_cfg,
+                proxy_ob,
+                geoshield_policy,
+                sd_rx.clone(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
     log_info!("core", "rcore running — press Ctrl-C to stop");
     wait_shutdown_signal().await;
     drop(_sysproxy_guard);
     log_info!("core", "shutdown signal received, stopping inbounds...");
     let _ = sd_tx.send(true);
+    if let Some(gs) = geoshield_runtime {
+        gs.shutdown().await;
+    }
     for h in handles {
         let _ = h.await;
     }

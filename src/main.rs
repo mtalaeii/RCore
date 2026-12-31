@@ -1,6 +1,7 @@
 mod common;
 mod config;
 mod elevate;
+mod geoshield;
 mod inbound;
 mod log;
 mod net;
@@ -91,6 +92,38 @@ struct Cli {
     /// Automatically configure OS System Proxy (Windows WinINet / Linux GNOME & KDE Plasma) while running [run/gen-config]
     #[arg(long = "system-proxy", global = true)]
     system_proxy: bool,
+
+    /// Enable built-in pure-Rust GeoShield privacy suite (timezone/locale sync, WebRTC/STUN & IPv6 leak shield, Zero-ECS browser DoH, fail-closed Kill Switch, and Browser Companion bridge) [run]
+    #[arg(long = "geoshield", global = true)]
+    geoshield: bool,
+
+    /// Pin GeoShield to a city preset ID (e.g. `de-fra`, `us-nyc`, `ch-zrh`) instead of auto exit GeoIP [run]
+    #[arg(long = "geoshield-preset", value_name = "ID", global = true)]
+    geoshield_preset: Option<String>,
+
+    /// GeoShield local Browser Companion HTTP bridge port (default 47821; 0 disables bridge) [run]
+    #[arg(long = "geoshield-port", default_value_t = geoshield::DEFAULT_BRIDGE_PORT, global = true)]
+    geoshield_port: u16,
+
+    /// Disable OS timezone sync when --geoshield is active [run]
+    #[arg(long = "geoshield-no-tz", global = true)]
+    geoshield_no_tz: bool,
+
+    /// Disable OS locale/region sync when --geoshield is active [run]
+    #[arg(long = "geoshield-no-locale", global = true)]
+    geoshield_no_locale: bool,
+
+    /// Disable WebRTC policy & STUN port blocking when --geoshield is active [run]
+    #[arg(long = "geoshield-no-webrtc", global = true)]
+    geoshield_no_webrtc: bool,
+
+    /// Disable global IPv6 leak blocking when --geoshield is active [run]
+    #[arg(long = "geoshield-no-ipv6-block", global = true)]
+    geoshield_no_ipv6_block: bool,
+
+    /// Disable fail-closed Kill Switch when --geoshield is active [run]
+    #[arg(long = "geoshield-no-kill-switch", global = true)]
+    geoshield_no_kill_switch: bool,
 
     /// Subscription HTTP header or User-Agent preset: `xray` (default), `sing-box`, custom User-Agent, or `Name: Value` (repeatable)
     #[arg(
@@ -224,6 +257,21 @@ Examples:
         #[arg(long, default_value = websocket::DEFAULT_URL)]
         ws_url: String,
     },
+    /// Built-in pure-Rust GeoShield privacy audit, city presets, and crash-snapshot restore
+    Geoshield {
+        #[command(subcommand)]
+        action: GeoShieldCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum GeoShieldCmd {
+    /// Run a full privacy & leak audit (exit GeoIP, IPv6, UDP STUN leak test, system timezone, browser policies)
+    Check,
+    /// List all 59 built-in GeoShield city presets
+    Presets,
+    /// Restore original OS timezone, locale, location sensors & browser policies from any saved snapshot
+    Restore,
 }
 
 fn first_link_in_text(text: &str) -> Option<String> {
@@ -604,6 +652,17 @@ async fn run_main() -> Result<()> {
             )
             .await?;
             apply_system_proxy_flag(&mut core_cfg, cli.system_proxy);
+            if cli.geoshield {
+                core_cfg.geoshield.enabled = true;
+                core_cfg.geoshield.preset = cli.geoshield_preset.filter(|s| !s.trim().is_empty());
+                core_cfg.geoshield.bridge_port = cli.geoshield_port;
+                core_cfg.geoshield.bridge_enabled = cli.geoshield_port > 0;
+                core_cfg.geoshield.sync_timezone = !cli.geoshield_no_tz;
+                core_cfg.geoshield.sync_locale = !cli.geoshield_no_locale;
+                core_cfg.geoshield.webrtc_protection = !cli.geoshield_no_webrtc;
+                core_cfg.geoshield.block_ipv6_leak = !cli.geoshield_no_ipv6_block;
+                core_cfg.geoshield.kill_switch = !cli.geoshield_no_kill_switch;
+            }
             // CLI log flags override JSON config log settings when explicitly provided.
             if let Some(ref lvl) = cli.log_level {
                 core_cfg.log.level = LogLevel::parse(lvl)?;
@@ -687,6 +746,36 @@ async fn run_main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Geoshield { action } => {
+            match action {
+                GeoShieldCmd::Presets => {
+                    geoshield::print_presets();
+                }
+                GeoShieldCmd::Restore => {
+                    if geoshield::os_shield::recover_stale_geoshield() {
+                        println!("GeoShield: restored original OS timezone, locale, and browser policies.");
+                    } else {
+                        println!("GeoShield: no active snapshot found (OS settings are already clean).");
+                    }
+                }
+                GeoShieldCmd::Check => {
+                    let outbound = if cli.config.is_some() {
+                        let link = load_proxy_link(cli.config, &sub_opts).await?;
+                        let ctx = Ctx::new(
+                            link,
+                            Duration::from_secs_f64(cli.timeout),
+                            Duration::from_secs_f64(cli.interval),
+                        )
+                        .await?;
+                        Some(ctx.outbound)
+                    } else {
+                        None
+                    };
+                    geoshield::run_leak_check(outbound).await;
+                }
+            }
+            Ok(())
+        }
         cmd => {
             let link = load_proxy_link(cli.config, &sub_opts).await?;
             let ctx = Ctx::new(
@@ -767,7 +856,9 @@ async fn run_main() -> Result<()> {
                     let verdict = if real.received() > 0 { "WORKING" } else { "NOT WORKING" };
                     println!("  Proxy status   {verdict}");
                 }
-                Cmd::Run | Cmd::GenConfig | Cmd::Sub | Cmd::Info => unreachable!(),
+                Cmd::Run | Cmd::GenConfig | Cmd::Sub | Cmd::Info | Cmd::Geoshield { .. } => {
+                    unreachable!()
+                }
             }
             Ok(())
         }

@@ -122,6 +122,7 @@ enum Modal {
     BasicSettings,
     RoutingSettings,
     TunSettings,
+    GeoShieldSettings,
     GroupsManager,
     NewProfile,
     QrCode,
@@ -174,6 +175,7 @@ struct App {
     edit_sub_header: String,
     socks_port_input: String,
     http_port_input: String,
+    geoshield_port_input: String,
     log_filter: LogFilter,
     log_snapshot: Vec<LogEntry>,
     log_editor: text_editor::Content,
@@ -294,6 +296,14 @@ enum Message {
     RoutingModeSelected(RoutingMode),
     ToggleTun(bool),
     ToggleSystemProxy(bool),
+    ToggleGeoShield(bool),
+    GeoShieldPresetChanged(String),
+    GeoShieldPortChanged(String),
+    ToggleGeoShieldTz(bool),
+    ToggleGeoShieldLocale(bool),
+    ToggleGeoShieldWebRtc(bool),
+    ToggleGeoShieldIpv6(bool),
+    ToggleGeoShieldKillSwitch(bool),
     SystemProxyModeSelected(SystemProxyMode),
     SocksPortChanged(String),
     HttpPortChanged(String),
@@ -378,6 +388,7 @@ impl App {
 
         let socks_port_input = state.settings.socks_port.to_string();
         let http_port_input = state.settings.http_port.to_string();
+        let geoshield_port_input = state.settings.geoshield_bridge_port.to_string();
         let active_modal = if state.settings.setup_completed {
             None
         } else {
@@ -452,6 +463,7 @@ impl App {
             edit_sub_header: String::new(),
             socks_port_input,
             http_port_input,
+            geoshield_port_input,
             log_filter: LogFilter::All,
             log_snapshot: initial_logs,
             log_editor: text_editor::Content::with_text(&initial_log_text),
@@ -1951,7 +1963,7 @@ impl App {
                 self.diag_busy = false;
                 self.set_diag_output(out.clone());
                 if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == id) {
-                    if kind != DiagnosticKind::Info {
+                    if !matches!(kind, DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck) {
                         p.latency_ms = ms;
                     }
                     if let Some(b) = badge.clone() {
@@ -1959,7 +1971,9 @@ impl App {
                     }
                 }
                 self.runtime.push_log(
-                    if ms.is_some() || kind == DiagnosticKind::Info {
+                    if ms.is_some()
+                        || matches!(kind, DiagnosticKind::Info | DiagnosticKind::GeoShieldCheck)
+                    {
                         LogLevelTag::Info
                     } else {
                         LogLevelTag::Warn
@@ -2171,6 +2185,58 @@ impl App {
                 if self.runtime.is_running() {
                     return self.start_selected();
                 }
+                Task::none()
+            }
+            Message::ToggleGeoShield(enabled) => {
+                self.state.settings.geoshield_enabled = enabled;
+                self.save_state();
+                if enabled && self.state.settings.core != CoreEngine::Rcore {
+                    self.runtime.push_log(
+                        LogLevelTag::Warn,
+                        "[geoshield] Built-in GeoShield requires the `rcore` core engine (switch Core to rcore in Core Manager)",
+                    );
+                }
+                if self.runtime.is_running() {
+                    return self.start_selected();
+                }
+                Task::none()
+            }
+            Message::GeoShieldPresetChanged(v) => {
+                self.state.settings.geoshield_preset = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::GeoShieldPortChanged(v) => {
+                self.geoshield_port_input = v.clone();
+                if let Ok(p) = v.trim().parse::<u16>() {
+                    self.state.settings.geoshield_bridge_port = p;
+                    self.save_state();
+                }
+                Task::none()
+            }
+            Message::ToggleGeoShieldTz(v) => {
+                self.state.settings.geoshield_sync_tz = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldLocale(v) => {
+                self.state.settings.geoshield_sync_locale = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldWebRtc(v) => {
+                self.state.settings.geoshield_webrtc = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldIpv6(v) => {
+                self.state.settings.geoshield_block_ipv6 = v;
+                self.save_state();
+                Task::none()
+            }
+            Message::ToggleGeoShieldKillSwitch(v) => {
+                self.state.settings.geoshield_kill_switch = v;
+                self.save_state();
                 Task::none()
             }
             Message::ToggleSystemProxy(enabled) => {
@@ -2654,11 +2720,20 @@ impl App {
         .on_press(Message::ToggleConnect);
 
         let sys_toggles = column![
-            checkbox(self.state.settings.system_tun)
-                .label("Tun Mode")
-                .on_toggle(Message::ToggleTun)
-                .size(15)
-                .text_size(12),
+            row![
+                checkbox(self.state.settings.system_tun)
+                    .label("Tun Mode")
+                    .on_toggle(Message::ToggleTun)
+                    .size(15)
+                    .text_size(12),
+                checkbox(self.state.settings.geoshield_enabled)
+                    .label("GeoShield")
+                    .on_toggle(Message::ToggleGeoShield)
+                    .size(15)
+                    .text_size(12),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
             row![
                 checkbox(self.state.settings.system_proxy)
                     .label("System Proxy")
@@ -4011,6 +4086,7 @@ impl App {
                 Self::menu_row_btn("Core Manager (rcore / sing-box / xray)", "", Message::OpenModal(Modal::CoreManager), false),
                 Self::menu_row_btn("Routing Settings", "", Message::OpenModal(Modal::RoutingSettings), false),
                 Self::menu_row_btn("TUN & System Proxy Settings", "", Message::OpenModal(Modal::TunSettings), false),
+                Self::menu_row_btn("GeoShield Privacy Shield", "", Message::OpenModal(Modal::GeoShieldSettings), false),
             ]
             .spacing(2)
             .into(),
@@ -4076,6 +4152,7 @@ impl App {
                 Self::menu_row_btn("Inspect Profile Info", "", Message::RunDiagnosticCurrent(DiagnosticKind::Info), false),
                 rule::horizontal(1),
                 Self::menu_row_btn("Check Exit IP & Unlocks (Active)", "", Message::CheckExitAndUnlocks, false),
+                Self::menu_row_btn("GeoShield Leak Audit (Current)", "", Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck), false),
                 Self::menu_row_btn("Speed Test (Active Proxy)", "", Message::RunSpeedTest, false),
                 rule::horizontal(1),
                 Self::menu_row_btn("Show / Export QR Code", "", Message::ShowSelectedQr, false),
@@ -4296,6 +4373,7 @@ impl App {
             Modal::BasicSettings => self.view_basic_settings_modal(),
             Modal::RoutingSettings => self.view_routing_modal(),
             Modal::TunSettings => self.view_tun_modal(),
+            Modal::GeoShieldSettings => self.view_geoshield_modal(),
             Modal::GroupsManager => self.view_groups_modal(),
             Modal::NewProfile => self.view_new_profile_modal(),
             Modal::QrCode => self.view_qr_modal(),
@@ -4673,6 +4751,82 @@ impl App {
             ],
         ]
         .spacing(12)
+        .into()
+    }
+
+    fn view_geoshield_modal(&self) -> Element<'_, Message> {
+        column![
+            row![
+                text("GeoShield Privacy Shield (Built into rcore)").size(16),
+                space::horizontal(),
+                button(text("×").size(14))
+                    .padding([2, 8])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::CloseModal),
+            ],
+            rule::horizontal(1),
+            checkbox(self.state.settings.geoshield_enabled)
+                .label("Enable pure-Rust GeoShield when running rcore")
+                .on_toggle(Message::ToggleGeoShield)
+                .text_size(12),
+            row![
+                text("Location Preset:").width(Length::Fixed(135.0)).size(12),
+                text_input(
+                    "Blank = Auto Exit GeoIP (or de-fra, us-nyc, ch-zrh, gb-lon, nl-ams, jp-tyo...)",
+                    &self.state.settings.geoshield_preset
+                )
+                .on_input(Message::GeoShieldPresetChanged)
+                .size(12),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            row![
+                text("Bridge Port:").width(Length::Fixed(135.0)).size(12),
+                text_input("47821", &self.geoshield_port_input)
+                    .on_input(Message::GeoShieldPortChanged)
+                    .width(Length::Fixed(100.0))
+                    .size(12),
+                text("(Browser Companion HTTP API on 127.0.0.1; 0 disables)")
+                    .size(11)
+                    .color(Color::from_rgb(0.60, 0.66, 0.73)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            checkbox(self.state.settings.geoshield_sync_tz)
+                .label("Sync OS Timezone to exit location (600 CLDR zones, auto-restored on stop)")
+                .on_toggle(Message::ToggleGeoShieldTz)
+                .text_size(12),
+            checkbox(self.state.settings.geoshield_sync_locale)
+                .label("Sync OS Region / Locale & lock down OS location sensors")
+                .on_toggle(Message::ToggleGeoShieldLocale)
+                .text_size(12),
+            checkbox(self.state.settings.geoshield_webrtc)
+                .label("WebRTC & Zero-ECS DoH shield (browser managed policies + core STUN port block)")
+                .on_toggle(Message::ToggleGeoShieldWebRtc)
+                .text_size(12),
+            checkbox(self.state.settings.geoshield_block_ipv6)
+                .label("Block global IPv6 leaks when exit proxy is IPv4-only")
+                .on_toggle(Message::ToggleGeoShieldIpv6)
+                .text_size(12),
+            checkbox(self.state.settings.geoshield_kill_switch)
+                .label("Fail-closed Kill Switch (block non-LAN traffic if proxy drops; allows reconnect)")
+                .on_toggle(Message::ToggleGeoShieldKillSwitch)
+                .text_size(12),
+            row![
+                button(text("Run Leak Audit").size(12))
+                    .padding([6, 12])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::RunDiagnosticCurrent(DiagnosticKind::GeoShieldCheck)),
+                space::horizontal(),
+                button(text("Done").size(12))
+                    .padding([6, 16])
+                    .style(|t, s| theme::action_pill(t, s, true))
+                    .on_press(Message::CloseModal),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10)
         .into()
     }
 
