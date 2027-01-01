@@ -415,8 +415,9 @@ impl LocalStream {
 
     fn push_rx_chunk(&mut self, offset: u64, data: Vec<u8>, fin: bool) -> (Vec<Vec<u8>>, bool) {
         let mut ready = Vec::new();
+        let data_len = data.len() as u64;
         if !data.is_empty() {
-            let end = offset.saturating_add(data.len() as u64);
+            let end = offset.saturating_add(data_len);
             if end > self.rx_next_off {
                 if offset <= self.rx_next_off {
                     let skip = (self.rx_next_off - offset) as usize;
@@ -429,7 +430,7 @@ impl LocalStream {
             }
         }
         if fin {
-            let fin_end = offset.saturating_add(data.len() as u64);
+            let fin_end = offset.saturating_add(data_len);
             self.rx_fin_off = Some(fin_end);
         }
         // Drain contiguous OOO segments
