@@ -8,7 +8,7 @@ Read `PROJECT.md` at the start of a task for the current module map and roadmap.
 
 ## Build & Workflow Preferences
 - **Do NOT run local builds (`cargo build`, `cargo check`, `cargo test`) unless the user explicitly asks.** GitHub Actions (`.github/workflows/ci.yml`) automatically runs tests and builds release binaries for Linux `x86_64`, Linux `aarch64` (static musl), and Windows `x86_64` (MSVC with `windows/rcore.manifest` + `windows/rcore.rc`).
-- **Auto-commit locally after changes (do not push)**: Once edits are verified, stage intended files (checking `git status` / public hygiene first) and create a local `git commit` automatically so the user can just run `git push`.
+- **Auto-commit EVERY change locally (do not push)**: Before finishing any task that edits files, run `git status`, verify public hygiene, and stage **all** modified/new project files (including `Cargo.lock`, `Cargo.toml`, `server/`, `gui/`, `src/`, docs, and CI files — never leaving tracked changes uncommitted, while still excluding secrets/personal files/logs/gitignored artifacts). Create a clean local `git commit` and re-check `git status` to confirm no tracked changes remain dirty. Only push if explicitly asked.
 - **Explicitly state which binaries to replace at the end of every response**: Whenever code changes are made, always end the reply with a clear binary-update note telling the user whether they need to replace **`rcore` core**, **`rcore-gui`**, or **BOTH `rcore` core and `rcore-gui`** after CI finishes (and explicitly call out **"Replace `rcore` core"** anytime `src/` or root `Cargo.toml` changed).
 - Keep changes clean, carefully type-checked by inspection when local builds are disabled, and update `PROJECT.md` / `README.md` when adding features.
 
