@@ -181,6 +181,18 @@ pub struct RealitySettings {
     pub short_ids: Vec<String>,
     #[serde(default = "default_max_time_diff")]
     pub max_time_diff_ms: u64,
+    #[serde(default = "default_fingerprint")]
+    pub fingerprint: String,
+    #[serde(default = "default_spider_x")]
+    pub spider_x: String,
+}
+
+fn default_fingerprint() -> String {
+    "chrome".to_string()
+}
+
+fn default_spider_x() -> String {
+    "/".to_string()
 }
 
 fn default_reality_dest() -> String {
@@ -204,6 +216,8 @@ impl Default for RealitySettings {
             public_key: String::new(),
             short_ids: Vec::new(),
             max_time_diff_ms: default_max_time_diff(),
+            fingerprint: default_fingerprint(),
+            spider_x: default_spider_x(),
         }
     }
 }
@@ -293,6 +307,18 @@ pub struct InboundConfig {
     /// Per-config speed limit in KB/s (1024 B/s, 0 = unlimited). Applied on top of user speed limit.
     #[serde(default)]
     pub speed_limit_kbps: u64,
+    /// Inbound-level total traffic cap in bytes (3x-ui style Total Flow GB; 0 = unlimited).
+    #[serde(default)]
+    pub total_quota_bytes: u64,
+    /// Persisted inbound upload bytes.
+    #[serde(default)]
+    pub up_bytes: u64,
+    /// Persisted inbound download bytes.
+    #[serde(default)]
+    pub down_bytes: u64,
+    /// Inbound-level expiration Unix timestamp in seconds (0 = never).
+    #[serde(default)]
+    pub expires_at: u64,
     #[serde(default)]
     pub remark: String,
 }

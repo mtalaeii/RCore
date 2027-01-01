@@ -57,8 +57,13 @@ pub fn build_share_link(
                     }
                 }
                 Security::Reality => {
+                    let fp = if inb.reality.fingerprint.trim().is_empty() {
+                        "chrome"
+                    } else {
+                        inb.reality.fingerprint.trim()
+                    };
                     params.push(("security".into(), "reality".into()));
-                    params.push(("fp".into(), "chrome".into()));
+                    params.push(("fp".into(), fp.into()));
                     if !inb.reality.public_key.is_empty() {
                         params.push(("pbk".into(), inb.reality.public_key.clone()));
                     }
@@ -71,6 +76,9 @@ pub fn build_share_link(
                         if !sni.is_empty() {
                             params.push(("sni".into(), sni.clone()));
                         }
+                    }
+                    if !inb.reality.spider_x.is_empty() {
+                        params.push(("spx".into(), inb.reality.spider_x.clone()));
                     }
                     if !inb.flow.is_empty() && inb.transport == Transport::Tcp {
                         params.push(("flow".into(), inb.flow.clone()));
@@ -357,10 +365,15 @@ pub fn build_singbox_subscription(
                     });
                 }
                 Security::Reality => {
+                    let fp = if inb.reality.fingerprint.trim().is_empty() {
+                        "chrome"
+                    } else {
+                        inb.reality.fingerprint.trim()
+                    };
                     obj["tls"] = json!({
                         "enabled": true,
                         "server_name": inb.reality.server_names.first().cloned().unwrap_or_else(|| "www.microsoft.com".into()),
-                        "utls": { "enabled": true, "fingerprint": "chrome" },
+                        "utls": { "enabled": true, "fingerprint": fp },
                         "reality": {
                             "enabled": true,
                             "public_key": inb.reality.public_key,
@@ -463,8 +476,13 @@ pub fn build_clash_subscription(
                         .first()
                         .map(|s| s.as_str())
                         .unwrap_or("");
+                    let fp = if inb.reality.fingerprint.trim().is_empty() {
+                        "chrome"
+                    } else {
+                        inb.reality.fingerprint.trim()
+                    };
                     proxies.push_str(&format!(
-                        "    tls: true\n    servername: {sni}\n    client-fingerprint: chrome\n    reality-opts:\n      public-key: {}\n      short-id: {sid}\n",
+                        "    tls: true\n    servername: {sni}\n    client-fingerprint: {fp}\n    reality-opts:\n      public-key: {}\n      short-id: {sid}\n",
                         inb.reality.public_key
                     ));
                 } else if inb.security == Security::Tls {

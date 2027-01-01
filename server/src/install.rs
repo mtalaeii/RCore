@@ -124,11 +124,27 @@ pub fn cmd_install(
 
         let _ = Command::new("systemctl").arg("daemon-reload").status();
         let _ = Command::new("systemctl")
-            .args(["enable", "--now", "rcore-server"])
+            .args(["reset-failed", "rcore-server"])
             .status();
         let _ = Command::new("systemctl")
+            .args(["enable", "rcore-server"])
+            .status();
+        let restart_status = Command::new("systemctl")
             .args(["restart", "rcore-server"])
             .status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let active_out = Command::new("systemctl")
+            .args(["is-active", "rcore-server"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        if restart_status.map(|s| !s.success()).unwrap_or(true) || active_out != "active" {
+            eprintln!("[install] warning: rcore-server service state is '{active_out}':");
+            let _ = Command::new("systemctl")
+                .args(["status", "rcore-server", "--no-pager", "-n", "15"])
+                .status();
+        }
 
         let snap = store.snapshot();
         let host_disp = if !snap.panel.public_host.is_empty() {
@@ -225,16 +241,13 @@ pub fn cmd_reset_admin(
     username: Option<String>,
     password: Option<String>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let unit_exists = Path::new(SERVICE_PATH).exists();
+
     // Stop running systemd service BEFORE mutating state.json so the running daemon's
     // periodic flush or shutdown hook cannot overwrite our new password with stale RAM state.
     #[cfg(target_os = "linux")]
-    let was_running = Command::new("systemctl")
-        .args(["is-active", "--quiet", "rcore-server"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    #[cfg(target_os = "linux")]
-    if was_running {
+    if unit_exists {
         let _ = Command::new("systemctl")
             .args(["stop", "rcore-server"])
             .status();
@@ -244,7 +257,7 @@ pub fn cmd_reset_admin(
     let new_pass = password.unwrap_or_else(|| generate_random_alnum(16));
     let salt = generate_random_hex(16);
     let hash = hash_password(&new_pass, &salt);
-    let (final_user, port, base) = store.mutate(|s| {
+    let (final_user, port, base, pub_host) = store.mutate(|s| {
         let old_user = s.panel.username.clone();
         if let Some(u) = username {
             if !u.trim().is_empty() {
@@ -256,19 +269,50 @@ pub fn cmd_reset_admin(
         // Rotate signing secret to invalidate any old session tokens
         s.panel.jwt_secret = generate_random_hex(32);
         sync_root_admin(&mut s.admins, &old_user, &s.panel.username, &salt, &hash);
-        (s.panel.username.clone(), s.panel.port, s.panel.base_path.clone())
+        (
+            s.panel.username.clone(),
+            s.panel.port,
+            s.panel.base_path.clone(),
+            s.panel.public_host.clone(),
+        )
     })?;
 
     #[cfg(target_os = "linux")]
-    if was_running {
+    let mut svc_state = "not-installed".to_string();
+    #[cfg(target_os = "linux")]
+    if unit_exists {
         let _ = Command::new("systemctl")
-            .args(["start", "rcore-server"])
+            .args(["reset-failed", "rcore-server"])
             .status();
+        let restart_res = Command::new("systemctl")
+            .args(["restart", "rcore-server"])
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        svc_state = Command::new("systemctl")
+            .args(["is-active", "rcore-server"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "inactive".to_string());
+        if restart_res.map(|s| !s.success()).unwrap_or(true) || svc_state != "active" {
+            eprintln!("[reset-admin] failed to restart rcore-server (state: {svc_state}):");
+            let _ = Command::new("systemctl")
+                .args(["status", "rcore-server", "--no-pager", "-n", "15"])
+                .status();
+        }
     }
 
-    println!("Admin credentials updated (and rcore-server service reloaded if active):");
-    println!("  Panel Path : :{port}{base}");
+    let host_disp = if pub_host.is_empty() {
+        "<YOUR_SERVER_IP>".to_string()
+    } else {
+        pub_host
+    };
+    println!("Admin credentials updated:");
+    println!("  Panel URL  : http://{host_disp}:{port}{base}");
     println!("  Username   : {final_user}");
     println!("  Password   : {new_pass}");
+    #[cfg(target_os = "linux")]
+    println!("  Service    : {svc_state}");
     Ok(())
 }

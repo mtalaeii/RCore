@@ -218,6 +218,9 @@ pub struct AdmissionRequest {
     pub inbound_max_total_ips: u32,
     pub inbound_ip_policy: IpPolicy,
     pub inbound_speed_limit_kbps: u64,
+    pub inbound_total_quota_bytes: u64,
+    pub inbound_persisted_bytes: u64,
+    pub inbound_expires_at: u64,
     pub enforce_nat_devices: bool,
     pub ip_ttl_secs: u64,
 }
@@ -398,6 +401,26 @@ impl RuntimeLimiter {
             let reason = format!("user '{}' exceeded traffic quota", u.username);
             self.record_block(&req, reason.clone());
             bail!(reason);
+        }
+
+        // Inbound-level expiration & total traffic quota (3x-ui style)
+        if req.inbound_expires_at > 0 && now >= req.inbound_expires_at {
+            let reason = format!("inbound '{}' has expired", req.inbound_tag);
+            self.record_block(&req, reason.clone());
+            bail!(reason);
+        }
+        if req.inbound_total_quota_bytes > 0 {
+            let (iup, idn, _) = self.inbound_stats(&req.inbound_tag);
+            if req
+                .inbound_persisted_bytes
+                .saturating_add(iup)
+                .saturating_add(idn)
+                >= req.inbound_total_quota_bytes
+            {
+                let reason = format!("inbound '{}' exceeded total traffic quota", req.inbound_tag);
+                self.record_block(&req, reason.clone());
+                bail!(reason);
+            }
         }
 
         let ttl = Duration::from_secs(req.ip_ttl_secs.max(10));
@@ -817,7 +840,15 @@ impl RuntimeLimiter {
                 deltas.push((entry.key().clone(), up, dn));
             }
         }
-        if deltas.is_empty() {
+        let mut inb_deltas: Vec<(String, u64, u64)> = Vec::new();
+        for entry in self.inbound_counters.iter() {
+            let up = entry.up_bytes.swap(0, Ordering::Relaxed);
+            let dn = entry.down_bytes.swap(0, Ordering::Relaxed);
+            if up > 0 || dn > 0 {
+                inb_deltas.push((entry.key().clone(), up, dn));
+            }
+        }
+        if deltas.is_empty() && inb_deltas.is_empty() {
             return;
         }
         let _ = store.mutate(|state| {
@@ -825,6 +856,12 @@ impl RuntimeLimiter {
                 if let Some(u) = state.users.iter_mut().find(|u| u.id == uid) {
                     u.up_bytes = u.up_bytes.saturating_add(up);
                     u.down_bytes = u.down_bytes.saturating_add(dn);
+                }
+            }
+            for (tag, up, dn) in inb_deltas {
+                if let Some(i) = state.inbounds.iter_mut().find(|i| i.tag == tag) {
+                    i.up_bytes = i.up_bytes.saturating_add(up);
+                    i.down_bytes = i.down_bytes.saturating_add(dn);
                 }
             }
         });
@@ -923,6 +960,9 @@ mod tests {
                 inbound_max_total_ips: 0,
                 inbound_ip_policy: IpPolicy::Reject,
                 inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
                 enforce_nat_devices: false,
                 ip_ttl_secs: 60,
             })
@@ -969,6 +1009,9 @@ mod tests {
                 inbound_max_total_ips: 0,
                 inbound_ip_policy: IpPolicy::Reject,
                 inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
                 enforce_nat_devices: true,
                 ip_ttl_secs: 60,
             })

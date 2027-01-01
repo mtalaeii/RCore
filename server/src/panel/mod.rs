@@ -105,12 +105,14 @@ pub async fn run_panel_server(ctx: Arc<ServerContext>, engine: Arc<ServerEngine>
         .route("/login", post(api_login))
         .route("/me", get(api_me))
         .route("/stats", get(api_stats))
-        // Inbounds
+        // Inbounds (3x-ui style with nested clients & traffic reset)
         .route("/inbounds", get(api_list_inbounds).post(api_create_inbound))
         .route(
             "/inbounds/:id",
             put(api_update_inbound).delete(api_delete_inbound),
         )
+        .route("/inbounds/:id/reset", post(api_reset_inbound_traffic))
+        .route("/inbounds/:id/clients", post(api_add_inbound_client))
         // Users
         .route("/users", get(api_list_users).post(api_create_user))
         .route("/users/bulk", post(api_bulk_create_users))
@@ -488,7 +490,13 @@ async fn api_list_inbounds(State(st): State<PanelState>, headers: HeaderMap) -> 
     if let Err(e) = require_auth(&st, &headers) {
         return e;
     }
+    let req_host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let now = now_secs();
     let list: Vec<Value> = st.ctx.store.read(|s| {
+        let pub_host = sub::resolve_public_host(s, req_host);
         let mut port_counts: HashMap<u16, usize> = HashMap::new();
         for i in &s.inbounds {
             if i.enabled && i.protocol != Protocol::Hysteria2 {
@@ -499,16 +507,79 @@ async fn api_list_inbounds(State(st): State<PanelState>, headers: HeaderMap) -> 
             .iter()
             .map(|i| {
                 let (up, dn, conns) = st.ctx.limiter.inbound_stats(&i.tag);
+                let clients: Vec<Value> = s
+                    .users
+                    .iter()
+                    .filter(|u| u.is_inbound_allowed(&i.tag))
+                    .map(|u| {
+                        let live = st.ctx.limiter.user_live_snapshot(&u.id);
+                        let link = sub::build_share_link(i, u, &u.uuid, &pub_host)
+                            .unwrap_or_default();
+                        json!({
+                            "id": u.id,
+                            "username": u.username,
+                            "enabled": u.enabled,
+                            "uuid": u.uuid,
+                            "password": u.password,
+                            "sub_token": u.sub_token,
+                            "quota_bytes": u.quota_bytes,
+                            "total_up_bytes": u.up_bytes.saturating_add(live.delta_up),
+                            "total_down_bytes": u.down_bytes.saturating_add(live.delta_down),
+                            "expires_at": u.expires_at,
+                            "max_ips": u.max_ips,
+                            "max_devices": u.max_devices,
+                            "ip_policy": u.ip_policy,
+                            "speed_limit_kbps": u.speed_limit_kbps,
+                            "active_conns": live.active_conns,
+                            "active_ips": live.active_ips,
+                            "status": u.status(now, live.delta_up, live.delta_down),
+                            "note": u.note,
+                            "link": link,
+                        })
+                    })
+                    .collect();
+
                 let mut v = serde_json::to_value(i).unwrap_or(json!({}));
                 v["live_up_bytes"] = json!(up);
                 v["live_down_bytes"] = json!(dn);
+                v["total_up_bytes"] = json!(i.up_bytes.saturating_add(up));
+                v["total_down_bytes"] = json!(i.down_bytes.saturating_add(dn));
                 v["active_conns"] = json!(conns);
                 v["shared_port_count"] = json!(port_counts.get(&i.port).copied().unwrap_or(1));
+                v["clients"] = json!(clients);
                 v
             })
             .collect()
     });
     (StatusCode::OK, Json(json!(list)))
+}
+
+#[derive(Deserialize)]
+struct InitialClientPayload {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub uuid: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub quota_bytes: u64,
+    #[serde(default)]
+    pub expire_days: u64,
+    #[serde(default)]
+    pub max_ips: u32,
+    #[serde(default)]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub ip_policy: IpPolicy,
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
+    #[serde(default)]
+    pub sub_token: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub all_inbounds: bool,
 }
 
 #[derive(Deserialize)]
@@ -561,7 +632,15 @@ struct InboundPayload {
     #[serde(default)]
     pub speed_limit_kbps: u64,
     #[serde(default)]
+    pub total_quota_bytes: u64,
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub expire_days: u64,
+    #[serde(default)]
     pub remark: String,
+    #[serde(default)]
+    pub initial_client: Option<InitialClientPayload>,
 }
 
 fn default_true_v() -> bool {
@@ -571,7 +650,13 @@ fn default_listen_v() -> String {
     "0.0.0.0".to_string()
 }
 
-fn normalize_inbound(id: String, mut p: InboundPayload) -> InboundConfig {
+fn normalize_inbound(
+    id: String,
+    mut p: InboundPayload,
+    prev_up: u64,
+    prev_down: u64,
+) -> (InboundConfig, Option<InitialClientPayload>) {
+    let initial_client = p.initial_client.take();
     if p.security == Security::Reality {
         if p.reality.private_key.trim().is_empty() {
             let (priv_k, pub_k) = generate_reality_keypair();
@@ -591,6 +676,12 @@ fn normalize_inbound(id: String, mut p: InboundPayload) -> InboundConfig {
         if p.reality.server_names.is_empty() {
             p.reality.server_names = vec!["www.microsoft.com".into()];
         }
+        if p.reality.fingerprint.trim().is_empty() {
+            p.reality.fingerprint = "chrome".into();
+        }
+        if p.reality.spider_x.trim().is_empty() {
+            p.reality.spider_x = "/".into();
+        }
     }
     if p.protocol == Protocol::Shadowsocks {
         if p.ss_method.trim().is_empty() {
@@ -608,38 +699,116 @@ fn normalize_inbound(id: String, mut p: InboundPayload) -> InboundConfig {
             p.hy2_down_mbps = 100;
         }
     }
-    InboundConfig {
-        id,
-        tag: p.tag.trim().to_string(),
-        enabled: p.enabled,
-        protocol: p.protocol,
-        listen: if p.listen.trim().is_empty() {
-            "0.0.0.0".into()
-        } else {
-            p.listen.trim().to_string()
+    let expires_at = if p.expires_at > 0 {
+        p.expires_at
+    } else if p.expire_days > 0 {
+        now_secs().saturating_add(p.expire_days * 86_400)
+    } else {
+        0
+    };
+    let tag = if p.tag.trim().is_empty() {
+        format!("{}-{}", p.protocol.as_str(), p.port)
+    } else {
+        p.tag.trim().to_string()
+    };
+    (
+        InboundConfig {
+            id,
+            tag,
+            enabled: p.enabled,
+            protocol: p.protocol,
+            listen: if p.listen.trim().is_empty() {
+                "0.0.0.0".into()
+            } else {
+                p.listen.trim().to_string()
+            },
+            port: p.port,
+            security: p.security,
+            transport: p.transport,
+            flow: p.flow,
+            reality: p.reality,
+            tls: p.tls,
+            ws_path: p.ws_path,
+            ws_host: p.ws_host,
+            grpc_service_name: p.grpc_service_name,
+            ss_method: p.ss_method,
+            ss_server_key: p.ss_server_key,
+            hy2_obfs_password: p.hy2_obfs_password,
+            hy2_masquerade: p.hy2_masquerade,
+            hy2_up_mbps: p.hy2_up_mbps,
+            hy2_down_mbps: p.hy2_down_mbps,
+            sniffing: p.sniffing,
+            max_ips_per_user: p.max_ips_per_user,
+            max_devices_per_user: p.max_devices_per_user,
+            max_total_ips: p.max_total_ips,
+            ip_policy: p.ip_policy,
+            speed_limit_kbps: p.speed_limit_kbps,
+            total_quota_bytes: p.total_quota_bytes,
+            up_bytes: prev_up,
+            down_bytes: prev_down,
+            expires_at,
+            remark: p.remark,
         },
-        port: p.port,
-        security: p.security,
-        transport: p.transport,
-        flow: p.flow,
-        reality: p.reality,
-        tls: p.tls,
-        ws_path: p.ws_path,
-        ws_host: p.ws_host,
-        grpc_service_name: p.grpc_service_name,
-        ss_method: p.ss_method,
-        ss_server_key: p.ss_server_key,
-        hy2_obfs_password: p.hy2_obfs_password,
-        hy2_masquerade: p.hy2_masquerade,
-        hy2_up_mbps: p.hy2_up_mbps,
-        hy2_down_mbps: p.hy2_down_mbps,
-        sniffing: p.sniffing,
-        max_ips_per_user: p.max_ips_per_user,
-        max_devices_per_user: p.max_devices_per_user,
-        max_total_ips: p.max_total_ips,
-        ip_policy: p.ip_policy,
-        speed_limit_kbps: p.speed_limit_kbps,
-        remark: p.remark,
+        initial_client,
+    )
+}
+
+fn build_user_from_client_payload(
+    c: InitialClientPayload,
+    inbound_tag: &str,
+    admin_owner: &str,
+) -> UserRecord {
+    let now = now_secs();
+    let uname = if c.username.trim().is_empty() {
+        format!("client_{}", generate_random_alnum(6).to_lowercase())
+    } else {
+        c.username.trim().to_string()
+    };
+    UserRecord {
+        id: Uuid::new_v4().to_string(),
+        username: uname,
+        enabled: true,
+        uuid: if c.uuid.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            c.uuid.trim().to_string()
+        },
+        password: if c.password.trim().is_empty() {
+            generate_random_alnum(20)
+        } else {
+            c.password.trim().to_string()
+        },
+        sub_token: if c.sub_token.trim().is_empty() {
+            generate_random_alnum(24)
+        } else {
+            c.sub_token.trim().to_string()
+        },
+        quota_bytes: c.quota_bytes,
+        up_bytes: 0,
+        down_bytes: 0,
+        expires_at: if c.expire_days > 0 {
+            now.saturating_add(c.expire_days * 86_400)
+        } else {
+            0
+        },
+        max_ips: c.max_ips,
+        max_devices: c.max_devices,
+        ip_policy: c.ip_policy,
+        speed_limit_kbps: c.speed_limit_kbps,
+        outbound_tag: "direct".into(),
+        allowed_inbounds: if c.all_inbounds {
+            Vec::new()
+        } else {
+            vec![inbound_tag.to_string()]
+        },
+        devices: Vec::new(),
+        reset_strategy: ResetStrategy::NoReset,
+        last_reset_at: now,
+        on_hold: false,
+        on_hold_duration_secs: 0,
+        admin_owner: admin_owner.to_string(),
+        note: c.note,
+        created_at: now,
     }
 }
 
@@ -655,14 +824,26 @@ async fn api_create_inbound(
     if let Err(e) = require_sudo(&admin) {
         return e;
     }
-    if payload.tag.trim().is_empty() || payload.port == 0 {
+    if payload.port == 0 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "tag and valid port are required" })),
+            Json(json!({ "error": "valid port is required" })),
         );
     }
-    let inb = normalize_inbound(Uuid::new_v4().to_string(), payload);
-    if let Err(e) = st.ctx.store.mutate(|s| s.inbounds.push(inb.clone())) {
+    let (inb, init_client) = normalize_inbound(Uuid::new_v4().to_string(), payload, 0, 0);
+    if let Err(e) = st.ctx.store.mutate(|s| {
+        s.inbounds.push(inb.clone());
+        if let Some(ic) = init_client {
+            let mut u = build_user_from_client_payload(ic, &inb.tag, &admin.username);
+            if s.users
+                .iter()
+                .any(|x| x.username.eq_ignore_ascii_case(&u.username))
+            {
+                u.username = format!("{}_{}", u.username, generate_random_alnum(4).to_lowercase());
+            }
+            s.users.push(u);
+        }
+    }) {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") })));
     }
     st.engine.reload().await;
@@ -682,7 +863,14 @@ async fn api_update_inbound(
     if let Err(e) = require_sudo(&admin) {
         return e;
     }
-    let inb = normalize_inbound(id.clone(), payload);
+    let (prev_up, prev_down) = st.ctx.store.read(|s| {
+        s.inbounds
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| (i.up_bytes, i.down_bytes))
+            .unwrap_or((0, 0))
+    });
+    let (inb, _) = normalize_inbound(id.clone(), payload, prev_up, prev_down);
     let updated = st
         .ctx
         .store
@@ -703,6 +891,63 @@ async fn api_update_inbound(
         .set_inbound_speed_limit(&inb.tag, inb.speed_limit_kbps);
     st.engine.reload().await;
     (StatusCode::OK, Json(serde_json::to_value(inb).unwrap()))
+}
+
+async fn api_reset_inbound_traffic(
+    State(st): State<PanelState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let admin = match require_auth(&st, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = require_sudo(&admin) {
+        return e;
+    }
+    st.ctx.limiter.flush_to_store(&st.ctx.store);
+    let _ = st.ctx.store.mutate(|s| {
+        if let Some(i) = s.inbounds.iter_mut().find(|i| i.id == id) {
+            i.up_bytes = 0;
+            i.down_bytes = 0;
+        }
+    });
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn api_add_inbound_client(
+    State(st): State<PanelState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(payload): Json<InitialClientPayload>,
+) -> impl IntoResponse {
+    let admin = match require_auth(&st, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let inb_tag = st
+        .ctx
+        .store
+        .read(|s| s.inbounds.iter().find(|i| i.id == id).map(|i| i.tag.clone()));
+    let Some(tag) = inb_tag else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "inbound not found" })));
+    };
+    let mut user = build_user_from_client_payload(payload, &tag, &admin.username);
+    let dup = st
+        .ctx
+        .store
+        .read(|s| s.users.iter().any(|x| x.username.eq_ignore_ascii_case(&user.username)));
+    if dup {
+        user.username = format!(
+            "{}_{}",
+            user.username,
+            generate_random_alnum(4).to_lowercase()
+        );
+    }
+    if let Err(e) = st.ctx.store.mutate(|s| s.users.push(user.clone())) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e}") })));
+    }
+    (StatusCode::CREATED, Json(serde_json::to_value(user).unwrap()))
 }
 
 async fn api_delete_inbound(

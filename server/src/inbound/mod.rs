@@ -165,6 +165,9 @@ impl ServerContext {
             inbound_max_total_ips: inb.max_total_ips,
             inbound_ip_policy: inb.ip_policy,
             inbound_speed_limit_kbps: inb.speed_limit_kbps,
+            inbound_total_quota_bytes: inb.total_quota_bytes,
+            inbound_persisted_bytes: inb.up_bytes.saturating_add(inb.down_bytes),
+            inbound_expires_at: inb.expires_at,
             enforce_nat_devices: enforce_nat,
             ip_ttl_secs: ip_ttl,
         })

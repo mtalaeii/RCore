@@ -84,7 +84,16 @@ tr:hover td{background:rgba(255,255,255,.02)}
 
 /* Modal */
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.68);display:flex;align-items:center;justify-content:center;padding:18px;z-index:100}
-.modal{background:var(--card);border:1px solid var(--border);border-radius:18px;width:100%;max-width:640px;max-height:90vh;overflow-y:auto;padding:22px}
+.modal{background:var(--card);border:1px solid var(--border);border-radius:18px;width:100%;max-width:740px;max-height:92vh;overflow-y:auto;padding:22px}
+details.xui-sec{border:1px solid var(--border);border-radius:12px;padding:10px 14px;margin-bottom:12px;background:rgba(11,13,18,.35)}
+details.xui-sec > summary{cursor:pointer;font-size:13px;font-weight:700;color:var(--accent);user-select:none;list-style:none;display:flex;align-items:center;justify-content:space-between}
+details.xui-sec > summary::after{content:'▾';color:var(--muted)}
+details.xui-sec[open] > summary{margin-bottom:10px}
+.sub-row td{background:rgba(11,13,18,.65)!important;padding:10px 14px!important}
+.client-mini{width:100%;border-collapse:collapse;font-size:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.client-mini th{padding:7px 8px;font-size:10px;background:var(--card2)}
+.client-mini td{padding:8px;border-bottom:1px solid rgba(38,48,68,.45)}
+.exp-btn{width:24px;height:24px;border-radius:6px;border:1px solid var(--border);background:var(--card2);color:var(--accent);cursor:pointer;font-weight:700;display:inline-grid;place-items:center}
 .modal-hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
 .modal-hd h3{font-size:17px}
 .toast{position:fixed;right:20px;bottom:20px;background:var(--card2);border:1px solid var(--accent);padding:11px 16px;border-radius:12px;font-size:13px;z-index:200;box-shadow:0 12px 30px rgba(0,0,0,.4)}
@@ -219,7 +228,7 @@ tr:hover td{background:rgba(255,255,255,.02)}
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Tag</th><th>Protocol</th><th>Listen : Port</th><th>Security / Transport</th><th>Config Limits</th><th>Active / Traffic</th><th>Status</th><th>Actions</th></tr>
+              <tr><th style="width:32px"></th><th>Remark / Tag</th><th>Protocol</th><th>Port</th><th>Clients</th><th>Traffic (↑/↓ / Cap)</th><th>Limits (IP/Dev/Spd)</th><th>Expiry</th><th>Status</th><th>Actions</th></tr>
             </thead>
             <tbody id="inboundsTbody"></tbody>
           </table>
@@ -682,7 +691,7 @@ async function openLinksModal(id){
     </div>
     <div class="field"><label>Direct Share Links (${d.links.length})</label>
       <div class="codebox">${d.links.map(l=>esc(l)).join('\n\n')||'No enabled inbounds'}</div>
-      <button class="btn btn-sm" style="align-self:flex-start;margin-top:6px" onclick="copyText(${JSON.stringify(d.links.join('\n'))})">Copy All Links</button>
+      <button class="btn btn-sm" style="align-self:flex-start;margin-top:6px" data-copy="${esc(d.links.join('\n'))}" onclick="copyText(this.dataset.copy)">Copy All Links</button>
     </div>
     <div class="field"><label>Registered HWID Devices (${(u?.devices||[]).length})</label>${devRows}</div>
   `);
@@ -739,135 +748,299 @@ async function saveTpl(){
 }
 async function delTpl(id){ await api('/templates/'+id,{method:'DELETE'}); loadTemplates(); }
 
-// INBOUNDS
+// INBOUNDS (3x-ui style expandable rows + inline client management + config limits)
+let EXPANDED_INBS = new Set();
+
+function toggleExpandInbound(id){
+  if(EXPANDED_INBS.has(id)) EXPANDED_INBS.delete(id);
+  else EXPANDED_INBS.add(id);
+  renderInbounds();
+}
+
 async function loadInbounds(){
   INBOUNDS = await api('/inbounds');
-  document.getElementById('inboundsTbody').innerHTML = INBOUNDS.map(i=>{
+  renderInbounds();
+}
+
+function renderInbounds(){
+  const html = INBOUNDS.map(i=>{
+    const expanded = EXPANDED_INBS.has(i.id);
+    const clients = i.clients || [];
+    const totalUsed = (i.total_up_bytes||0) + (i.total_down_bytes||0);
+    const totalQuota = i.total_quota_bytes ? fmtBytes(i.total_quota_bytes) : '∞';
+    const pct = i.total_quota_bytes ? Math.min(100, Math.round(totalUsed*100/i.total_quota_bytes)) : 0;
+    const expStr = i.expires_at ? new Date(i.expires_at*1000).toLocaleDateString() : '∞';
     const lims = [
       i.max_ips_per_user ? `<span class="badge b-sky">IP/u:${i.max_ips_per_user}</span>` : '',
       i.max_devices_per_user ? `<span class="badge b-purple">Dev/u:${i.max_devices_per_user}</span>` : '',
       i.max_total_ips ? `<span class="badge b-amber">TotIP:${i.max_total_ips}</span>` : '',
       i.speed_limit_kbps ? `<span class="badge b-green">${i.speed_limit_kbps} KB/s</span>` : '',
-    ].filter(Boolean).join(' ') || '<span style="color:var(--muted);font-size:12px">inherit user</span>';
-    return `
-    <tr>
-      <td><b>${esc(i.tag)}</b><div style="font-size:11px;color:var(--muted)">${esc(i.remark||'')}</div></td>
+    ].filter(Boolean).join(' ') || '<span style="color:var(--muted);font-size:11px">client limits</span>';
+
+    let row = `<tr>
+      <td><button class="exp-btn" onclick="toggleExpandInbound('${i.id}')" title="Show/hide clients">${expanded?'−':'+'}</button></td>
+      <td><b>${esc(i.remark || i.tag)}</b><div class="mono" style="color:var(--muted)">${esc(i.tag)} · ${esc(i.security)}/${esc(i.transport)}${i.ws_path?' '+esc(i.ws_path):''}</div></td>
       <td><span class="badge b-sky">${esc(i.protocol.toUpperCase())}</span> ${i.flow?`<span class="badge b-purple">${esc(i.flow)}</span>`:''}</td>
-      <td class="mono">${esc(i.listen)}:${i.port} ${i.shared_port_count>1?`<span class="badge b-purple">MUX ×${i.shared_port_count}</span>`:''}</td>
-      <td><span class="badge b-muted">${esc(i.security)}</span> / <span class="badge b-muted">${esc(i.transport)}</span> ${i.ws_path?`<span class="mono">${esc(i.ws_path)}</span>`:''}</td>
+      <td class="mono">${i.port} ${i.shared_port_count>1?`<span class="badge b-purple">MUX ×${i.shared_port_count}</span>`:''}</td>
+      <td><button class="btn btn-sm" onclick="toggleExpandInbound('${i.id}')">${clients.length} client${clients.length===1?'':'s'}</button></td>
+      <td><div>${fmtBytes(totalUsed)} / ${totalQuota}</div><div style="font-size:11px;color:var(--muted)">↑${fmtBytes(i.total_up_bytes)} ↓${fmtBytes(i.total_down_bytes)}</div>${i.total_quota_bytes?`<div class="bar" style="width:100px;margin-top:4px"><span style="width:${pct}%"></span></div>`:''}</td>
       <td>${lims}</td>
-      <td>${i.active_conns||0} conn · ${fmtBytes((i.live_up_bytes||0)+(i.live_down_bytes||0))}</td>
-      <td>${i.enabled?'<span class="badge b-green">enabled</span>':'<span class="badge b-muted">disabled</span>'}</td>
+      <td style="font-size:12px">${expStr}</td>
+      <td>${i.enabled?'<span class="badge b-green">on</span>':'<span class="badge b-muted">off</span>'}</td>
       <td><div class="row" style="gap:4px">
+        <button class="btn btn-sm btn-primary" onclick="openAddClientModal('${i.id}')">+ Client</button>
         <button class="btn btn-sm" onclick="openInboundModal('${i.id}')">Edit</button>
+        <button class="btn btn-sm" onclick="resetInboundTraffic('${i.id}')">Reset</button>
         <button class="btn btn-sm btn-danger" onclick="deleteInbound('${i.id}')">Del</button>
       </div></td>
-    </tr>
-  `;
-  }).join('');
+    </tr>`;
+
+    if(expanded){
+      const cRows = clients.map(c=>{
+        const cUsed = (c.total_up_bytes||0) + (c.total_down_bytes||0);
+        const cQuota = c.quota_bytes ? fmtBytes(c.quota_bytes) : '∞';
+        const cExp = c.expires_at ? new Date(c.expires_at*1000).toLocaleDateString() : '∞';
+        const cSpd = c.speed_limit_kbps ? `${c.speed_limit_kbps} KB/s` : '∞';
+        return `<tr>
+          <td><b>${esc(c.username)}</b> ${c.active_conns?`<span class="badge b-green">${c.active_conns} live</span>`:''}<div class="mono" style="color:var(--muted)">${esc(c.uuid.slice(0,18))}…</div></td>
+          <td>${statusBadge(c.status)}</td>
+          <td>${fmtBytes(cUsed)} / ${cQuota}</td>
+          <td><span class="badge b-sky">IP:${c.max_ips||'∞'}</span> <span class="badge b-purple">Dev:${c.max_devices||'∞'}</span> <span class="badge b-muted">${cSpd}</span></td>
+          <td>${cExp}</td>
+          <td><div class="row" style="gap:4px">
+            <button class="btn btn-sm btn-primary" data-copy="${esc(c.link||'')}" onclick="copyText(this.dataset.copy)">Copy Config</button>
+            <button class="btn btn-sm" onclick="openLinksModal('${c.id}')">Sub/Devices</button>
+            <button class="btn btn-sm" onclick="openUserModal('${c.id}')">Edit</button>
+            <button class="btn btn-sm" onclick="resetUserTraffic('${c.id}')">Reset</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteUser('${c.id}')">Del</button>
+          </div></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px">No clients on this inbound yet — click "+ Client" above</td></tr>';
+
+      row += `<tr class="sub-row"><td colspan="10">
+        <table class="client-mini">
+          <thead><tr><th>Client (Email)</th><th>Status</th><th>Traffic</th><th>Limits (IP / Dev / Speed)</th><th>Expiry</th><th>Config Actions</th></tr></thead>
+          <tbody>${cRows}</tbody>
+        </table>
+      </td></tr>`;
+    }
+    return row;
+  }).join('') || '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px">No inbounds configured yet — click "+ Add Inbound"</td></tr>';
+  document.getElementById('inboundsTbody').innerHTML = html;
 }
+
+function randPort(){ document.getElementById('iPort').value = Math.floor(10000 + Math.random()*50000); }
+function randStr(n){ const c='abcdefghjkmnpqrstuvwxyz23456789'; let s=''; for(let i=0;i<n;i++) s+=c[Math.floor(Math.random()*c.length)]; return s; }
+function randHex(n){ const c='0123456789abcdef'; let s=''; for(let i=0;i<n;i++) s+=c[Math.floor(Math.random()*16)]; return s; }
+function setRealityPreset(dest, sni){ document.getElementById('iRDest').value=dest; document.getElementById('iRSni').value=sni; }
+async function fillRandUuid(elId){ const r=await api('/keygen/uuid',{method:'POST'}); document.getElementById(elId).value=r.uuid; }
+async function genSsKey(){ const m=document.getElementById('iSsMethod').value; const r=await api('/keygen/ss2022',{method:'POST',body:JSON.stringify({method:m})}); document.getElementById('iSsKey').value=r.key; }
 
 function openInboundModal(id){
   const i = id ? INBOUNDS.find(x=>x.id===id) : null;
+  const isNew = !i;
+  const expDays = i && i.expires_at ? Math.max(0, Math.ceil((i.expires_at - Date.now()/1000)/86400)) : 0;
+  const totalGb = i && i.total_quota_bytes ? (i.total_quota_bytes/(1024**3)).toFixed(1) : '0';
+  const fps = ['chrome','firefox','safari','ios','android','edge','360','qq','random','randomized'];
+  const curFp = i?.reality?.fingerprint || 'chrome';
+  const initEmail = 'client_' + randStr(6);
+  const initSub = randStr(16);
+
   openModal(`
-    <div class="modal-hd"><h3>${i?'Edit Inbound':'New Inbound'}</h3><button class="btn btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="modal-hd"><h3>${i?'Edit Inbound (3x-ui Style)':'Add Inbound (3x-ui Style)'}</h3><button class="btn btn-sm" onclick="closeModal()">✕</button></div>
+
     <div class="row">
-      <div class="field"><label>Tag</label><input id="iTag" value="${esc(i?.tag||'vless-443')}"></div>
+      <div class="field" style="flex:0 0 110px"><label>Enable</label><select id="iEn"><option value="1" ${!i||i.enabled?'selected':''}>ON</option><option value="0" ${i&&!i.enabled?'selected':''}>OFF</option></select></div>
+      <div class="field"><label>Remark (Display Name)</label><input id="iRemark" value="${esc(i?.remark||'')}" placeholder="e.g. Germany-REALITY-443"></div>
       <div class="field"><label>Protocol</label><select id="iProto" onchange="toggleInbFields()">
         ${['vless','vmess','trojan','shadowsocks','hysteria2'].map(p=>`<option value="${p}" ${(i?.protocol||'vless')===p?'selected':''}>${p.toUpperCase()}</option>`).join('')}
       </select></div>
-      <div class="field"><label>Enabled</label><select id="iEn"><option value="1" ${!i||i.enabled?'selected':''}>Yes</option><option value="0" ${i&&!i.enabled?'selected':''}>No</option></select></div>
     </div>
+
     <div class="row">
-      <div class="field"><label>Listen</label><input id="iListen" value="${esc(i?.listen||'0.0.0.0')}"></div>
-      <div class="field"><label>Port (can share :443!)</label><input id="iPort" type="number" value="${i?.port||443}"></div>
+      <div class="field"><label>Listen IP</label><input id="iListen" value="${esc(i?.listen||'0.0.0.0')}"></div>
+      <div class="field"><label>Port (share :443 or random)</label>
+        <div class="row" style="gap:4px"><input id="iPort" type="number" value="${i?.port||443}" style="flex:1"><button class="btn btn-sm" type="button" onclick="randPort()">🎲</button><button class="btn btn-sm" type="button" onclick="document.getElementById('iPort').value=443">:443</button></div>
+      </div>
+      <div class="field"><label>Tag (auto if empty)</label><input id="iTag" value="${esc(i?.tag||'')}" placeholder="vless-443"></div>
+    </div>
+
+    <div class="row">
+      <div class="field"><label>Inbound Total Flow (GB, 0=∞)</label><input id="iTotGb" type="number" step="0.5" value="${totalGb}"></div>
+      <div class="field"><label>Inbound Expiry (Days, 0=∞)</label><input id="iExpDays" type="number" value="${expDays}"></div>
+      <div class="field"><label>Transmission (Network)</label><select id="iTrans" onchange="toggleInbFields()">
+        ${['tcp','ws','httpupgrade','grpc'].map(t=>`<option value="${t}" ${(i?.transport||'tcp')===t?'selected':''}>${t.toUpperCase()}</option>`).join('')}
+      </select></div>
       <div class="field"><label>Security</label><select id="iSec" onchange="toggleInbFields()">
         ${['reality','tls','none'].map(s=>`<option value="${s}" ${(i?.security||'reality')===s?'selected':''}>${s.toUpperCase()}</option>`).join('')}
       </select></div>
-      <div class="field"><label>Transport</label><select id="iTrans" onchange="toggleInbFields()">
-        ${['tcp','ws','httpupgrade','grpc'].map(t=>`<option value="${t}" ${(i?.transport||'tcp')===t?'selected':''}>${t.toUpperCase()}</option>`).join('')}
-      </select></div>
     </div>
+
+    <details class="xui-sec" open>
+      <summary>Config Limits (IP Limit · NAT Device Limit · Speed Limit)</summary>
+      <div class="row">
+        <div class="field"><label>Max IPs / Client (0=use client)</label><input id="iMaxIpsU" type="number" value="${i?.max_ips_per_user||0}"></div>
+        <div class="field"><label>Max Devices / Client (TSval+HWID)</label><input id="iMaxDevsU" type="number" value="${i?.max_devices_per_user||0}"></div>
+        <div class="field"><label>Max Total IPs on Inbound (0=∞)</label><input id="iMaxTotIps" type="number" value="${i?.max_total_ips||0}"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Limit Policy</label><select id="iIpPol"><option value="reject" ${(i?.ip_policy||'reject')==='reject'?'selected':''}>Strict Reject (Block Extra IP)</option><option value="kick_oldest" ${i?.ip_policy==='kick_oldest'?'selected':''}>Kick Oldest (FIFO)</option></select></div>
+        <div class="field"><label>Config Speed Limit (KB/s · 1024 = 1 MB/s ≈ 8 Mbps, 0=∞)</label><input id="iSpd" type="number" value="${i?.speed_limit_kbps||0}"></div>
+      </div>
+    </details>
+
+    ${isNew ? `
+    <details class="xui-sec" open>
+      <summary>Client (First Config Account — 3x-ui Style)</summary>
+      <label style="font-size:12px;display:block;margin-bottom:8px"><input type="checkbox" id="cCreate" checked> Automatically create initial client attached to this inbound</label>
+      <div class="row">
+        <div class="field"><label>Email / Client Name</label>
+          <div class="row" style="gap:4px"><input id="cEmail" value="${initEmail}" style="flex:1"><button class="btn btn-sm" type="button" onclick="document.getElementById('cEmail').value='client_'+randStr(6)">🎲</button></div>
+        </div>
+        <div class="field"><label>UUID</label>
+          <div class="row" style="gap:4px"><input id="cUuid" class="mono" placeholder="auto-generated" style="flex:1"><button class="btn btn-sm" type="button" onclick="fillRandUuid('cUuid')">🎲</button></div>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Flow (VLESS)</label><select id="iFlow"><option value="xtls-rprx-vision" selected>xtls-rprx-vision</option><option value="">None</option></select></div>
+        <div class="field"><label>Client IP Limit (0=∞)</label><input id="cIps" type="number" value="1"></div>
+        <div class="field"><label>Client Device Limit (0=∞)</label><input id="cDevs" type="number" value="1"></div>
+        <div class="field"><label>Client Speed (KB/s)</label><input id="cSpd" type="number" value="0"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Client Total GB (0=∞)</label><input id="cGb" type="number" step="0.5" value="0"></div>
+        <div class="field"><label>Client Expiry Days (0=∞)</label><input id="cDays" type="number" value="0"></div>
+        <div class="field"><label>Subscription ID</label><input id="cSub" class="mono" value="${initSub}"></div>
+        <div class="field"><label>Comment</label><input id="cNote" placeholder="optional"></div>
+      </div>
+    </details>
+    ` : `
     <div class="row" id="secFlow">
       <div class="field"><label>VLESS Flow</label><select id="iFlow"><option value="" ${!i?.flow?'selected':''}>None</option><option value="xtls-rprx-vision" ${i?.flow==='xtls-rprx-vision'?'selected':''}>xtls-rprx-vision</option></select></div>
-      <div class="field"><label>WS / HTTPUpgrade Path</label><input id="iWsPath" value="${esc(i?.ws_path||'/ws')}"></div>
-      <div class="field"><label>gRPC Service Name</label><input id="iGrpc" value="${esc(i?.grpc_service_name||'GunService')}"></div>
     </div>
-    <div id="secReality" style="border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px"><b style="font-size:13px">XTLS REALITY Settings</b><button class="btn btn-sm btn-primary" type="button" onclick="genReality()">Generate Keypair &amp; ShortID</button></div>
+    `}
+
+    <details class="xui-sec" id="secTrans">
+      <summary>Transport Settings (WS / HTTPUpgrade / gRPC)</summary>
       <div class="row">
-        <div class="field"><label>Masquerade Dest</label><input id="iRDest" value="${esc(i?.reality?.dest||'www.microsoft.com:443')}"></div>
-        <div class="field"><label>Server Names (comma)</label><input id="iRSni" value="${esc((i?.reality?.server_names||['www.microsoft.com']).join(','))}"></div>
+        <div class="field"><label>WS / HTTPUpgrade Path</label><input id="iWsPath" value="${esc(i?.ws_path||'/ws')}"></div>
+        <div class="field"><label>WS / HTTPUpgrade Host (opt)</label><input id="iWsHost" value="${esc(i?.ws_host||'')}"></div>
+        <div class="field"><label>gRPC Service Name</label><input id="iGrpc" value="${esc(i?.grpc_service_name||'GunService')}"></div>
+      </div>
+    </details>
+
+    <details class="xui-sec" id="secReality" open>
+      <summary>Security · XTLS REALITY Settings</summary>
+      <div class="row" style="margin-bottom:8px;justify-content:space-between">
+        <div class="row" style="gap:5px">
+          <span style="font-size:11px;color:var(--muted)">Presets:</span>
+          <button class="btn btn-sm" type="button" onclick="setRealityPreset('www.microsoft.com:443','www.microsoft.com')">Microsoft</button>
+          <button class="btn btn-sm" type="button" onclick="setRealityPreset('www.yahoo.com:443','www.yahoo.com')">Yahoo</button>
+          <button class="btn btn-sm" type="button" onclick="setRealityPreset('swdist.apple.com:443','swdist.apple.com')">Apple</button>
+          <button class="btn btn-sm" type="button" onclick="setRealityPreset('www.samsung.com:443','www.samsung.com')">Samsung</button>
+        </div>
+        <button class="btn btn-sm btn-primary" type="button" onclick="genReality()">🔑 Get New Cert (Keypair)</button>
+      </div>
+      <div class="row">
+        <div class="field"><label>Dest (Target)</label><input id="iRDest" value="${esc(i?.reality?.dest||'www.microsoft.com:443')}"></div>
+        <div class="field"><label>Server Names (SNI, comma)</label><input id="iRSni" value="${esc((i?.reality?.server_names||['www.microsoft.com']).join(','))}"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>uTLS Fingerprint</label><select id="iRFp">${fps.map(f=>`<option value="${f}" ${curFp===f?'selected':''}>${f}</option>`).join('')}</select></div>
+        <div class="field"><label>SpiderX</label><input id="iRSpx" value="${esc(i?.reality?.spider_x||'/')}"></div>
+        <div class="field"><label>Max Time Diff (ms)</label><input id="iRTime" type="number" value="${i?.reality?.max_time_diff_ms||120000}"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>ShortIds (comma hex)</label>
+          <div class="row" style="gap:4px"><input id="iRSid" class="mono" value="${esc((i?.reality?.short_ids||[]).join(','))}" style="flex:1"><button class="btn btn-sm" type="button" onclick="document.getElementById('iRSid').value=randHex(8)+','+randHex(16)">🎲</button></div>
+        </div>
       </div>
       <div class="row">
         <div class="field"><label>Private Key</label><input id="iRPriv" class="mono" value="${esc(i?.reality?.private_key||'')}"></div>
         <div class="field"><label>Public Key</label><input id="iRPub" class="mono" value="${esc(i?.reality?.public_key||'')}"></div>
       </div>
-      <div class="field"><label>Short IDs (comma hex)</label><input id="iRSid" class="mono" value="${esc((i?.reality?.short_ids||[]).join(','))}"></div>
-    </div>
-    <div id="secTls" style="border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px">
-      <b style="font-size:13px;display:block;margin-bottom:8px">TLS / Fallback Settings (leave cert empty for auto self-signed)</b>
+    </details>
+
+    <details class="xui-sec" id="secTls" open>
+      <summary>Security · TLS / Fallback Settings (empty cert = auto self-signed)</summary>
       <div class="row">
-        <div class="field"><label>SNI / Domain</label><input id="iTlsSni" value="${esc(i?.tls?.sni||'')}"></div>
+        <div class="field"><label>Server Name (SNI)</label><input id="iTlsSni" value="${esc(i?.tls?.sni||'')}"></div>
+        <div class="field"><label>ALPN (comma, e.g. h2,http/1.1)</label><input id="iTlsAlpn" value="${esc((i?.tls?.alpn||[]).join(','))}"></div>
         <div class="field"><label>Fallback Dest (opt)</label><input id="iTlsFb" value="${esc(i?.tls?.fallback_dest||'')}"></div>
       </div>
       <div class="row">
         <div class="field"><label>Cert PEM Path</label><input id="iTlsCert" value="${esc(i?.tls?.cert_path||'')}"></div>
         <div class="field"><label>Key PEM Path</label><input id="iTlsKey" value="${esc(i?.tls?.key_path||'')}"></div>
       </div>
-    </div>
-    <div id="secSs" class="row hidden">
-      <div class="field"><label>SS-2022 Method</label><select id="iSsMethod"><option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option><option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option><option value="2022-blake3-chacha20-poly1305">2022-blake3-chacha20-poly1305</option></select></div>
-      <div class="field"><label>Server PSK (Base64)</label><input id="iSsKey" class="mono" value="${esc(i?.ss_server_key||'')}"></div>
-    </div>
-    <div id="secHy2" class="row hidden">
-      <div class="field"><label>Salamander Obfs Password (opt)</label><input id="iHyObfs" value="${esc(i?.hy2_obfs_password||'')}"></div>
-      <div class="field"><label>Down Mbps</label><input id="iHyDn" type="number" value="${i?.hy2_down_mbps||100}"></div>
-    </div>
-    <div style="border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px">
-      <b style="font-size:13px;display:block;margin-bottom:8px">Config-Level IP, Device &amp; Speed Limits (Enforced Directly on Every Config Connection)</b>
+    </details>
+
+    <details class="xui-sec hidden" id="secSs" open>
+      <summary>Shadowsocks 2022 Settings</summary>
       <div class="row">
-        <div class="field"><label>Max IPs / User (0=use user limit)</label><input id="iMaxIpsU" type="number" value="${i?.max_ips_per_user||0}"></div>
-        <div class="field"><label>Max Devices / User (0=use user limit)</label><input id="iMaxDevsU" type="number" value="${i?.max_devices_per_user||0}"></div>
-        <div class="field"><label>Max Total IPs on Config (0=∞)</label><input id="iMaxTotIps" type="number" value="${i?.max_total_ips||0}"></div>
+        <div class="field"><label>Method</label><select id="iSsMethod">
+          ${['2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305'].map(m=>`<option value="${m}" ${(i?.ss_method||'2022-blake3-aes-128-gcm')===m?'selected':''}>${m}</option>`).join('')}
+        </select></div>
+        <div class="field"><label>Server PSK (Base64)</label>
+          <div class="row" style="gap:4px"><input id="iSsKey" class="mono" value="${esc(i?.ss_server_key||'')}" style="flex:1"><button class="btn btn-sm" type="button" onclick="genSsKey()">🎲</button></div>
+        </div>
       </div>
+    </details>
+
+    <details class="xui-sec hidden" id="secHy2" open>
+      <summary>Hysteria2 QUIC Settings</summary>
       <div class="row">
-        <div class="field"><label>Config Policy</label><select id="iIpPol"><option value="reject" ${(i?.ip_policy||'reject')==='reject'?'selected':''}>Strict Reject (Block Extra)</option><option value="kick_oldest" ${i?.ip_policy==='kick_oldest'?'selected':''}>Kick Oldest (FIFO)</option></select></div>
-        <div class="field"><label>Config Speed Limit (KB/s · 1024 = 1 MB/s ≈ 8 Mbps, 0=∞)</label><input id="iSpd" type="number" value="${i?.speed_limit_kbps||0}"></div>
+        <div class="field"><label>Salamander Obfs Password (opt)</label><input id="iHyObfs" value="${esc(i?.hy2_obfs_password||'')}"></div>
+        <div class="field"><label>Up Mbps</label><input id="iHyUp" type="number" value="${i?.hy2_up_mbps||100}"></div>
+        <div class="field"><label>Down Mbps</label><input id="iHyDn" type="number" value="${i?.hy2_down_mbps||100}"></div>
       </div>
-    </div>
-    <div class="row" style="justify-content:flex-end">
-      <button class="btn" onclick="closeModal()">Cancel</button>
-      <button class="btn btn-primary" onclick="saveInbound('${i?.id||''}')">Save &amp; Hot Reload</button>
+    </details>
+
+    <div class="row" style="justify-content:space-between;margin-top:6px">
+      <label style="font-size:13px"><input type="checkbox" id="iSniff" ${!i||i.sniffing?'checked':''}> Sniffing (TLS SNI / HTTP / BitTorrent)</label>
+      <div class="row">
+        <button class="btn" onclick="closeModal()">Cancel</button>
+        <button class="btn btn-primary" onclick="saveInbound('${i?.id||''}')">${i?'Update &amp; Reload':'Create Inbound'}</button>
+      </div>
     </div>
   `);
   toggleInbFields();
+  if(isNew && !document.getElementById('iRPriv').value) genReality();
+  if(isNew) fillRandUuid('cUuid');
 }
+
 function toggleInbFields(){
-  const p=document.getElementById('iProto').value, s=document.getElementById('iSec').value;
+  const p=document.getElementById('iProto').value, s=document.getElementById('iSec').value, t=document.getElementById('iTrans').value;
   document.getElementById('secReality').classList.toggle('hidden', s!=='reality' || p==='hysteria2' || p==='shadowsocks');
   document.getElementById('secTls').classList.toggle('hidden', s!=='tls' && p!=='hysteria2');
   document.getElementById('secSs').classList.toggle('hidden', p!=='shadowsocks');
   document.getElementById('secHy2').classList.toggle('hidden', p!=='hysteria2');
+  document.getElementById('secTrans').classList.toggle('hidden', t==='tcp' || p==='hysteria2' || p==='shadowsocks');
 }
+
 async function genReality(){
   const k = await api('/keygen/reality',{method:'POST'});
   document.getElementById('iRPriv').value = k.private_key;
   document.getElementById('iRPub').value = k.public_key;
   document.getElementById('iRSid').value = k.short_id;
 }
+
 async function saveInbound(id){
+  const isNew = !id;
+  const proto = document.getElementById('iProto').value;
+  const port = Number(document.getElementById('iPort').value||443);
+  const tagVal = document.getElementById('iTag').value.trim() || `${proto}-${port}`;
   const body = {
-    tag: document.getElementById('iTag').value.trim(),
+    tag: tagVal,
+    remark: document.getElementById('iRemark').value.trim(),
     enabled: document.getElementById('iEn').value==='1',
-    protocol: document.getElementById('iProto').value,
+    protocol: proto,
     listen: document.getElementById('iListen').value.trim(),
-    port: Number(document.getElementById('iPort').value||443),
+    port,
     security: document.getElementById('iSec').value,
     transport: document.getElementById('iTrans').value,
-    flow: document.getElementById('iFlow').value,
+    flow: document.getElementById('iFlow') ? document.getElementById('iFlow').value : '',
     ws_path: document.getElementById('iWsPath').value.trim(),
-    ws_host: '',
+    ws_host: document.getElementById('iWsHost').value.trim(),
     grpc_service_name: document.getElementById('iGrpc').value.trim(),
     reality: {
       dest: document.getElementById('iRDest').value.trim(),
@@ -875,34 +1048,115 @@ async function saveInbound(id){
       private_key: document.getElementById('iRPriv').value.trim(),
       public_key: document.getElementById('iRPub').value.trim(),
       short_ids: document.getElementById('iRSid').value.split(',').map(x=>x.trim()).filter(Boolean),
-      max_time_diff_ms: 120000,
+      max_time_diff_ms: Number(document.getElementById('iRTime').value||120000),
+      fingerprint: document.getElementById('iRFp').value,
+      spider_x: document.getElementById('iRSpx').value.trim() || '/',
     },
     tls: {
       sni: document.getElementById('iTlsSni').value.trim(),
       cert_path: document.getElementById('iTlsCert').value.trim(),
       key_path: document.getElementById('iTlsKey').value.trim(),
-      alpn: [],
+      alpn: document.getElementById('iTlsAlpn').value.split(',').map(x=>x.trim()).filter(Boolean),
       fallback_dest: document.getElementById('iTlsFb').value.trim(),
     },
     ss_method: document.getElementById('iSsMethod').value,
     ss_server_key: document.getElementById('iSsKey').value.trim(),
     hy2_obfs_password: document.getElementById('iHyObfs').value.trim(),
+    hy2_up_mbps: Number(document.getElementById('iHyUp').value||100),
     hy2_down_mbps: Number(document.getElementById('iHyDn').value||100),
-    hy2_up_mbps: Number(document.getElementById('iHyDn').value||100),
-    sniffing: true,
+    sniffing: document.getElementById('iSniff').checked,
     max_ips_per_user: Number(document.getElementById('iMaxIpsU').value||0),
     max_devices_per_user: Number(document.getElementById('iMaxDevsU').value||0),
     max_total_ips: Number(document.getElementById('iMaxTotIps').value||0),
     ip_policy: document.getElementById('iIpPol').value,
     speed_limit_kbps: Number(document.getElementById('iSpd').value||0),
-    remark: '',
+    total_quota_bytes: Math.round(Number(document.getElementById('iTotGb').value||0)*(1024**3)),
+    expire_days: Number(document.getElementById('iExpDays').value||0),
   };
+  if(isNew && document.getElementById('cCreate')?.checked){
+    body.initial_client = {
+      username: document.getElementById('cEmail').value.trim(),
+      uuid: document.getElementById('cUuid').value.trim(),
+      password: '',
+      quota_bytes: Math.round(Number(document.getElementById('cGb').value||0)*(1024**3)),
+      expire_days: Number(document.getElementById('cDays').value||0),
+      max_ips: Number(document.getElementById('cIps').value||0),
+      max_devices: Number(document.getElementById('cDevs').value||0),
+      ip_policy: document.getElementById('iIpPol').value,
+      speed_limit_kbps: Number(document.getElementById('cSpd').value||0),
+      sub_token: document.getElementById('cSub').value.trim(),
+      note: document.getElementById('cNote').value.trim(),
+      all_inbounds: false,
+    };
+  }
   try{
-    if(id) await api('/inbounds/'+id,{method:'PUT',body:JSON.stringify(body)});
-    else await api('/inbounds',{method:'POST',body:JSON.stringify(body)});
-    closeModal(); toast('Inbound saved & listeners hot-reloaded'); loadInbounds(); loadStats();
+    let created;
+    if(id) created = await api('/inbounds/'+id,{method:'PUT',body:JSON.stringify(body)});
+    else created = await api('/inbounds',{method:'POST',body:JSON.stringify(body)});
+    if(created?.id) EXPANDED_INBS.add(created.id);
+    closeModal(); toast('Inbound saved & hot-reloaded'); await Promise.all([loadInbounds(), loadUsers(), loadStats()]);
   }catch(e){ toast('Error: '+e.message); }
 }
+
+function openAddClientModal(inbId){
+  const inb = INBOUNDS.find(x=>x.id===inbId);
+  if(!inb) return;
+  openModal(`
+    <div class="modal-hd"><h3>Add Client to ${esc(inb.remark || inb.tag)} (:${inb.port})</h3><button class="btn btn-sm" onclick="closeModal()">✕</button></div>
+    <div class="row">
+      <div class="field"><label>Email / Client Name</label>
+        <div class="row" style="gap:4px"><input id="acEmail" value="client_${randStr(6)}" style="flex:1"><button class="btn btn-sm" type="button" onclick="document.getElementById('acEmail').value='client_'+randStr(6)">🎲</button></div>
+      </div>
+      <div class="field"><label>UUID</label>
+        <div class="row" style="gap:4px"><input id="acUuid" class="mono" style="flex:1"><button class="btn btn-sm" type="button" onclick="fillRandUuid('acUuid')">🎲</button></div>
+      </div>
+    </div>
+    <div class="row">
+      <div class="field"><label>IP Limit (0=∞)</label><input id="acIps" type="number" value="1"></div>
+      <div class="field"><label>Device Limit (NAT TSval+HWID)</label><input id="acDevs" type="number" value="1"></div>
+      <div class="field"><label>Policy</label><select id="acPol"><option value="reject" selected>Strict Reject</option><option value="kick_oldest">Kick Oldest</option></select></div>
+    </div>
+    <div class="row">
+      <div class="field"><label>Speed Limit (KB/s · 1024=1MB/s, 0=∞)</label><input id="acSpd" type="number" value="0"></div>
+      <div class="field"><label>Total Flow (GB, 0=∞)</label><input id="acGb" type="number" step="0.5" value="0"></div>
+      <div class="field"><label>Expiry (Days, 0=∞)</label><input id="acDays" type="number" value="30"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label>Subscription ID</label><input id="acSub" class="mono" value="${randStr(16)}"></div>
+      <div class="field"><label>Comment</label><input id="acNote" placeholder="optional"></div>
+    </div>
+    <label style="font-size:12px;display:block;margin-bottom:14px"><input type="checkbox" id="acAll"> Allow this client on all inbounds (unchecked = scoped strictly to ${esc(inb.tag)})</label>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="saveAddClient('${inb.id}')">Add Client</button>
+    </div>
+  `);
+  fillRandUuid('acUuid');
+}
+
+async function saveAddClient(inbId){
+  const body = {
+    username: document.getElementById('acEmail').value.trim(),
+    uuid: document.getElementById('acUuid').value.trim(),
+    password: '',
+    max_ips: Number(document.getElementById('acIps').value||0),
+    max_devices: Number(document.getElementById('acDevs').value||0),
+    ip_policy: document.getElementById('acPol').value,
+    speed_limit_kbps: Number(document.getElementById('acSpd').value||0),
+    quota_bytes: Math.round(Number(document.getElementById('acGb').value||0)*(1024**3)),
+    expire_days: Number(document.getElementById('acDays').value||0),
+    sub_token: document.getElementById('acSub').value.trim(),
+    note: document.getElementById('acNote').value.trim(),
+    all_inbounds: document.getElementById('acAll').checked,
+  };
+  try{
+    await api(`/inbounds/${inbId}/clients`,{method:'POST',body:JSON.stringify(body)});
+    EXPANDED_INBS.add(inbId);
+    closeModal(); toast('Client added to inbound'); await Promise.all([loadInbounds(), loadUsers(), loadStats()]);
+  }catch(e){ toast('Error: '+e.message); }
+}
+
+async function resetInboundTraffic(id){ await api(`/inbounds/${id}/reset`,{method:'POST'}); toast('Inbound traffic reset'); loadInbounds(); }
 async function deleteInbound(id){ if(!confirm('Delete this inbound?')) return; await api('/inbounds/'+id,{method:'DELETE'}); toast('Inbound deleted'); loadInbounds(); loadStats(); }
 
 // LIVE CONNECTIONS & BLOCK EVENTS

@@ -85,6 +85,8 @@ impl Store {
                 public_key: pub_key,
                 short_ids: vec![short_id],
                 max_time_diff_ms: 120_000,
+                fingerprint: "chrome".to_string(),
+                spider_x: "/".to_string(),
             },
             tls: TlsSettings::default(),
             ws_path: String::new(),
@@ -102,6 +104,10 @@ impl Store {
             max_total_ips: 0,
             ip_policy: IpPolicy::Reject,
             speed_limit_kbps: 0,
+            total_quota_bytes: 0,
+            up_bytes: 0,
+            down_bytes: 0,
+            expires_at: 0,
             remark: "Default VLESS + REALITY + Vision on :443".to_string(),
         };
 
