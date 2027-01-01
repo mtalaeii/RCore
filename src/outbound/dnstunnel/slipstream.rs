@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use hkdf::Hkdf;
 use rand::RngCore;
 use rustls::pki_types::ServerName;
-use rustls::quic::{ClientConnection, DirectionalKeys, KeyChange, Version};
+use rustls::quic::{ClientConnection, DirectionalKeys, KeyChange, Space as QuicSpace, Version};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
@@ -667,7 +667,6 @@ impl SlipstreamSession {
             let (resp_tx, mut resp_rx) = mpsc::channel::<Result<Vec<u8>>>(64);
             let mut inflight: usize = 0;
             let mut poll_delay = Duration::from_millis(MIN_POLL_MS);
-            let mut last_poll = Instant::now() - Duration::from_secs(1);
             let mut tick = tokio::time::interval(Duration::from_millis(ENGINE_TICK_MS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -931,7 +930,7 @@ impl SlipstreamSession {
                 &exchanger,
                 &resp_tx,
             );
-            last_poll = Instant::now();
+            let mut last_poll = Instant::now();
 
             let mut fatal_err: Option<String> = None;
 
@@ -1271,7 +1270,12 @@ impl SlipstreamSession {
                                     // Feed contiguous CRYPTO bytes into rustls::quic
                                     let crypto_in = spaces[idx].crypto_rx.drain_contiguous();
                                     if !crypto_in.is_empty() {
-                                        if let Err(e) = tls.read_hs(&crypto_in) {
+                                        let tls_space = match space {
+                                            EncSpace::Initial => QuicSpace::Initial,
+                                            EncSpace::Handshake => QuicSpace::Handshake,
+                                            EncSpace::App => QuicSpace::ApplicationData,
+                                        };
+                                        if let Err(e) = tls.read_hs_in_space(&crypto_in, tls_space) {
                                             fatal_err = Some(format!("Slipstream TLS 1.3 handshake error: {e}"));
                                             break;
                                         }

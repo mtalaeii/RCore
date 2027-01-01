@@ -10,7 +10,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
-use hmac::{Hmac, Mac};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -20,8 +19,6 @@ const NOISE_PROTOCOL_NAME: &[u8] = b"Noise_NK_25519_ChaChaPoly_BLAKE2s";
 const DNSTT_PROLOGUE: &[u8] = b"dnstt 2020-04-13";
 const MAX_TRANSPORT_CHUNK: usize = 4096;
 
-type HmacBlake2s = Hmac<Blake2s256>;
-
 fn blake2s(data: &[u8]) -> [u8; 32] {
     let mut h = Blake2s256::new();
     h.update(data);
@@ -29,9 +26,31 @@ fn blake2s(data: &[u8]) -> [u8; 32] {
 }
 
 fn hmac_blake2s(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut m = <HmacBlake2s as Mac>::new_from_slice(key).expect("hmac accepts any key len");
-    m.update(data);
-    m.finalize().into_bytes().into()
+    // RFC 2104 HMAC over BLAKE2s-256 (block size = 64 bytes, digest = 32 bytes).
+    // Implemented directly because `Blake2s256` uses `Lazy` buffering and does not
+    // satisfy `hmac::Hmac`'s `Eager` buffer bound.
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = blake2s(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Blake2s256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash: [u8; 32] = inner.finalize().into();
+
+    let mut outer = Blake2s256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 
 fn hkdf2_blake2s(ck: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
