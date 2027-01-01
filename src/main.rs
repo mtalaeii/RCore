@@ -28,14 +28,20 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, SlipNet DNSTT/NoizDNS/Slipstream DNS tunnels, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
     after_help = "\
 Examples:
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN
   rcore run        -c \"vless://...\"
   rcore run        -c \"vless://...\" --tun
+  rcore run        -c \"dnstt://t.example.com?pubkey=...&resolver=8.8.8.8:53\" --tun
+  rcore run        -c \"slipstream://s.example.com?resolver=8.8.8.8:53\" --tun
+  rcore run        -c \"slipnet://...\" --tun
   rcore run        -c config.json --tun --tun-name rcore0
   rcore run        -c config.json --mixed 127.0.0.1:10808
+
+  # Outage survival: find working TXT recursive DNS resolvers for DNSTT / Slipstream
+  rcore dns-scan   --domain t.example.com
 
   # Subscriptions (list nodes, inspect a node, run, or generate sing-box JSON)
   rcore sub        -c \"https://sub.example.com/token\"
@@ -53,7 +59,7 @@ Examples:
   rcore all        -c \"https://sub.example.com/token\" --sub-node 1"
 )]
 struct Cli {
-    /// Config source: `vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`, or `hy2://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
+    /// Config source: `vless://`, `vmess://`, `trojan://`, `ss://`, `wireguard://`, `hy2://`, `dnstt://`, `noizdns://`, `slipstream://`, `dnst://`, `slipnet://` link, subscription URL (`http://`/`https://`), inline sing-box JSON, `.txt` links file, or sing-box `.json` file [env: RCORE_LINK]
     #[arg(
         short = 'c',
         long = "config",
@@ -285,6 +291,18 @@ Examples:
     Geoshield {
         #[command(subcommand)]
         action: GeoShieldCmd,
+    },
+    /// Scan recursive DNS resolvers in parallel to find working TXT resolvers for DNSTT / NoizDNS / Slipstream during internet outages
+    DnsScan {
+        /// Tunnel NS domain to probe (e.g. t.example.com)
+        #[arg(short = 'd', long = "domain")]
+        domain: String,
+        /// Optional path to a newline-separated list of resolver IPs (defaults to built-in global + regional list)
+        #[arg(short = 'r', long = "resolvers")]
+        resolvers: Option<String>,
+        /// Per-resolver probe timeout in milliseconds
+        #[arg(long = "timeout-ms", default_value_t = 2500)]
+        timeout_ms: u64,
     },
 }
 
@@ -819,6 +837,86 @@ async fn run_main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::DnsScan {
+            domain,
+            resolvers,
+            timeout_ms,
+        } => {
+            let mut addrs: Vec<SocketAddr> = Vec::new();
+            if let Some(ref path) = resolvers {
+                let txt = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading resolvers file '{path}'"))?;
+                for line in txt.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    if let Ok(sa) = t.parse::<SocketAddr>() {
+                        addrs.push(sa);
+                    } else if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+                        addrs.push(SocketAddr::new(ip, 53));
+                    }
+                }
+            } else {
+                for &ip_str in outbound::dnstunnel::DEFAULT_SCAN_RESOLVERS {
+                    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                        addrs.push(SocketAddr::new(ip, 53));
+                    }
+                }
+            }
+            if addrs.is_empty() {
+                anyhow::bail!("no valid DNS resolver IPs to scan");
+            }
+            println!(
+                "Scanning {} DNS resolvers for TXT tunnel reachability to '{}' (timeout {}ms)...",
+                addrs.len(),
+                domain,
+                timeout_ms
+            );
+            let results = outbound::dnstunnel::scan_resolvers(
+                &domain,
+                addrs,
+                Duration::from_millis(timeout_ms.clamp(200, 15_000)),
+            )
+            .await;
+
+            println!(
+                "\n  {:<22} {:>8}  {:<10}  {}",
+                "RESOLVER", "RTT", "STATUS", "DETAIL"
+            );
+            println!("  {}", "-".repeat(62));
+            let mut working: Vec<String> = Vec::new();
+            for r in &results {
+                let rtt_s = r
+                    .rtt_ms
+                    .map(|ms| format!("{ms} ms"))
+                    .unwrap_or_else(|| "-".into());
+                let (status, detail) = if r.has_txt {
+                    working.push(r.resolver.to_string());
+                    ("TXT-OK", "TXT answer received (tunnel reachable!)".to_string())
+                } else if r.rcode == Some(0) {
+                    working.push(r.resolver.to_string());
+                    ("NOERROR", "NOERROR reply (resolver passes query)".to_string())
+                } else if let Some(rc) = r.rcode {
+                    ("RCODE", format!("DNS rcode={rc}"))
+                } else {
+                    ("FAIL", r.error.clone().unwrap_or_else(|| "unreachable".into()))
+                };
+                println!(
+                    "  {:<22} {:>8}  {:<10}  {}",
+                    r.resolver, rtt_s, status, detail
+                );
+            }
+            println!();
+            if working.is_empty() {
+                println!("No working TXT resolvers found for '{domain}'. Try a larger resolver list with `--resolvers <file>` or DoH/DoT.");
+            } else {
+                let top: Vec<String> = working.into_iter().take(5).collect();
+                println!("Recommended resolver parameter (copy into dnstt:// / slipstream://):");
+                println!("  resolver={}", top.join(","));
+            }
+            Ok(())
+        }
         cmd => {
             let link = load_proxy_link(cli.config, &sub_opts).await?;
             let ctx = Ctx::new(
@@ -899,7 +997,12 @@ async fn run_main() -> Result<()> {
                     let verdict = if real.received() > 0 { "WORKING" } else { "NOT WORKING" };
                     println!("  Proxy status   {verdict}");
                 }
-                Cmd::Run | Cmd::GenConfig | Cmd::Sub | Cmd::Info | Cmd::Geoshield { .. } => {
+                Cmd::Run
+                | Cmd::GenConfig
+                | Cmd::Sub
+                | Cmd::Info
+                | Cmd::Geoshield { .. }
+                | Cmd::DnsScan { .. } => {
                     unreachable!()
                 }
             }

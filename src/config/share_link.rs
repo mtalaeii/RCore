@@ -1,6 +1,7 @@
 //! Unified share-link parser for `vmess://` (v2rayN JSON), `vless://`,
 //! `trojan://`, `ss://` (SIP002, legacy Base64, and Shadowsocks 2022),
-//! `wg://` / `wireguard://`, and `hy2://` / `hysteria2://`.
+//! `wg://` / `wireguard://`, `hy2://` / `hysteria2://`, and SlipNet DNS-tunnel
+//! links (`dnstt://`, `noizdns://`, `slipstream://`, `dnst://`, `slipnet://`).
 
 use std::collections::HashMap;
 
@@ -795,6 +796,566 @@ impl Hysteria2Config {
 }
 
 #[derive(Debug, Clone)]
+pub struct DnsttConfig {
+    pub name: String,
+    pub domain: String,
+    pub pubkey: String,
+    pub resolvers: Vec<String>,
+    pub doh: Option<String>,
+    pub dot: Option<String>,
+    pub client_id_size: usize,
+    pub noiz: bool,
+    pub mtu: Option<usize>,
+    pub backend: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl DnsttConfig {
+    pub fn parse(link: &str) -> Result<Self> {
+        let trimmed = link.trim();
+        let is_noiz_scheme = trimmed.starts_with("noizdns://");
+        let normalized = if let Some(rest) = trimmed.strip_prefix("noizdns://") {
+            format!("dnstt://{rest}")
+        } else if trimmed.starts_with("dnstt://") {
+            trimmed.to_string()
+        } else {
+            bail!("DNSTT link must start with dnstt:// or noizdns://");
+        };
+
+        let u = Url::parse(&normalized).context("invalid dnstt:// URI")?;
+        let domain = u
+            .host_str()
+            .ok_or_else(|| anyhow!("dnstt:// link missing tunnel domain"))?
+            .trim_matches(|c| c == '[' || c == ']' || c == '.')
+            .to_string();
+        let name = u.fragment().map(percent_decode_str).unwrap_or_default();
+
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+        let mut pubkey = get("pubkey");
+        if pubkey.is_empty() {
+            pubkey = get("publickey");
+        }
+        if pubkey.is_empty() {
+            pubkey = get("pbk");
+        }
+        if pubkey.is_empty() && !u.username().is_empty() {
+            pubkey = percent_decode_str(u.username());
+        }
+        if pubkey.is_empty() {
+            bail!("dnstt:// link missing `pubkey` (64-char hex Noise public key)");
+        }
+        let _ = crate::outbound::dnstunnel::dnstt::parse_dnstt_pubkey(&pubkey)?;
+
+        let mut resolvers: Vec<String> = Vec::new();
+        for (k, v) in u.query_pairs() {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "resolver" | "resolvers" | "dns" | "dns_server"
+            ) {
+                for item in v.split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        resolvers.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if resolvers.is_empty() {
+            resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+        }
+
+        let doh = {
+            let d = get("doh");
+            if d.is_empty() {
+                let d2 = get("doh_url");
+                (!d2.is_empty()).then_some(d2)
+            } else {
+                Some(d)
+            }
+        };
+        let dot = {
+            let d = get("dot");
+            if d.is_empty() {
+                let d2 = get("dot_server");
+                (!d2.is_empty()).then_some(d2)
+            } else {
+                Some(d)
+            }
+        };
+
+        let noiz = is_noiz_scheme
+            || matches!(get("noiz").as_str(), "1" | "true" | "yes")
+            || matches!(get("noizdns").as_str(), "1" | "true" | "yes");
+        let client_id_size = get("clientid-size")
+            .parse::<usize>()
+            .or_else(|_| get("client_id_size").parse::<usize>())
+            .unwrap_or(8);
+        let mtu = get("mtu").parse::<usize>().ok().filter(|&m| m >= 48);
+        let backend = {
+            let b = get("backend").to_ascii_lowercase();
+            if b.is_empty() { "socks".into() } else { b }
+        };
+        let username = {
+            let us = get("user");
+            let us = if us.is_empty() { get("username") } else { us };
+            (!us.is_empty()).then_some(us)
+        };
+        let password = {
+            let pw = get("password");
+            let pw = if pw.is_empty() { get("pass") } else { pw };
+            (!pw.is_empty()).then_some(pw)
+        };
+
+        Ok(Self {
+            name,
+            domain,
+            pubkey,
+            resolvers,
+            doh,
+            dot,
+            client_id_size,
+            noiz,
+            mtu,
+            backend,
+            username,
+            password,
+        })
+    }
+
+    pub fn print_info(&self) {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        println!("== Config ==");
+        println!("  Name       : {}", dash(&self.name));
+        println!("  Protocol   : {}", if self.noiz { "dnstt (NoizDNS stealth)" } else { "dnstt" });
+        println!("  Domain     : {}", self.domain);
+        println!("  PubKey     : {}", self.pubkey);
+        println!("  Resolvers  : {}", self.resolvers.join(", "));
+        if let Some(ref d) = self.doh {
+            println!("  DoH        : {d}");
+        }
+        if let Some(ref d) = self.dot {
+            println!("  DoT        : {d}");
+        }
+        println!("  Backend    : {}", self.backend);
+        if self.client_id_size != 8 {
+            println!("  ClientID   : {} bytes", self.client_id_size);
+        }
+        if let Some(m) = self.mtu {
+            println!("  MTU        : {m}");
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SlipstreamConfig {
+    pub name: String,
+    pub domain: String,
+    pub resolvers: Vec<String>,
+    pub doh: Option<String>,
+    pub dot: Option<String>,
+    pub sni: String,
+    pub allow_insecure: bool,
+    pub backend: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl SlipstreamConfig {
+    pub fn parse(link: &str) -> Result<Self> {
+        let trimmed = link.trim();
+        if !trimmed.starts_with("slipstream://") {
+            bail!("Slipstream link must start with slipstream://");
+        }
+        let u = Url::parse(trimmed).context("invalid slipstream:// URI")?;
+        let domain = u
+            .host_str()
+            .ok_or_else(|| anyhow!("slipstream:// link missing tunnel domain"))?
+            .trim_matches(|c| c == '[' || c == ']' || c == '.')
+            .to_string();
+        let name = u.fragment().map(percent_decode_str).unwrap_or_default();
+
+        let params: HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+        let mut resolvers: Vec<String> = Vec::new();
+        for (k, v) in u.query_pairs() {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "resolver" | "resolvers" | "dns" | "dns_server"
+            ) {
+                for item in v.split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        resolvers.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if resolvers.is_empty() {
+            resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+        }
+
+        let doh = {
+            let d = get("doh");
+            (!d.is_empty()).then_some(d)
+        };
+        let dot = {
+            let d = get("dot");
+            (!d.is_empty()).then_some(d)
+        };
+        let sni = get("sni");
+        // Slipstream servers normally use self-signed certificates unless strict verification is explicitly requested.
+        let allow_insecure = !matches!(get("insecure").as_str(), "0" | "false" | "no")
+            && !matches!(get("verify").as_str(), "1" | "true" | "yes");
+        let backend = {
+            let b = get("backend").to_ascii_lowercase();
+            if b.is_empty() { "socks".into() } else { b }
+        };
+        let username = {
+            let us = get("user");
+            let us = if us.is_empty() { get("username") } else { us };
+            let us = if us.is_empty() && !u.username().is_empty() {
+                percent_decode_str(u.username())
+            } else {
+                us
+            };
+            (!us.is_empty()).then_some(us)
+        };
+        let password = {
+            let pw = get("password");
+            let pw = if pw.is_empty() { get("pass") } else { pw };
+            let pw = if pw.is_empty() {
+                u.password().map(percent_decode_str).unwrap_or_default()
+            } else {
+                pw
+            };
+            (!pw.is_empty()).then_some(pw)
+        };
+
+        Ok(Self {
+            name,
+            domain,
+            resolvers,
+            doh,
+            dot,
+            sni,
+            allow_insecure,
+            backend,
+            username,
+            password,
+        })
+    }
+
+    pub fn print_info(&self) {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        println!("== Config ==");
+        println!("  Name       : {}", dash(&self.name));
+        println!("  Protocol   : slipstream (QUIC-over-DNS)");
+        println!("  Domain     : {}", self.domain);
+        println!("  Resolvers  : {}", self.resolvers.join(", "));
+        if let Some(ref d) = self.doh {
+            println!("  DoH        : {d}");
+        }
+        if let Some(ref d) = self.dot {
+            println!("  DoT        : {d}");
+        }
+        println!("  SNI        : {}", dash(&self.sni));
+        println!("  Backend    : {}", self.backend);
+    }
+}
+
+/// Parse standard `dnst://<domain>/<transport>/<backend>?pubkey=...&resolver=...#name`
+/// (`dnst-url-spec` used by `dnstm`, `SlipGate`, `NoizDNS`, `VayDNS`, and `Slipstream`).
+fn parse_dnst_spec_link(link: &str) -> Result<ProxyLink> {
+    let u = Url::parse(link.trim()).context("invalid dnst:// URI")?;
+    let domain = u
+        .host_str()
+        .ok_or_else(|| anyhow!("dnst:// link missing tunnel domain"))?
+        .trim_matches(|c| c == '[' || c == ']' || c == '.')
+        .to_string();
+    let name = u.fragment().map(percent_decode_str).unwrap_or_default();
+
+    let segs: Vec<String> = u
+        .path_segments()
+        .map(|it| {
+            it.filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let transport = segs.first().map(|s| s.as_str()).unwrap_or("dnstt");
+    let backend = segs.get(1).map(|s| s.as_str()).unwrap_or("socks").to_string();
+
+    let params: HashMap<String, String> = u
+        .query_pairs()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect();
+    let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+    let mut resolvers: Vec<String> = Vec::new();
+    for (k, v) in u.query_pairs() {
+        if matches!(k.to_ascii_lowercase().as_str(), "resolver" | "resolvers" | "dns") {
+            for item in v.split(',') {
+                let t = item.trim();
+                if !t.is_empty() {
+                    resolvers.push(t.to_string());
+                }
+            }
+        }
+    }
+    if resolvers.is_empty() {
+        resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+    }
+    let doh = (!get("doh").is_empty()).then(|| get("doh"));
+    let dot = (!get("dot").is_empty()).then(|| get("dot"));
+    let username = {
+        let s = get("user");
+        let s = if s.is_empty() { get("username") } else { s };
+        (!s.is_empty()).then_some(s)
+    };
+    let password = {
+        let s = get("password");
+        let s = if s.is_empty() { get("pass") } else { s };
+        (!s.is_empty()).then_some(s)
+    };
+
+    match transport {
+        "slipstream" | "quic" => Ok(ProxyLink::Slipstream(SlipstreamConfig {
+            name,
+            domain,
+            resolvers,
+            doh,
+            dot,
+            sni: get("sni"),
+            allow_insecure: !matches!(get("insecure").as_str(), "0" | "false" | "no"),
+            backend,
+            username,
+            password,
+        })),
+        "dnstt" | "noizdns" | "vaydns" | "" => {
+            let pubkey = {
+                let k = get("pubkey");
+                if !k.is_empty() { k } else { get("publickey") }
+            };
+            if pubkey.is_empty() {
+                bail!("dnst:// link for '{transport}' missing `pubkey` parameter");
+            }
+            let _ = crate::outbound::dnstunnel::dnstt::parse_dnstt_pubkey(&pubkey)?;
+            let client_id_size = get("clientid-size")
+                .parse::<usize>()
+                .or_else(|_| get("client_id_size").parse::<usize>())
+                .unwrap_or(8);
+            let mtu = get("mtu").parse::<usize>().ok().filter(|&m| m >= 48);
+            Ok(ProxyLink::Dnstt(DnsttConfig {
+                name,
+                domain,
+                pubkey,
+                resolvers,
+                doh,
+                dot,
+                client_id_size,
+                noiz: transport == "noizdns"
+                    || matches!(get("noiz").as_str(), "1" | "true" | "yes"),
+                mtu,
+                backend,
+                username,
+                password,
+            }))
+        }
+        other => bail!("unsupported dnst:// transport '{other}' (supported: dnstt, noizdns, vaydns, slipstream)"),
+    }
+}
+
+/// Parse `slipnet://<base64-payload>[#name]` exported by `anonvector/SlipNet`
+/// (supports Base64-encoded JSON profile objects as well as wrapped `dnst://`/`dnstt://`/`slipstream://` URIs).
+fn parse_slipnet_link(link: &str) -> Result<ProxyLink> {
+    let rest = link
+        .trim()
+        .strip_prefix("slipnet://")
+        .ok_or_else(|| anyhow!("SlipNet link must start with slipnet://"))?;
+    let (payload_raw, frag_name) = match rest.split_once('#') {
+        Some((p, f)) => (p.trim(), Some(percent_decode_str(f))),
+        None => (rest.trim(), None),
+    };
+
+    let decoded = decode_b64_utf8(payload_raw)
+        .context("decoding Base64 payload inside slipnet:// URI")?;
+    let trimmed = decoded.trim();
+
+    // Case 1: Embedded URI inside slipnet://
+    if trimmed.starts_with("dnst://")
+        || trimmed.starts_with("dnstt://")
+        || trimmed.starts_with("noizdns://")
+        || trimmed.starts_with("slipstream://")
+    {
+        return ProxyLink::parse(trimmed);
+    }
+
+    // Case 2: JSON profile object exported by SlipNet / SlipGate
+    if trimmed.starts_with('{') {
+        let v: serde_json::Value =
+            serde_json::from_str(trimmed).context("parsing JSON inside slipnet:// URI")?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| anyhow!("slipnet:// payload must be a JSON object"))?;
+
+        let str_any = |keys: &[&str]| -> String {
+            for k in keys {
+                if let Some(s) = obj.get(*k).and_then(|x| x.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+
+        let proto = str_any(&["tunnelType", "tunnel_type", "tunnel", "type", "protocol", "mode"])
+            .to_ascii_lowercase();
+        let domain = str_any(&["domain", "tunnelDomain", "tunnel_domain", "server", "host"]);
+        if domain.is_empty() {
+            bail!("slipnet:// JSON profile missing `domain` / `tunnelDomain`");
+        }
+        let name = {
+            let n = str_any(&["name", "remark", "tag", "title"]);
+            if !n.is_empty() {
+                n
+            } else {
+                frag_name.unwrap_or_default()
+            }
+        };
+
+        let mut resolvers: Vec<String> = Vec::new();
+        for key in ["resolvers", "dnsResolvers", "dns_resolvers", "resolver", "dnsServer", "dns_server"] {
+            if let Some(val) = obj.get(key) {
+                match val {
+                    serde_json::Value::String(s) => {
+                        for item in s.split(',') {
+                            let t = item.trim();
+                            if !t.is_empty() {
+                                resolvers.push(t.to_string());
+                            }
+                        }
+                    }
+                    serde_json::Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    resolvers.push(t.to_string());
+                                }
+                            } else if let Some(robj) = item.as_object() {
+                                if let Some(host) = robj.get("host").and_then(|x| x.as_str()) {
+                                    let port = robj.get("port").and_then(|x| x.as_u64()).unwrap_or(53);
+                                    resolvers.push(format!("{host}:{port}"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if resolvers.is_empty() {
+            resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+        }
+
+        let doh = {
+            let s = str_any(&["doh", "dohUrl", "doh_url"]);
+            (!s.is_empty()).then_some(s)
+        };
+        let dot = {
+            let s = str_any(&["dot", "dotServer", "dot_server"]);
+            (!s.is_empty()).then_some(s)
+        };
+        let username = {
+            let s = str_any(&["socksUsername", "socks_username", "username", "user"]);
+            (!s.is_empty()).then_some(s)
+        };
+        let password = {
+            let s = str_any(&["socksPassword", "socks_password", "password", "pass"]);
+            (!s.is_empty()).then_some(s)
+        };
+        let backend = {
+            let b = str_any(&["backend", "proxyType"]).to_ascii_lowercase();
+            if b.is_empty() { "socks".into() } else { b }
+        };
+
+        if proto.contains("slipstream") || proto.contains("quic") {
+            let sni = str_any(&["sni", "serverName", "server_name"]);
+            let allow_insecure = obj
+                .get("insecure")
+                .or_else(|| obj.get("allowInsecure"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            return Ok(ProxyLink::Slipstream(SlipstreamConfig {
+                name,
+                domain,
+                resolvers,
+                doh,
+                dot,
+                sni,
+                allow_insecure,
+                backend,
+                username,
+                password,
+            }));
+        }
+
+        // Default / DNSTT / NoizDNS / VayDNS
+        let pubkey = str_any(&["pubkey", "publicKey", "public_key", "dnsttPublicKey", "dnstt_public_key"]);
+        if pubkey.is_empty() {
+            bail!("slipnet:// DNSTT profile missing `pubkey` / `dnsttPublicKey`");
+        }
+        let _ = crate::outbound::dnstunnel::dnstt::parse_dnstt_pubkey(&pubkey)?;
+        let noiz = proto.contains("noiz")
+            || obj
+                .get("noiz")
+                .or_else(|| obj.get("noizdns"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+        let client_id_size = obj
+            .get("clientIdSize")
+            .or_else(|| obj.get("client_id_size"))
+            .and_then(|x| x.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(8);
+        let mtu = obj
+            .get("mtu")
+            .and_then(|x| x.as_u64())
+            .map(|v| v as usize)
+            .filter(|&m| m >= 48);
+
+        return Ok(ProxyLink::Dnstt(DnsttConfig {
+            name,
+            domain,
+            pubkey,
+            resolvers,
+            doh,
+            dot,
+            client_id_size,
+            noiz,
+            mtu,
+            backend,
+            username,
+            password,
+        }));
+    }
+
+    bail!("unrecognized slipnet:// payload (expected Base64 JSON profile or dnst/dnstt/slipstream URI)")
+}
+
+#[derive(Debug, Clone)]
 pub enum ProxyLink {
     Vmess(VmessConfig),
     Vless(VlessConfig),
@@ -802,6 +1363,8 @@ pub enum ProxyLink {
     Shadowsocks(ShadowsocksConfig),
     WireGuard(WireGuardConfig),
     Hysteria2(Hysteria2Config),
+    Dnstt(DnsttConfig),
+    Slipstream(SlipstreamConfig),
 }
 
 impl ProxyLink {
@@ -819,8 +1382,16 @@ impl ProxyLink {
             Ok(Self::WireGuard(WireGuardConfig::parse(trimmed)?))
         } else if trimmed.starts_with("hysteria2://") || trimmed.starts_with("hy2://") {
             Ok(Self::Hysteria2(Hysteria2Config::parse(trimmed)?))
+        } else if trimmed.starts_with("dnstt://") || trimmed.starts_with("noizdns://") {
+            Ok(Self::Dnstt(DnsttConfig::parse(trimmed)?))
+        } else if trimmed.starts_with("slipstream://") {
+            Ok(Self::Slipstream(SlipstreamConfig::parse(trimmed)?))
+        } else if trimmed.starts_with("dnst://") {
+            parse_dnst_spec_link(trimmed)
+        } else if trimmed.starts_with("slipnet://") {
+            parse_slipnet_link(trimmed)
         } else {
-            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, or hy2://)")
+            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, hy2://, dnstt://, noizdns://, slipstream://, dnst://, or slipnet://)")
         }
     }
 
@@ -834,6 +1405,11 @@ impl ProxyLink {
             || t.starts_with("wg://")
             || t.starts_with("hysteria2://")
             || t.starts_with("hy2://")
+            || t.starts_with("dnstt://")
+            || t.starts_with("noizdns://")
+            || t.starts_with("slipstream://")
+            || t.starts_with("dnst://")
+            || t.starts_with("slipnet://")
     }
 
     pub fn name(&self) -> &str {
@@ -844,6 +1420,8 @@ impl ProxyLink {
             Self::Shadowsocks(c) => &c.name,
             Self::WireGuard(c) => &c.name,
             Self::Hysteria2(c) => &c.name,
+            Self::Dnstt(c) => &c.name,
+            Self::Slipstream(c) => &c.name,
         }
     }
 
@@ -855,6 +1433,8 @@ impl ProxyLink {
             Self::Shadowsocks(c) => &c.address,
             Self::WireGuard(c) => &c.address,
             Self::Hysteria2(c) => &c.address,
+            Self::Dnstt(c) => &c.domain,
+            Self::Slipstream(c) => &c.domain,
         }
     }
 
@@ -866,6 +1446,7 @@ impl ProxyLink {
             Self::Shadowsocks(c) => c.port,
             Self::WireGuard(c) => c.port,
             Self::Hysteria2(c) => c.port,
+            Self::Dnstt(_) | Self::Slipstream(_) => 53,
         }
     }
 
@@ -877,6 +1458,8 @@ impl ProxyLink {
             Self::Shadowsocks(c) => c.print_info(),
             Self::WireGuard(c) => c.print_info(),
             Self::Hysteria2(c) => c.print_info(),
+            Self::Dnstt(c) => c.print_info(),
+            Self::Slipstream(c) => c.print_info(),
         }
     }
 
@@ -974,6 +1557,32 @@ impl ProxyLink {
                 obfs_salamander: c.obfs_salamander.clone(),
                 up_mbps: c.up_mbps,
                 down_mbps: c.down_mbps,
+            }),
+            Self::Dnstt(c) => Ok(OutboundConfig::Dnstt {
+                tag: tag.into(),
+                domain: c.domain.clone(),
+                pubkey: c.pubkey.clone(),
+                resolvers: c.resolvers.clone(),
+                doh: c.doh.clone(),
+                dot: c.dot.clone(),
+                client_id_size: c.client_id_size,
+                noiz: c.noiz,
+                mtu: c.mtu,
+                backend: c.backend.clone(),
+                username: c.username.clone(),
+                password: c.password.clone(),
+            }),
+            Self::Slipstream(c) => Ok(OutboundConfig::Slipstream {
+                tag: tag.into(),
+                domain: c.domain.clone(),
+                resolvers: c.resolvers.clone(),
+                doh: c.doh.clone(),
+                dot: c.dot.clone(),
+                sni: c.sni.clone(),
+                allow_insecure: c.allow_insecure,
+                backend: c.backend.clone(),
+                username: c.username.clone(),
+                password: c.password.clone(),
             }),
         }
     }
@@ -1242,6 +1851,56 @@ impl ProxyLink {
                 up_mbps: *up_mbps,
                 down_mbps: *down_mbps,
             }))),
+            OutboundConfig::Dnstt {
+                tag,
+                domain,
+                pubkey,
+                resolvers,
+                doh,
+                dot,
+                client_id_size,
+                noiz,
+                mtu,
+                backend,
+                username,
+                password,
+            } => Ok(Some(Self::Dnstt(DnsttConfig {
+                name: tag.clone(),
+                domain: domain.clone(),
+                pubkey: pubkey.clone(),
+                resolvers: resolvers.clone(),
+                doh: doh.clone(),
+                dot: dot.clone(),
+                client_id_size: *client_id_size,
+                noiz: *noiz,
+                mtu: *mtu,
+                backend: backend.clone(),
+                username: username.clone(),
+                password: password.clone(),
+            }))),
+            OutboundConfig::Slipstream {
+                tag,
+                domain,
+                resolvers,
+                doh,
+                dot,
+                sni,
+                allow_insecure,
+                backend,
+                username,
+                password,
+            } => Ok(Some(Self::Slipstream(SlipstreamConfig {
+                name: tag.clone(),
+                domain: domain.clone(),
+                resolvers: resolvers.clone(),
+                doh: doh.clone(),
+                dot: dot.clone(),
+                sni: sni.clone(),
+                allow_insecure: *allow_insecure,
+                backend: backend.clone(),
+                username: username.clone(),
+                password: password.clone(),
+            }))),
             OutboundConfig::Direct { .. } | OutboundConfig::Block { .. } => Ok(None),
         }
     }
@@ -1370,5 +2029,52 @@ mod tests {
         assert!(h.allow_insecure);
         assert_eq!(h.obfs_salamander.as_deref(), Some("obfs-secret"));
         assert_eq!(h.name, "Hy2 Fast");
+    }
+
+    #[test]
+    fn parses_dnstt_slipstream_dnst_and_slipnet_links() {
+        let pk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. dnstt://
+        let l1 = format!("dnstt://t.example.com?pubkey={pk}&resolver=198.51.100.1:53,198.51.100.2:53&noiz=1#Outage%20DNSTT");
+        let ProxyLink::Dnstt(d1) = ProxyLink::parse(&l1).unwrap() else {
+            panic!("expected dnstt");
+        };
+        assert_eq!(d1.domain, "t.example.com");
+        assert_eq!(d1.pubkey, pk);
+        assert!(d1.noiz);
+        assert_eq!(d1.resolvers, vec!["198.51.100.1:53", "198.51.100.2:53"]);
+        assert_eq!(d1.name, "Outage DNSTT");
+
+        // 2. dnst:// (standard dnst-url-spec)
+        let l2 = format!("dnst://t.example.com/noizdns/socks?pubkey={pk}&resolver=8.8.8.8:53&clientid-size=12#NoizSpec");
+        let ProxyLink::Dnstt(d2) = ProxyLink::parse(&l2).unwrap() else {
+            panic!("expected dnstt from dnst://");
+        };
+        assert!(d2.noiz);
+        assert_eq!(d2.client_id_size, 12);
+        assert_eq!(d2.name, "NoizSpec");
+
+        // 3. slipstream://
+        let l3 = "slipstream://s.example.com?resolver=1.1.1.1:53&sni=s.example.com#Slip%20QUIC";
+        let ProxyLink::Slipstream(s1) = ProxyLink::parse(l3).unwrap() else {
+            panic!("expected slipstream");
+        };
+        assert_eq!(s1.domain, "s.example.com");
+        assert_eq!(s1.resolvers, vec!["1.1.1.1:53"]);
+        assert_eq!(s1.name, "Slip QUIC");
+
+        // 4. slipnet:// Base64 JSON (SlipNet / SlipGate format)
+        let json_payload = format!(
+            r#"{{"name":"Iran Backup","tunnelType":"noizdns","tunnelDomain":"t.example.com","dnsttPublicKey":"{pk}","dnsResolvers":["198.51.100.10:53"]}}"#
+        );
+        let l4 = format!("slipnet://{}", URL_SAFE_NO_PAD.encode(json_payload));
+        let ProxyLink::Dnstt(d3) = ProxyLink::parse(&l4).unwrap() else {
+            panic!("expected dnstt from slipnet://");
+        };
+        assert_eq!(d3.name, "Iran Backup");
+        assert!(d3.noiz);
+        assert_eq!(d3.domain, "t.example.com");
+        assert_eq!(d3.resolvers, vec!["198.51.100.10:53"]);
     }
 }

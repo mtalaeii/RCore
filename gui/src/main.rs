@@ -4333,7 +4333,7 @@ impl App {
                                 theme::text_muted(light)
                             }),
                         text(&p.protocol)
-                            .width(Length::Fixed(68.0))
+                            .width(Length::Fixed(78.0))
                             .size(self.fs(11.0))
                             .wrapping(text::Wrapping::None)
                             .color(theme::accent(light)),
@@ -5877,7 +5877,7 @@ impl App {
             (
                 CoreEngine::Rcore,
                 "Recommended",
-                "100% pure-Rust core: VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, dual-stack TUN, GeoShield, and diagnostics.",
+                "100% pure-Rust core: VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, SlipNet (DNSTT/NoizDNS/Slipstream), dual-stack TUN, GeoShield, and diagnostics.",
                 "Auto-detect rcore in cores/ folder or PATH",
             ),
             (

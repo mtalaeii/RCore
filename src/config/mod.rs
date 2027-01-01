@@ -124,6 +124,8 @@ fn default_final() -> String { "proxy".into() }
 fn default_security() -> String { "aes-128-gcm".into() }
 fn default_wg_mtu() -> u16 { 1408 }
 fn default_wg_keepalive() -> u64 { 25 }
+fn default_dnstt_cid_size() -> usize { 8 }
+fn default_dns_backend() -> String { "socks".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -205,6 +207,49 @@ pub enum OutboundConfig {
         #[serde(default)]
         down_mbps: u64,
     },
+    Dnstt {
+        tag: String,
+        domain: String,
+        pubkey: String,
+        #[serde(default)]
+        resolvers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doh: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dot: Option<String>,
+        #[serde(default = "default_dnstt_cid_size")]
+        client_id_size: usize,
+        #[serde(default)]
+        noiz: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtu: Option<usize>,
+        #[serde(default = "default_dns_backend")]
+        backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    Slipstream {
+        tag: String,
+        domain: String,
+        #[serde(default)]
+        resolvers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doh: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dot: Option<String>,
+        #[serde(default)]
+        sni: String,
+        #[serde(default = "default_true")]
+        allow_insecure: bool,
+        #[serde(default = "default_dns_backend")]
+        backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
     Direct {
         tag: String,
     },
@@ -222,6 +267,8 @@ impl OutboundConfig {
             | Self::Shadowsocks { tag, .. }
             | Self::WireGuard { tag, .. }
             | Self::Hysteria2 { tag, .. }
+            | Self::Dnstt { tag, .. }
+            | Self::Slipstream { tag, .. }
             | Self::Direct { tag }
             | Self::Block { tag } => tag,
         }

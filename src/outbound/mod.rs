@@ -2,6 +2,7 @@
 
 pub mod block;
 pub mod direct;
+pub mod dnstunnel;
 pub mod hysteria2;
 pub mod shadowsocks;
 pub mod trojan;
@@ -196,6 +197,76 @@ pub async fn build_one(
                 *down_mbps,
                 bind_iface,
             )))
+        }
+        OutboundConfig::Dnstt {
+            tag,
+            domain,
+            pubkey,
+            resolvers,
+            doh,
+            dot,
+            client_id_size,
+            noiz,
+            mtu,
+            backend,
+            username,
+            password,
+        } => {
+            let transport = dnstunnel::resolve_dns_transport(
+                resolvers,
+                doh.as_deref(),
+                dot.as_deref(),
+                bypass_ips,
+            )
+            .await
+            .with_context(|| format!("dnstt outbound '{tag}'"))?;
+            let ob = dnstunnel::DnsttOutbound::new(
+                tag.clone(),
+                domain.clone(),
+                pubkey,
+                transport,
+                *client_id_size,
+                *noiz,
+                *mtu,
+                backend.clone(),
+                username.clone(),
+                password.clone(),
+                bind_iface,
+            )?;
+            Ok(Arc::new(ob))
+        }
+        OutboundConfig::Slipstream {
+            tag,
+            domain,
+            resolvers,
+            doh,
+            dot,
+            sni,
+            allow_insecure,
+            backend,
+            username,
+            password,
+        } => {
+            let transport = dnstunnel::resolve_dns_transport(
+                resolvers,
+                doh.as_deref(),
+                dot.as_deref(),
+                bypass_ips,
+            )
+            .await
+            .with_context(|| format!("slipstream outbound '{tag}'"))?;
+            let ob = dnstunnel::SlipstreamOutbound::new(
+                tag.clone(),
+                domain.clone(),
+                transport,
+                sni.clone(),
+                *allow_insecure,
+                backend.clone(),
+                username.clone(),
+                password.clone(),
+                bind_iface,
+            )?;
+            Ok(Arc::new(ob))
         }
     }
 }

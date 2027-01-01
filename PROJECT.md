@@ -11,7 +11,7 @@ Keep personal links/configs in gitignored files (`links.txt`, `config.json`, `*.
 ## Architecture
 ```
 src/
-  main.rs                    CLI: run | gen-config | sub | info | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/--tun/--socks/--http/--mixed/-L/--log-format/--log-file
+  main.rs                    CLI: run | gen-config | sub | info | dns-scan | tcping | ping | real-delay | ws | loss | all + global -c/-H/--sub-node/--tun/--socks/--http/--mixed/-L/--log-format/--log-file
   elevate.rs                 Cross-platform TUN & GeoShield elevation: Linux (sudo -> su root fallback) & Windows (one-time UAC `RcoreElevationService` Windows Service in `%ProgramData%\rcore\rcore-service.exe` + hidden `SW_HIDE` named-pipe log/shutdown relay with single-run UAC fallback)
   geoshield/                 100% pure-Rust built-in GeoShield privacy engine (zero external helpers):
     mod.rs                   GeoShieldConfig, lock-free Router GeoShieldPolicy (WebRTC STUN block, IPv6 leak block, fail-closed Kill Switch), live runtime & CLI leak audit
@@ -27,7 +27,7 @@ src/
   config/
     mod.rs                   CoreConfig (internal model + builder from share links)
     singbox.rs               Strict sing-box (1.11/1.12+) JSON parser & serializer (gen-config output + file/inline input)
-    share_link.rs            Unified `vless://` + `vmess://` + `trojan://` + `ss://` + `wg://` + `hy2://` share-link parser
+    share_link.rs            Unified `vless://` + `vmess://` + `trojan://` + `ss://` + `wg://` + `hy2://` + SlipNet (`dnstt://` / `noizdns://` / `slipstream://` / `dnst://` / `slipnet://`) share-link parser
     subscription.rs          Pure-Rust HTTP(S) subscription fetcher & parser (base64/plain links + sing-box JSON, `xray`/`sing-box`/custom headers)
     vmess_link.rs            `vmess://` v2rayN JSON parser
   transport/
@@ -53,6 +53,13 @@ src/
   hysteria2/
     protocol.rs              Pure-Rust QUIC varints, Salamander BLAKE2b-256 obfuscation, H3 `/auth` QPACK+Huffman, TCP `0x401`, UDP fragmentation
     mod.rs                   Native QUIC (`quinn` + `rustls`) Hysteria2 TCP & UDP outbound with Salamander `AsyncUdpSocket` & TUN loop pinning
+  dnstunnel/                 100% pure-Rust SlipNet DNS-tunneling stack (zero external binaries, zero C/FFI)
+    mod.rs                   RFC 1035 DNS TXT wire codec (Base32 lowercase, EDNS0 1232, 0x20 case randomization), multi-transport UDP/DoT/DoH exchanger with TUN pinning & bypass_ips, SOCKS5-over-tunnel handshake, parallel DNS resolver scanner (`rcore dns-scan`)
+    noise_nk.rs              Pure-Rust `Noise_NK_25519_ChaChaPoly_BLAKE2s` (`dnstt 2020-04-13` prologue, `[u16 BE]` framing)
+    kcp.rs                   Pure-Rust 24-byte LE `xtaci/kcp-go` ARQ reliability engine (`stream=true`, `nc=true`)
+    smux.rs                  Pure-Rust 8-byte LE `xtaci/smux` v1 client stream multiplexer
+    dnstt.rs                 DNSTT + NoizDNS DPI-evasion + VayDNS outbound (DNS TXT <-> KCP <-> Noise NK <-> smux <-> SOCKS5/raw)
+    slipstream.rs            Pure-Rust small-MTU QUIC v1 (`rustls::quic` + RFC 9000/9001, `ALPN = picoquic_sample`) over DNS TXT outbound (zero `picoquic` C FFI, fits inside 255B QNAME)
 
 gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + `tiny-skia` software renderer + canvas, zero `wgpu`/Vulkan bloat, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest

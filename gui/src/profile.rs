@@ -134,7 +134,7 @@ pub struct Profile {
     pub protocol: String,
     pub address: String,
     pub port: u16,
-    /// Raw share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`)
+    /// Raw share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`, `dnstt://`, `noizdns://`, `slipstream://`, `dnst://`, `slipnet://`)
     /// OR raw `sing-box` JSON object string.
     pub raw: String,
     #[serde(default)]
@@ -635,7 +635,8 @@ fn decode_b64_utf8(s: &str) -> Result<String> {
     String::from_utf8(bytes).context("Base64 is not UTF-8")
 }
 
-/// Parse one share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`)
+/// Parse one share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`, `hy2://`,
+/// `dnstt://`, `noizdns://`, `slipstream://`, `dnst://`, `slipnet://`)
 /// OR a raw `sing-box` JSON object into a `Profile`.
 pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
     let trimmed = raw.trim();
@@ -740,6 +741,121 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
         });
     }
 
+    if let Some(rest) = trimmed.strip_prefix("slipnet://") {
+        let (b64_part, frag) = match rest.split_once('#') {
+            Some((a, b)) => (a.trim(), Some(percent_decode(b))),
+            None => (rest.trim(), None),
+        };
+        let dec = decode_b64_utf8(b64_part).context("decoding slipnet:// base64")?;
+        let dt = dec.trim();
+        if dt.starts_with("dnst://")
+            || dt.starts_with("dnstt://")
+            || dt.starts_with("noizdns://")
+            || dt.starts_with("slipstream://")
+        {
+            let mut p = parse_profile_input(dt, group, id)?;
+            if let Some(f) = frag.filter(|s| !s.is_empty()) {
+                p.name = f;
+            }
+            p.raw = trimmed.to_string();
+            return Ok(p);
+        }
+        let v: Value = serde_json::from_str(dt).context("parsing slipnet:// JSON")?;
+        let str_any = |keys: &[&str]| -> String {
+            for k in keys {
+                if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        let dom = str_any(&["domain", "tunnelDomain", "tunnel_domain", "server", "host"]);
+        if dom.is_empty() {
+            bail!("slipnet:// missing domain");
+        }
+        let ttype = str_any(&["tunnelType", "tunnel_type", "tunnel", "type", "protocol", "mode"])
+            .to_ascii_lowercase();
+        let proto = if ttype.contains("slipstream") || ttype.contains("quic") {
+            "Slipstream"
+        } else if ttype.contains("noiz") {
+            "NoizDNS"
+        } else if ttype.contains("vay") {
+            "VayDNS"
+        } else {
+            "DNSTT"
+        };
+        let name = {
+            let n = str_any(&["name", "remark", "tag", "title"]);
+            if !n.is_empty() {
+                n
+            } else {
+                frag.filter(|s| !s.is_empty()).unwrap_or_else(|| dom.clone())
+            }
+        };
+        return Ok(Profile {
+            id,
+            name,
+            group: group.into(),
+            protocol: proto.into(),
+            address: dom,
+            port: 53,
+            raw: trimmed.to_string(),
+            latency_ms: None,
+            test_result: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            exit_ip: None,
+            exit_location: None,
+            unlocks: Vec::new(),
+            speed_mbps: None,
+        });
+    }
+
+    if trimmed.starts_with("dnst://") {
+        let u = Url::parse(trimmed).context("invalid dnst:// URI")?;
+        let dom = u
+            .host_str()
+            .ok_or_else(|| anyhow!("dnst:// URI missing tunnel domain"))?
+            .trim_matches(|c| c == '[' || c == ']' || c == '.')
+            .to_string();
+        let first_seg = u
+            .path_segments()
+            .and_then(|mut it| it.find(|s| !s.is_empty()))
+            .unwrap_or("dnstt")
+            .to_ascii_lowercase();
+        let proto = match first_seg.as_str() {
+            "slipstream" | "quic" => "Slipstream",
+            "noizdns" => "NoizDNS",
+            "vaydns" => "VayDNS",
+            _ => "DNSTT",
+        };
+        let name = u
+            .fragment()
+            .map(percent_decode)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dom.clone());
+        return Ok(Profile {
+            id,
+            name,
+            group: group.into(),
+            protocol: proto.into(),
+            address: dom,
+            port: 53,
+            raw: trimmed.to_string(),
+            latency_ms: None,
+            test_result: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            exit_ip: None,
+            exit_location: None,
+            unlocks: Vec::new(),
+            speed_mbps: None,
+        });
+    }
+
     let (proto_label, norm_url, default_port) = if trimmed.starts_with("vless://") {
         ("VLESS", trimmed.to_string(), 443u16)
     } else if trimmed.starts_with("trojan://") {
@@ -752,8 +868,15 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
         ("Hysteria2", format!("hysteria2://{rest}"), 443u16)
     } else if trimmed.starts_with("hysteria2://") {
         ("Hysteria2", trimmed.to_string(), 443u16)
+    } else if let Some(rest) = trimmed.strip_prefix("noizdns://") {
+        ("NoizDNS", format!("dnstt://{rest}"), 53u16)
+    } else if trimmed.starts_with("dnstt://") {
+        let is_noiz = trimmed.contains("noiz=1") || trimmed.contains("noiz=true");
+        (if is_noiz { "NoizDNS" } else { "DNSTT" }, trimmed.to_string(), 53u16)
+    } else if trimmed.starts_with("slipstream://") {
+        ("Slipstream", trimmed.to_string(), 53u16)
     } else {
-        bail!("unsupported link format (supported: vless://, vmess://, trojan://, ss://, wg://, hy2://, or sing-box JSON)");
+        bail!("unsupported link format (supported: vless://, vmess://, trojan://, ss://, wg://, hy2://, dnstt://, noizdns://, slipstream://, dnst://, slipnet://, or sing-box JSON)");
     };
 
     let u = Url::parse(&norm_url).with_context(|| format!("invalid {proto_label} URI"))?;
@@ -818,10 +941,16 @@ fn extract_first_outbound_meta(v: &Value) -> Option<(String, String, u16, String
         }
         let server = ob
             .get("server")
+            .or_else(|| ob.get("domain"))
             .and_then(|x| x.as_str())
             .unwrap_or("custom")
             .to_string();
-        let port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+        let default_port = if matches!(ty, "dnstt" | "noizdns" | "vaydns" | "slipstream") {
+            53
+        } else {
+            0
+        };
+        let port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(default_port) as u16;
         let tag = ob
             .get("tag")
             .and_then(|x| x.as_str())
@@ -845,6 +974,7 @@ pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Pr
                     let ty = ob.get("type").and_then(|x| x.as_str()).unwrap_or("proxy");
                     let server = ob
                         .get("server")
+                        .or_else(|| ob.get("domain"))
                         .and_then(|x| x.as_str())
                         .or_else(|| {
                             ob.get("peers")
@@ -1223,7 +1353,243 @@ pub fn share_link_to_singbox_outbound(raw: &str) -> Result<Value> {
         return Ok(Value::Object(obj));
     }
 
+    if t.starts_with("dnstt://")
+        || t.starts_with("noizdns://")
+        || t.starts_with("slipstream://")
+        || t.starts_with("dnst://")
+        || t.starts_with("slipnet://")
+    {
+        return dns_tunnel_link_to_outbound(t);
+    }
+
     bail!("unsupported share link for sing-box/rcore config generation")
+}
+
+fn dns_tunnel_link_to_outbound(raw: &str) -> Result<Value> {
+    let t = raw.trim();
+
+    // Unwrap slipnet:// Base64 JSON or embedded URI
+    if let Some(rest) = t.strip_prefix("slipnet://") {
+        let b64_part = rest.split('#').next().unwrap_or(rest).trim();
+        let dec = decode_b64_utf8(b64_part)?;
+        let dt = dec.trim();
+        if dt.starts_with("dnst://")
+            || dt.starts_with("dnstt://")
+            || dt.starts_with("noizdns://")
+            || dt.starts_with("slipstream://")
+        {
+            return dns_tunnel_link_to_outbound(dt);
+        }
+        let v: Value = serde_json::from_str(dt)?;
+        let str_any = |keys: &[&str]| -> String {
+            for k in keys {
+                if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        return s.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        let domain = str_any(&["domain", "tunnelDomain", "tunnel_domain", "server", "host"]);
+        let ttype = str_any(&["tunnelType", "tunnel_type", "tunnel", "type", "protocol", "mode"])
+            .to_ascii_lowercase();
+        let mut resolvers: Vec<String> = Vec::new();
+        for key in ["resolvers", "dnsResolvers", "dns_resolvers", "resolver", "dnsServer", "dns_server"] {
+            if let Some(val) = v.get(key) {
+                match val {
+                    Value::String(s) => {
+                        for item in s.split(',') {
+                            let s = item.trim();
+                            if !s.is_empty() {
+                                resolvers.push(s.to_string());
+                            }
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let s = s.trim();
+                                if !s.is_empty() {
+                                    resolvers.push(s.to_string());
+                                }
+                            } else if let Some(robj) = item.as_object() {
+                                if let Some(host) = robj.get("host").and_then(|x| x.as_str()) {
+                                    let port = robj.get("port").and_then(|x| x.as_u64()).unwrap_or(53);
+                                    resolvers.push(format!("{host}:{port}"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if resolvers.is_empty() {
+            resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+        }
+        let mut obj = Map::new();
+        obj.insert("tag".into(), json!("proxy"));
+        obj.insert("domain".into(), json!(domain));
+        obj.insert("resolvers".into(), json!(resolvers));
+        let doh = str_any(&["doh", "dohUrl", "doh_url"]);
+        if !doh.is_empty() {
+            obj.insert("doh".into(), json!(doh));
+        }
+        let dot = str_any(&["dot", "dotServer", "dot_server"]);
+        if !dot.is_empty() {
+            obj.insert("dot".into(), json!(dot));
+        }
+        let user = str_any(&["socksUsername", "socks_username", "username", "user"]);
+        if !user.is_empty() {
+            obj.insert("username".into(), json!(user));
+        }
+        let pass = str_any(&["socksPassword", "socks_password", "password", "pass"]);
+        if !pass.is_empty() {
+            obj.insert("password".into(), json!(pass));
+        }
+        let backend = str_any(&["backend", "proxyType"]).to_ascii_lowercase();
+        if !backend.is_empty() && backend != "socks" {
+            obj.insert("backend".into(), json!(backend));
+        }
+
+        if ttype.contains("slipstream") || ttype.contains("quic") {
+            obj.insert("type".into(), json!("slipstream"));
+            let sni = str_any(&["sni", "serverName", "server_name"]);
+            if !sni.is_empty() {
+                obj.insert("sni".into(), json!(sni));
+            }
+            let insecure = v
+                .get("insecure")
+                .or_else(|| v.get("allowInsecure"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            obj.insert("insecure".into(), json!(insecure));
+        } else {
+            obj.insert("type".into(), json!("dnstt"));
+            let pubkey = str_any(&["pubkey", "publicKey", "public_key", "dnsttPublicKey", "dnstt_public_key"]);
+            obj.insert("pubkey".into(), json!(pubkey));
+            if ttype.contains("noiz")
+                || v.get("noiz").or_else(|| v.get("noizdns")).and_then(|x| x.as_bool()).unwrap_or(false)
+            {
+                obj.insert("noiz".into(), json!(true));
+            }
+            if let Some(cid) = v.get("clientIdSize").or_else(|| v.get("client_id_size")).and_then(|x| x.as_u64()) {
+                obj.insert("client_id_size".into(), json!(cid));
+            }
+            if let Some(mtu) = v.get("mtu").and_then(|x| x.as_u64()) {
+                obj.insert("mtu".into(), json!(mtu));
+            }
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    let is_noiz_scheme = t.starts_with("noizdns://");
+    let norm = if let Some(rest) = t.strip_prefix("noizdns://") {
+        format!("dnstt://{rest}")
+    } else {
+        t.to_string()
+    };
+    let u = Url::parse(&norm)?;
+    let domain = u
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(|c| c == '[' || c == ']' || c == '.')
+        .to_string();
+    let params: HashMap<String, String> = u
+        .query_pairs()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+        .collect();
+    let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+
+    let mut resolvers: Vec<String> = Vec::new();
+    for (k, v) in u.query_pairs() {
+        if matches!(k.to_ascii_lowercase().as_str(), "resolver" | "resolvers" | "dns" | "dns_server") {
+            for item in v.split(',') {
+                let s = item.trim();
+                if !s.is_empty() {
+                    resolvers.push(s.to_string());
+                }
+            }
+        }
+    }
+    if resolvers.is_empty() {
+        resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+    }
+
+    let (is_slipstream, path_noiz, path_backend) = if t.starts_with("slipstream://") {
+        (true, false, String::new())
+    } else if t.starts_with("dnst://") {
+        let segs: Vec<String> = u
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).map(|s| s.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let tr = segs.first().map(|s| s.as_str()).unwrap_or("dnstt");
+        let bk = segs.get(1).cloned().unwrap_or_default();
+        (tr == "slipstream" || tr == "quic", tr == "noizdns", bk)
+    } else {
+        (false, is_noiz_scheme, String::new())
+    };
+
+    let mut obj = Map::new();
+    obj.insert("tag".into(), json!("proxy"));
+    obj.insert("domain".into(), json!(domain));
+    obj.insert("resolvers".into(), json!(resolvers));
+    if !get("doh").is_empty() {
+        obj.insert("doh".into(), json!(get("doh")));
+    }
+    if !get("dot").is_empty() {
+        obj.insert("dot".into(), json!(get("dot")));
+    }
+    let user = if !get("user").is_empty() { get("user") } else { get("username") };
+    if !user.is_empty() {
+        obj.insert("username".into(), json!(user));
+    }
+    let pass = if !get("password").is_empty() { get("password") } else { get("pass") };
+    if !pass.is_empty() {
+        obj.insert("password".into(), json!(pass));
+    }
+    let backend = if !path_backend.is_empty() { path_backend } else { get("backend") };
+    if !backend.is_empty() && backend != "socks" {
+        obj.insert("backend".into(), json!(backend));
+    }
+
+    if is_slipstream {
+        obj.insert("type".into(), json!("slipstream"));
+        if !get("sni").is_empty() {
+            obj.insert("sni".into(), json!(get("sni")));
+        }
+        let insecure = !matches!(get("insecure").as_str(), "0" | "false" | "no");
+        obj.insert("insecure".into(), json!(insecure));
+    } else {
+        obj.insert("type".into(), json!("dnstt"));
+        let mut pubkey = get("pubkey");
+        if pubkey.is_empty() {
+            pubkey = get("publickey");
+        }
+        if pubkey.is_empty() {
+            pubkey = get("pbk");
+        }
+        if pubkey.is_empty() && !u.username().is_empty() {
+            pubkey = percent_decode(u.username());
+        }
+        obj.insert("pubkey".into(), json!(pubkey));
+        if path_noiz
+            || matches!(get("noiz").as_str(), "1" | "true" | "yes")
+            || matches!(get("noizdns").as_str(), "1" | "true" | "yes")
+        {
+            obj.insert("noiz".into(), json!(true));
+        }
+        if let Ok(cid) = get("clientid-size").parse::<u64>().or_else(|_| get("client_id_size").parse::<u64>()) {
+            obj.insert("client_id_size".into(), json!(cid));
+        }
+        if let Ok(mtu) = get("mtu").parse::<u64>() {
+            obj.insert("mtu".into(), json!(mtu));
+        }
+    }
+
+    Ok(Value::Object(obj))
 }
 
 fn build_singbox_transport(net: &str, host: &str, path: &str, service_name: &str) -> Option<Value> {

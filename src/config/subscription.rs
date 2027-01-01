@@ -280,6 +280,34 @@ fn link_summary_parts(link: &ProxyLink) -> (&'static str, String, String, u16, S
             },
             "quic".into(),
         ),
+        ProxyLink::Dnstt(c) => (
+            if c.noiz { "noiz" } else { "dnstt" },
+            c.name.clone(),
+            c.domain.clone(),
+            53,
+            "noise-nk".into(),
+            if c.doh.is_some() {
+                "doh".into()
+            } else if c.dot.is_some() {
+                "dot".into()
+            } else {
+                "dns-txt".into()
+            },
+        ),
+        ProxyLink::Slipstream(c) => (
+            "slip",
+            c.name.clone(),
+            c.domain.clone(),
+            53,
+            "quic-tls".into(),
+            if c.doh.is_some() {
+                "doh".into()
+            } else if c.dot.is_some() {
+                "dot".into()
+            } else {
+                "dns-txt".into()
+            },
+        ),
     }
 }
 
@@ -360,7 +388,9 @@ impl SubscriptionResult {
                             | OutboundConfig::Trojan { tag, .. }
                             | OutboundConfig::Shadowsocks { tag, .. }
                             | OutboundConfig::WireGuard { tag, .. }
-                            | OutboundConfig::Hysteria2 { tag, .. } => Some(tag.clone()),
+                            | OutboundConfig::Hysteria2 { tag, .. }
+                            | OutboundConfig::Dnstt { tag, .. }
+                            | OutboundConfig::Slipstream { tag, .. } => Some(tag.clone()),
                             _ => None,
                         })
                         .collect();

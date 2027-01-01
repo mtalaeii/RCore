@@ -443,6 +443,46 @@ const ALLOWED_HYSTERIA2_OUTBOUND_KEYS: &[&str] = &[
     "fallback_network_type",
 ];
 
+const ALLOWED_DNSTT_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "domain",
+    "server",
+    "pubkey",
+    "public_key",
+    "resolvers",
+    "resolver",
+    "doh",
+    "dot",
+    "client_id_size",
+    "noiz",
+    "mtu",
+    "backend",
+    "username",
+    "password",
+    "bind_interface",
+];
+
+const ALLOWED_SLIPSTREAM_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "domain",
+    "server",
+    "resolvers",
+    "resolver",
+    "doh",
+    "dot",
+    "sni",
+    "server_name",
+    "insecure",
+    "allow_insecure",
+    "tls",
+    "backend",
+    "username",
+    "password",
+    "bind_interface",
+];
+
 const KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS: &[&str] = &[
     "hysteria",
     "tuic",
@@ -1448,6 +1488,166 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     down_mbps,
                 });
             }
+            "dnstt" | "noizdns" | "vaydns" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_DNSTT_OUTBOUND_KEYS,
+                    &format!("dnstt outbound '{tag}'"),
+                )?;
+                let domain = ob
+                    .get("domain")
+                    .or_else(|| ob.get("server"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("dnstt outbound '{tag}' missing string 'domain'"))?
+                    .to_string();
+                let pubkey = ob
+                    .get("pubkey")
+                    .or_else(|| ob.get("public_key"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("dnstt outbound '{tag}' missing string 'pubkey'"))?
+                    .to_string();
+                let mut resolvers = str_or_vec(ob.get("resolvers"));
+                if resolvers.is_empty() {
+                    resolvers = str_or_vec(ob.get("resolver"));
+                }
+                if resolvers.is_empty() {
+                    resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+                }
+                let doh = ob
+                    .get("doh")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let dot = ob
+                    .get("dot")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let client_id_size = ob
+                    .get("client_id_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(8);
+                let noiz = ty == "noizdns"
+                    || ob.get("noiz").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mtu = ob
+                    .get("mtu")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .filter(|&m| m >= 48);
+                let backend = ob
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("socks")
+                    .to_string();
+                let username = ob
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let password = ob
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+
+                outbounds.push(OutboundConfig::Dnstt {
+                    tag,
+                    domain,
+                    pubkey,
+                    resolvers,
+                    doh,
+                    dot,
+                    client_id_size,
+                    noiz,
+                    mtu,
+                    backend,
+                    username,
+                    password,
+                });
+            }
+            "slipstream" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_SLIPSTREAM_OUTBOUND_KEYS,
+                    &format!("slipstream outbound '{tag}'"),
+                )?;
+                let domain = ob
+                    .get("domain")
+                    .or_else(|| ob.get("server"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("slipstream outbound '{tag}' missing string 'domain'"))?
+                    .to_string();
+                let mut resolvers = str_or_vec(ob.get("resolvers"));
+                if resolvers.is_empty() {
+                    resolvers = str_or_vec(ob.get("resolver"));
+                }
+                if resolvers.is_empty() {
+                    resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+                }
+                let doh = ob
+                    .get("doh")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let dot = ob
+                    .get("dot")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let mut sni = ob
+                    .get("sni")
+                    .or_else(|| ob.get("server_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut allow_insecure = ob
+                    .get("insecure")
+                    .or_else(|| ob.get("allow_insecure"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if let Some(tls_val) = ob.get("tls") {
+                    if let Ok(SecurityConfig::Tls {
+                        sni: tsni,
+                        allow_insecure: tins,
+                        ..
+                    }) = parse_singbox_tls(Some(tls_val), &tag)
+                    {
+                        if !tsni.is_empty() {
+                            sni = tsni;
+                        }
+                        allow_insecure = tins;
+                    }
+                }
+                let backend = ob
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("socks")
+                    .to_string();
+                let username = ob
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let password = ob
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+
+                outbounds.push(OutboundConfig::Slipstream {
+                    tag,
+                    domain,
+                    resolvers,
+                    doh,
+                    dot,
+                    sni,
+                    allow_insecure,
+                    backend,
+                    username,
+                    password,
+                });
+            }
             "direct" => {
                 reject_unknown_keys(
                     ob,
@@ -1494,14 +1694,14 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                 skipped_singbox_outbounds.push(format!("{tag} ({other})"));
             }
             other => bail!(
-                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, wireguard, hysteria2, direct, block, selector, urltest)"
+                "unsupported outbound type '{other}' (currently supported: vmess, vless, trojan, shadowsocks, wireguard, hysteria2, dnstt, noizdns, vaydns, slipstream, direct, block, selector, urltest)"
             ),
         }
     }
 
     if outbounds.is_empty() && !skipped_singbox_outbounds.is_empty() {
         bail!(
-            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, wireguard, hysteria2, direct)",
+            "sing-box config has no supported outbound (only unsupported types found: {}; supported: vmess, vless, trojan, shadowsocks, wireguard, hysteria2, dnstt, slipstream, direct)",
             skipped_singbox_outbounds.join(", ")
         );
     }
@@ -2064,7 +2264,9 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
             | OutboundConfig::Trojan { tag, .. }
             | OutboundConfig::Shadowsocks { tag, .. }
             | OutboundConfig::WireGuard { tag, .. }
-            | OutboundConfig::Hysteria2 { tag, .. } => Some(tag.as_str()),
+            | OutboundConfig::Hysteria2 { tag, .. }
+            | OutboundConfig::Dnstt { tag, .. }
+            | OutboundConfig::Slipstream { tag, .. } => Some(tag.as_str()),
             _ => None,
         })
         .unwrap_or(cfg.route.final_outbound.as_str());
@@ -2385,6 +2587,94 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                     tls_obj.insert("insecure".into(), Value::Bool(true));
                 }
                 obj.insert("tls".into(), Value::Object(tls_obj));
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Dnstt {
+                tag,
+                domain,
+                pubkey,
+                resolvers,
+                doh,
+                dot,
+                client_id_size,
+                noiz,
+                mtu,
+                backend,
+                username,
+                password,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("dnstt".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("domain".into(), Value::String(domain.clone()));
+                obj.insert("pubkey".into(), Value::String(pubkey.clone()));
+                if !resolvers.is_empty() {
+                    obj.insert("resolvers".into(), json!(resolvers));
+                }
+                if let Some(d) = doh {
+                    obj.insert("doh".into(), Value::String(d.clone()));
+                }
+                if let Some(d) = dot {
+                    obj.insert("dot".into(), Value::String(d.clone()));
+                }
+                if *client_id_size != 8 {
+                    obj.insert("client_id_size".into(), json!(client_id_size));
+                }
+                if *noiz {
+                    obj.insert("noiz".into(), Value::Bool(true));
+                }
+                if let Some(m) = mtu {
+                    obj.insert("mtu".into(), json!(m));
+                }
+                if !backend.is_empty() && backend != "socks" {
+                    obj.insert("backend".into(), Value::String(backend.clone()));
+                }
+                if let Some(u) = username {
+                    obj.insert("username".into(), Value::String(u.clone()));
+                }
+                if let Some(p) = password {
+                    obj.insert("password".into(), Value::String(p.clone()));
+                }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Slipstream {
+                tag,
+                domain,
+                resolvers,
+                doh,
+                dot,
+                sni,
+                allow_insecure,
+                backend,
+                username,
+                password,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("slipstream".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("domain".into(), Value::String(domain.clone()));
+                if !resolvers.is_empty() {
+                    obj.insert("resolvers".into(), json!(resolvers));
+                }
+                if let Some(d) = doh {
+                    obj.insert("doh".into(), Value::String(d.clone()));
+                }
+                if let Some(d) = dot {
+                    obj.insert("dot".into(), Value::String(d.clone()));
+                }
+                if !sni.is_empty() {
+                    obj.insert("sni".into(), Value::String(sni.clone()));
+                }
+                obj.insert("insecure".into(), Value::Bool(*allow_insecure));
+                if !backend.is_empty() && backend != "socks" {
+                    obj.insert("backend".into(), Value::String(backend.clone()));
+                }
+                if let Some(u) = username {
+                    obj.insert("username".into(), Value::String(u.clone()));
+                }
+                if let Some(p) = password {
+                    obj.insert("password".into(), Value::String(p.clone()));
+                }
                 outbounds_out.push(Value::Object(obj));
             }
             OutboundConfig::Direct { tag } => {

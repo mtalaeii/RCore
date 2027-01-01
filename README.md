@@ -18,6 +18,10 @@ A **100% pure-Rust** proxy core, desktop GUI, and standalone server + Web GUI pa
   - **Shadowsocks** Classic AEAD (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) & **Shadowsocks 2022** (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`, multi-user EIH) TCP & UDP
   - **WireGuard** userspace tunnel (pure-Rust Noise_IKpsk2 + `smoltcp` TCP/UDP + in-tunnel anti-poisoning DNS + Cloudflare WARP `reserved`, zero root/kernel module needed)
   - **Hysteria2** (pure-Rust `quinn` QUIC + HTTP/3 `/auth` + Salamander BLAKE2b-256 obfuscation + multiplexed TCP & fragmented QUIC-datagram UDP)
+  - **SlipNet DNS Tunnels (Outage Survival)** — 100% pure-Rust (zero `dnstt-client` / `slipstream-client` / `picoquic` C FFI):
+    - **DNSTT / NoizDNS / VayDNS**: DNS TXT (UDP multi-resolver round-robin, DoT RFC 7858, DoH RFC 8484) ↔ `xtaci/kcp-go` ARQ ↔ `Noise_NK_25519_ChaChaPoly_BLAKE2s` ↔ `xtaci/smux` v1 ↔ SOCKS5/raw TCP (with NoizDNS randomized padding + 0x20 DNS case randomization and VayDNS custom client-ID size)
+    - **Slipstream (QUIC-over-DNS)**: Pure-Rust small-MTU RFC 9000/9001 QUIC v1 over `rustls::quic` (`ALPN = picoquic_sample`) fitting cleanly inside 255-byte RFC 1035 DNS QNAMEs
+    - **Parallel DNS Resolver Scanner (`rcore dns-scan`)**: Probes global & regional recursive resolvers in parallel to find working TXT resolvers during internet blackouts
   - **Direct** (with strict `SO_BINDTODEVICE` / `IP_UNICAST_IF` loop protection when TUN is active) & **Block**
 - **Pure-Rust Transports & Security**
   - **XTLS REALITY TLS 1.3** (post-quantum `X25519MLKEM768` + `X25519`, AES-256-GCM SessionId, HMAC-SHA512 cert auth, Ed25519 `CertificateVerify`)
@@ -26,7 +30,7 @@ A **100% pure-Rust** proxy core, desktop GUI, and standalone server + Web GUI pa
   - **Linux & Windows Dual-Stack TUN (IPv4 + IPv6)** (`smoltcp` + anti-poisoning DNS-over-TCP hijack + auto-elevation via Linux `sudo`/`su` or Windows UAC + auto-downloaded signed `wintun.dll` on Windows)
   - **SOCKS5** (TCP CONNECT + UDP ASSOCIATE + auth), **HTTP/HTTPS** (CONNECT + plain forwarding), and **Mixed** (single-port auto-detect)
 - **Routing, Subscriptions & Diagnostics**
-  - Accepts `vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`/`wireguard://`, `hy2://`/`hysteria2://`, **HTTP(S) subscriptions**, `.txt` link lists, and strict **`sing-box` 1.11/1.12+ JSON** (files & inline strings)
+  - Accepts `vless://`, `vmess://`, `trojan://`, `ss://`, `wg://`/`wireguard://`, `hy2://`/`hysteria2://`, `dnstt://`, `noizdns://`, `slipstream://`, `dnst://`, `slipnet://`, **HTTP(S) subscriptions**, `.txt` link lists, and strict **`sing-box` 1.11/1.12+ JSON** (files & inline strings)
   - Pure-Rust **`.srs` binary GeoIP / GeoSite rule-set engine** (remote detour download + cache + TUN reverse-DNS matching)
   - Diagnostics: `info`, `sub`, `tcping`, `ping`, `real-delay --url <SITE>`, `ws`, `loss`, `all`, and structured logging (`-L`, `--log-format`, `--log-file`)
 
@@ -106,6 +110,12 @@ rcore run -c "trojan://..."
 rcore run -c "ss://..."
 rcore run -c "wireguard://..."
 rcore run -c "hy2://..."
+rcore run -c "dnstt://t.example.com?pubkey=<64-hex>&resolver=8.8.8.8:53&noiz=1" --tun
+rcore run -c "slipstream://s.example.com?resolver=8.8.8.8:53" --tun
+rcore run -c "slipnet://<base64-profile>" --tun
+
+# Find working TXT recursive DNS resolvers during internet outages
+rcore dns-scan --domain t.example.com
 
 # 2. Full system tunnel (auto-elevates: Linux sudo/su prompt, Windows UAC prompt)
 rcore run -c "vless://..." --tun

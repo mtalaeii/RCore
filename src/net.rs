@@ -68,7 +68,18 @@ impl Ctx {
         let ob_cfg = link.to_outbound_config("probe")?;
         let mut bypass = Vec::new();
         let outbound = outbound::build_one(&ob_cfg, None, &mut bypass).await?;
-        let server = resolve(link.address(), link.port()).await?;
+        let server = match resolve(link.address(), link.port()).await {
+            Ok(sa) => sa,
+            Err(e) => {
+                // DNS-tunnel NS domains (dnstt / slipstream) often have no A/AAAA record;
+                // fall back to the resolved recursive DNS resolver IP in `bypass`.
+                if let Some(&ip) = bypass.first() {
+                    SocketAddr::new(ip, link.port())
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         Ok(Self {
             link,
             server,
