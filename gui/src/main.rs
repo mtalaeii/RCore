@@ -2251,8 +2251,8 @@ impl App {
                                 target_pid = parsed.id;
                                 self.state.profiles.push(parsed);
                                 self.state.selected_profile_id = Some(target_pid);
-                                self.selected_ids.clear();
-                                self.selected_ids.insert(target_pid);
+                                self.selected_profile_ids.clear();
+                                self.selected_profile_ids.insert(target_pid);
                             } else if let Some(p) =
                                 self.state.profiles.iter_mut().find(|x| x.id == target_pid)
                             {
@@ -2297,8 +2297,8 @@ impl App {
                             target_pid = new_id;
                             self.state.profiles.push(prof);
                             self.state.selected_profile_id = Some(new_id);
-                            self.selected_ids.clear();
-                            self.selected_ids.insert(new_id);
+                            self.selected_profile_ids.clear();
+                            self.selected_profile_ids.insert(new_id);
                             Ok(saved_name)
                         }
                         Err(e) => Err(e),
