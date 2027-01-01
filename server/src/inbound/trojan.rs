@@ -234,6 +234,7 @@ pub async fn handle_trojan(
                             continue;
                         }
                         let _ = udp_up.send_to(&payload, sa).await;
+                        guard.throttle(plen).await;
                         guard.record_up(plen as u64);
                     }
                 }
@@ -263,6 +264,7 @@ pub async fn handle_trojan(
                     if sw.write_all(&frame).await.is_err() {
                         break;
                     }
+                    guard.throttle(n).await;
                     guard.record_down(n as u64);
                 }
                 let _ = sw.shutdown().await;

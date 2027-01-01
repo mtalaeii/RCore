@@ -278,6 +278,21 @@ pub struct InboundConfig {
     pub hy2_down_mbps: u64,
     #[serde(default = "default_true")]
     pub sniffing: bool,
+    /// Per-config IP limit per user (0 = inherit user's max_ips; >0 = enforce stricter cap on this config).
+    #[serde(default)]
+    pub max_ips_per_user: u32,
+    /// Per-config behind-NAT/HWID device limit per user (0 = inherit user's max_devices).
+    #[serde(default)]
+    pub max_devices_per_user: u32,
+    /// Hard cap on total simultaneous distinct IPs across the entire config/inbound (0 = unlimited).
+    #[serde(default)]
+    pub max_total_ips: u32,
+    /// Policy when config-level IP/device limit is hit (defaults to strict Reject).
+    #[serde(default)]
+    pub ip_policy: IpPolicy,
+    /// Per-config speed limit in KB/s (1024 B/s, 0 = unlimited). Applied on top of user speed limit.
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
     #[serde(default)]
     pub remark: String,
 }

@@ -66,6 +66,12 @@ enum Commands {
         /// Optional public server domain or IP for generated share links
         #[arg(long)]
         public_host: Option<String>,
+        /// Optional initial admin username (default: admin)
+        #[arg(long)]
+        username: Option<String>,
+        /// Optional initial admin password (default: random 16 chars)
+        #[arg(long)]
+        password: Option<String>,
     },
     /// Remove systemd service and `/usr/local/bin/rcore-server`
     Uninstall {
@@ -99,7 +105,9 @@ async fn main() -> Result<()> {
         Commands::Install {
             panel_port,
             public_host,
-        } => install::cmd_install(&cli.data_dir, panel_port, public_host),
+            username,
+            password,
+        } => install::cmd_install(&cli.data_dir, panel_port, public_host, username, password),
         Commands::Uninstall { purge } => install::cmd_uninstall(&cli.data_dir, purge),
         Commands::ResetAdmin { username, password } => {
             install::cmd_reset_admin(&cli.data_dir, username, password)

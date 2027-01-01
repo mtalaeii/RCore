@@ -219,7 +219,7 @@ tr:hover td{background:rgba(255,255,255,.02)}
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Tag</th><th>Protocol</th><th>Listen : Port</th><th>Security / Transport</th><th>Active / Traffic</th><th>Status</th><th>Actions</th></tr>
+              <tr><th>Tag</th><th>Protocol</th><th>Listen : Port</th><th>Security / Transport</th><th>Config Limits</th><th>Active / Traffic</th><th>Status</th><th>Actions</th></tr>
             </thead>
             <tbody id="inboundsTbody"></tbody>
           </table>
@@ -233,13 +233,25 @@ tr:hover td{background:rgba(255,255,255,.02)}
         <h2>Live Connections &amp; NAT Device Inspector</h2>
         <button class="btn btn-sm" onclick="loadConnections()">Refresh Now</button>
       </div>
-      <div class="card">
+      <div class="card" style="margin-bottom:14px">
+        <h3>Active Connections</h3>
         <div class="table-wrap">
           <table>
             <thead>
               <tr><th>User</th><th>Client IP</th><th>Device / NAT Cluster</th><th>Inbound / Proto</th><th>Target</th><th>Up / Down</th><th>Action</th></tr>
             </thead>
             <tbody id="connsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Recent Blocked Connections (IP / Device / Quota)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Time</th><th>User</th><th>Config / Inbound</th><th>Client IP</th><th>Device</th><th>Reason</th></tr>
+            </thead>
+            <tbody id="eventsTbody"></tbody>
           </table>
         </div>
       </div>
@@ -558,10 +570,10 @@ function openUserModal(id){
     <div class="row">
       <div class="field"><label>Max Public IPs (0=∞)</label><input id="fUips" type="number" value="${u?.max_ips??2}"></div>
       <div class="field"><label>Max Devices (HWID+TSval)</label><input id="fUdevs" type="number" value="${u?.max_devices??2}"></div>
-      <div class="field"><label>Limit Policy</label><select id="fUpol"><option value="kick_oldest" ${(u?.ip_policy||'kick_oldest')==='kick_oldest'?'selected':''}>Kick Oldest (FIFO)</option><option value="reject" ${u?.ip_policy==='reject'?'selected':''}>Strict Reject</option></select></div>
+      <div class="field"><label>Limit Policy</label><select id="fUpol"><option value="reject" ${(u?.ip_policy||'reject')==='reject'?'selected':''}>Strict Reject (Block Extra)</option><option value="kick_oldest" ${u?.ip_policy==='kick_oldest'?'selected':''}>Kick Oldest (FIFO)</option></select></div>
     </div>
     <div class="row">
-      <div class="field"><label>Speed Limit (KB/s, 0=∞)</label><input id="fUspd" type="number" value="${u?.speed_limit_kbps??0}"></div>
+      <div class="field"><label>Speed Limit (KB/s · 1024 = 1 MB/s ≈ 8 Mbps, 0=∞)</label><input id="fUspd" type="number" value="${u?.speed_limit_kbps??0}"></div>
       <div class="field"><label>Egress Outbound</label><select id="fUob">${obOpts||'<option value="direct">direct</option>'}</select></div>
     </div>
     <div class="field"><label>Allowed Inbounds (all checked = unrestricted)</label><div>${inbChecks}</div></div>
@@ -721,7 +733,7 @@ async function saveTpl(){
     max_devices:Number(document.getElementById('tDevs').value||2),
     speed_limit_kbps:Number(document.getElementById('tSpd').value||0),
     reset_strategy:document.getElementById('tReset').value,
-    ip_policy:'kick_oldest', allowed_inbounds:[]
+    ip_policy:'reject', allowed_inbounds:[]
   })});
   closeModal(); toast('Template saved'); loadTemplates();
 }
@@ -730,12 +742,20 @@ async function delTpl(id){ await api('/templates/'+id,{method:'DELETE'}); loadTe
 // INBOUNDS
 async function loadInbounds(){
   INBOUNDS = await api('/inbounds');
-  document.getElementById('inboundsTbody').innerHTML = INBOUNDS.map(i=>`
+  document.getElementById('inboundsTbody').innerHTML = INBOUNDS.map(i=>{
+    const lims = [
+      i.max_ips_per_user ? `<span class="badge b-sky">IP/u:${i.max_ips_per_user}</span>` : '',
+      i.max_devices_per_user ? `<span class="badge b-purple">Dev/u:${i.max_devices_per_user}</span>` : '',
+      i.max_total_ips ? `<span class="badge b-amber">TotIP:${i.max_total_ips}</span>` : '',
+      i.speed_limit_kbps ? `<span class="badge b-green">${i.speed_limit_kbps} KB/s</span>` : '',
+    ].filter(Boolean).join(' ') || '<span style="color:var(--muted);font-size:12px">inherit user</span>';
+    return `
     <tr>
       <td><b>${esc(i.tag)}</b><div style="font-size:11px;color:var(--muted)">${esc(i.remark||'')}</div></td>
       <td><span class="badge b-sky">${esc(i.protocol.toUpperCase())}</span> ${i.flow?`<span class="badge b-purple">${esc(i.flow)}</span>`:''}</td>
       <td class="mono">${esc(i.listen)}:${i.port} ${i.shared_port_count>1?`<span class="badge b-purple">MUX ×${i.shared_port_count}</span>`:''}</td>
       <td><span class="badge b-muted">${esc(i.security)}</span> / <span class="badge b-muted">${esc(i.transport)}</span> ${i.ws_path?`<span class="mono">${esc(i.ws_path)}</span>`:''}</td>
+      <td>${lims}</td>
       <td>${i.active_conns||0} conn · ${fmtBytes((i.live_up_bytes||0)+(i.live_down_bytes||0))}</td>
       <td>${i.enabled?'<span class="badge b-green">enabled</span>':'<span class="badge b-muted">disabled</span>'}</td>
       <td><div class="row" style="gap:4px">
@@ -743,7 +763,8 @@ async function loadInbounds(){
         <button class="btn btn-sm btn-danger" onclick="deleteInbound('${i.id}')">Del</button>
       </div></td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
 }
 
 function openInboundModal(id){
@@ -803,6 +824,18 @@ function openInboundModal(id){
       <div class="field"><label>Salamander Obfs Password (opt)</label><input id="iHyObfs" value="${esc(i?.hy2_obfs_password||'')}"></div>
       <div class="field"><label>Down Mbps</label><input id="iHyDn" type="number" value="${i?.hy2_down_mbps||100}"></div>
     </div>
+    <div style="border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:12px">
+      <b style="font-size:13px;display:block;margin-bottom:8px">Config-Level IP, Device &amp; Speed Limits (Enforced Directly on Every Config Connection)</b>
+      <div class="row">
+        <div class="field"><label>Max IPs / User (0=use user limit)</label><input id="iMaxIpsU" type="number" value="${i?.max_ips_per_user||0}"></div>
+        <div class="field"><label>Max Devices / User (0=use user limit)</label><input id="iMaxDevsU" type="number" value="${i?.max_devices_per_user||0}"></div>
+        <div class="field"><label>Max Total IPs on Config (0=∞)</label><input id="iMaxTotIps" type="number" value="${i?.max_total_ips||0}"></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>Config Policy</label><select id="iIpPol"><option value="reject" ${(i?.ip_policy||'reject')==='reject'?'selected':''}>Strict Reject (Block Extra)</option><option value="kick_oldest" ${i?.ip_policy==='kick_oldest'?'selected':''}>Kick Oldest (FIFO)</option></select></div>
+        <div class="field"><label>Config Speed Limit (KB/s · 1024 = 1 MB/s ≈ 8 Mbps, 0=∞)</label><input id="iSpd" type="number" value="${i?.speed_limit_kbps||0}"></div>
+      </div>
+    </div>
     <div class="row" style="justify-content:flex-end">
       <button class="btn" onclick="closeModal()">Cancel</button>
       <button class="btn btn-primary" onclick="saveInbound('${i?.id||''}')">Save &amp; Hot Reload</button>
@@ -857,6 +890,11 @@ async function saveInbound(id){
     hy2_down_mbps: Number(document.getElementById('iHyDn').value||100),
     hy2_up_mbps: Number(document.getElementById('iHyDn').value||100),
     sniffing: true,
+    max_ips_per_user: Number(document.getElementById('iMaxIpsU').value||0),
+    max_devices_per_user: Number(document.getElementById('iMaxDevsU').value||0),
+    max_total_ips: Number(document.getElementById('iMaxTotIps').value||0),
+    ip_policy: document.getElementById('iIpPol').value,
+    speed_limit_kbps: Number(document.getElementById('iSpd').value||0),
     remark: '',
   };
   try{
@@ -867,9 +905,9 @@ async function saveInbound(id){
 }
 async function deleteInbound(id){ if(!confirm('Delete this inbound?')) return; await api('/inbounds/'+id,{method:'DELETE'}); toast('Inbound deleted'); loadInbounds(); loadStats(); }
 
-// LIVE CONNECTIONS
+// LIVE CONNECTIONS & BLOCK EVENTS
 async function loadConnections(){
-  const list = await api('/connections');
+  const [list, events] = await Promise.all([api('/connections'), api('/events')]);
   document.getElementById('connsTbody').innerHTML = list.map(c=>`
     <tr>
       <td><b>${esc(c.username)}</b></td>
@@ -881,6 +919,17 @@ async function loadConnections(){
       <td><button class="btn btn-sm btn-danger" onclick="kickConn(${c.conn_id})">Kick</button></td>
     </tr>
   `).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px">No active connections right now</td></tr>';
+
+  document.getElementById('eventsTbody').innerHTML = (events||[]).map(e=>`
+    <tr>
+      <td class="mono" style="color:var(--muted)">${new Date(e.timestamp*1000).toLocaleTimeString()}</td>
+      <td><b>${esc(e.username)}</b></td>
+      <td><span class="badge b-sky">${esc(e.inbound_tag)}</span></td>
+      <td class="mono">${esc(e.client_ip)}</td>
+      <td><span class="badge b-purple">${esc(e.device_label)}</span></td>
+      <td style="color:var(--red)">${esc(e.reason)}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px">No blocked connections recorded yet</td></tr>';
 }
 async function kickConn(id){ await api(`/connections/${id}/kick`,{method:'POST'}); toast('Connection kicked'); loadConnections(); }
 

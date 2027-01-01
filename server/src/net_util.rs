@@ -458,8 +458,6 @@ where
 
     let mut cancel_up = guard.cancel_rx.clone();
     let mut cancel_dn = guard.cancel_rx.clone();
-    let speed_up = guard.speed_limiter.clone();
-    let speed_dn = guard.speed_limiter.clone();
 
     let up = async {
         let mut buf = vec![0u8; 16 * 1024];
@@ -475,9 +473,7 @@ where
                     Ok(n) => n,
                 }
             };
-            if let Some(ref lim) = speed_up {
-                lim.throttle(n).await;
-            }
+            guard.throttle(n).await;
             if rw.write_all(&buf[..n]).await.is_err() {
                 break;
             }
@@ -500,9 +496,7 @@ where
                     Ok(n) => n,
                 }
             };
-            if let Some(ref lim) = speed_dn {
-                lim.throttle(n).await;
-            }
+            guard.throttle(n).await;
             if cw.write_all(&buf[..n]).await.is_err() {
                 break;
             }

@@ -165,21 +165,22 @@ impl SynTracker {
         window_secs: u64,
         enabled: bool,
     ) -> ResolvedNatDevice {
+        let peer_ip = crate::limiter::normalize_ip(peer.ip());
         if !enabled {
             return ResolvedNatDevice {
-                device_key: format!("ip:{}", peer.ip()),
-                device_label: peer.ip().to_string(),
+                device_key: format!("ip:{peer_ip}"),
+                device_label: peer_ip.to_string(),
                 os_family: "Unknown".to_string(),
                 nat_cluster_id: None,
             };
         }
 
-        let fp = match self.syn_map.remove(&(peer.ip(), peer.port())) {
+        let fp = match self.syn_map.remove(&(peer_ip, peer.port())) {
             Some((_, fp)) if fp.captured_at.elapsed() < Duration::from_secs(30) => fp,
             _ => {
                 return ResolvedNatDevice {
-                    device_key: format!("ip:{}", peer.ip()),
-                    device_label: peer.ip().to_string(),
+                    device_key: format!("ip:{peer_ip}"),
+                    device_label: peer_ip.to_string(),
                     os_family: "Unknown".to_string(),
                     nat_cluster_id: None,
                 };
@@ -192,7 +193,7 @@ impl SynTracker {
 
         let entry = self
             .nat_clusters
-            .entry(peer.ip())
+            .entry(peer_ip)
             .or_insert_with(|| Mutex::new(IpNatState::default()));
         let mut st = entry.lock().unwrap();
 
@@ -261,8 +262,8 @@ impl SynTracker {
         if let Some(idx) = matched_idx {
             let cid = st.clusters[idx].id;
             return ResolvedNatDevice {
-                device_key: format!("nat:{}#{}", peer.ip(), cid),
-                device_label: format!("{os} #{cid} ({})", peer.ip()),
+                device_key: format!("nat:{peer_ip}#{cid}"),
+                device_label: format!("{os} #{cid} ({peer_ip})"),
                 os_family: os.to_string(),
                 nat_cluster_id: Some(cid),
             };
@@ -285,8 +286,8 @@ impl SynTracker {
                     last_seen: now,
                 });
                 return ResolvedNatDevice {
-                    device_key: format!("nat:{}#{}", peer.ip(), cid),
-                    device_label: format!("{os} #{cid} ({})", peer.ip()),
+                    device_key: format!("nat:{peer_ip}#{cid}"),
+                    device_label: format!("{os} #{cid} ({peer_ip})"),
                     os_family: os.to_string(),
                     nat_cluster_id: Some(cid),
                 };
@@ -307,8 +308,8 @@ impl SynTracker {
         });
 
         ResolvedNatDevice {
-            device_key: format!("nat:{}#{}", peer.ip(), cid),
-            device_label: format!("{os} #{cid} ({})", peer.ip()),
+            device_key: format!("nat:{peer_ip}#{cid}"),
+            device_label: format!("{os} #{cid} ({peer_ip})"),
             os_family: os.to_string(),
             nat_cluster_id: Some(cid),
         }

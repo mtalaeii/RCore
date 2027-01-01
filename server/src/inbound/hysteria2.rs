@@ -864,6 +864,7 @@ async fn handle_hy2_udp_datagrams(
                         if conn_dn.send_datagram(Bytes::from(out)).is_err() {
                             break;
                         }
+                        guard_dn.throttle(n).await;
                         guard_dn.record_down(n as u64);
                     }
                 });
@@ -872,6 +873,7 @@ async fn handle_hy2_udp_datagrams(
         };
 
         let _ = sock.send_to(payload, dst_sa).await;
+        guard.throttle(payload.len()).await;
         guard.record_up(payload.len() as u64);
     }
 }

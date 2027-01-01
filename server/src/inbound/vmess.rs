@@ -472,8 +472,6 @@ pub async fn handle_vmess(
             let (mut rr, mut rw) = tokio::io::split(remote);
             let mut cancel_up = guard.cancel_rx.clone();
             let mut cancel_dn = guard.cancel_rx.clone();
-            let speed_up = guard.speed_limiter.clone();
-            let speed_dn = guard.speed_limiter.clone();
 
             let up = async {
                 let mut lb = [0u8; 2];
@@ -504,9 +502,7 @@ pub async fn handle_vmess(
                     if pt.is_empty() {
                         break; // EOF marker chunk
                     }
-                    if let Some(ref lim) = speed_up {
-                        lim.throttle(pt.len()).await;
-                    }
+                    guard.throttle(pt.len()).await;
                     if rw.write_all(&pt).await.is_err() {
                         break;
                     }
@@ -529,9 +525,7 @@ pub async fn handle_vmess(
                             Ok(n) => n,
                         }
                     };
-                    if let Some(ref lim) = speed_dn {
-                        lim.throttle(n).await;
-                    }
+                    guard.throttle(n).await;
                     let Ok(frame) = enc_codec.seal(&buf[..n]) else {
                         break;
                     };

@@ -160,6 +160,11 @@ impl ServerContext {
             device_label,
             os_family,
             target,
+            inbound_max_ips_per_user: inb.max_ips_per_user,
+            inbound_max_devices_per_user: inb.max_devices_per_user,
+            inbound_max_total_ips: inb.max_total_ips,
+            inbound_ip_policy: inb.ip_policy,
+            inbound_speed_limit_kbps: inb.speed_limit_kbps,
             enforce_nat_devices: enforce_nat,
             ip_ttl_secs: ip_ttl,
         })

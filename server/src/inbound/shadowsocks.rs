@@ -330,8 +330,6 @@ pub async fn handle_ss2022(
     let (mut rr, mut rw) = tokio::io::split(remote);
     let mut cancel_up = guard.cancel_rx.clone();
     let mut cancel_dn = guard.cancel_rx.clone();
-    let speed_up = guard.speed_limiter.clone();
-    let speed_dn = guard.speed_limiter.clone();
 
     let up = async {
         let mut len_ct = [0u8; 18]; // 2B len + 16B tag
@@ -361,9 +359,7 @@ pub async fn handle_ss2022(
             let Ok(pt) = dec.open(&body_ct) else {
                 break;
             };
-            if let Some(ref lim) = speed_up {
-                lim.throttle(pt.len()).await;
-            }
+            guard.throttle(pt.len()).await;
             if rw.write_all(&pt).await.is_err() {
                 break;
             }
@@ -387,9 +383,7 @@ pub async fn handle_ss2022(
                     Ok(n) => n,
                 }
             };
-            if let Some(ref lim) = speed_dn {
-                lim.throttle(n).await;
-            }
+            guard.throttle(n).await;
             if !sent_header {
                 // First downlink chunk carries response salt + fixed header (type=1, ts, req_salt, len) + body
                 let ts_now = SystemTime::now()

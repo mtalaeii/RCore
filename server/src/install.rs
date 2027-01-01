@@ -15,10 +15,16 @@ const BIN_DEST: &str = "/usr/local/bin/rcore-server";
 const SERVICE_PATH: &str = "/etc/systemd/system/rcore-server.service";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/rcore-server";
 
-pub fn cmd_install(data_dir: &Path, panel_port: Option<u16>, public_host: Option<String>) -> Result<()> {
+pub fn cmd_install(
+    data_dir: &Path,
+    panel_port: Option<u16>,
+    public_host: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (data_dir, panel_port, public_host);
+        let _ = (data_dir, panel_port, public_host, username, password);
         bail!("`rcore-server install` is supported on Linux VPS systems with systemd");
     }
 
@@ -27,6 +33,11 @@ pub fn cmd_install(data_dir: &Path, panel_port: Option<u16>, public_host: Option
         if unsafe { libc::geteuid() } != 0 {
             bail!("please run `sudo rcore-server install` as root");
         }
+
+        // Stop existing service before updating binary or state.json so it cannot overwrite state on exit
+        let _ = Command::new("systemctl")
+            .args(["stop", "rcore-server"])
+            .status();
 
         // 1. Copy current executable to /usr/local/bin/rcore-server
         let cur_exe = std::env::current_exe().context("locating current binary")?;
@@ -46,14 +57,45 @@ pub fn cmd_install(data_dir: &Path, panel_port: Option<u16>, public_host: Option
             .status();
 
         // 2. Initialize state.json with random strong credentials & default :443 REALITY inbound
-        let (store, init_creds) = Store::load_or_init(data_dir)?;
-        if panel_port.is_some() || public_host.is_some() {
+        let (store, mut init_creds) = Store::load_or_init(data_dir)?;
+        if panel_port.is_some()
+            || public_host.is_some()
+            || username.is_some()
+            || password.is_some()
+        {
             store.mutate(|s| {
                 if let Some(p) = panel_port {
                     s.panel.port = p;
                 }
                 if let Some(h) = public_host {
                     s.panel.public_host = h;
+                }
+                let old_root = s.panel.username.clone();
+                if let Some(ref u) = username {
+                    if !u.trim().is_empty() {
+                        s.panel.username = u.trim().to_string();
+                    }
+                }
+                if let Some(ref pw) = password {
+                    if !pw.is_empty() {
+                        let salt = generate_random_hex(16);
+                        let hash = hash_password(pw, &salt);
+                        s.panel.password_salt = salt.clone();
+                        s.panel.password_hash = hash.clone();
+                        s.panel.jwt_secret = generate_random_hex(32);
+                        sync_root_admin(&mut s.admins, &old_root, &s.panel.username, &salt, &hash);
+                        if let Some(ref mut c) = init_creds {
+                            c.username = s.panel.username.clone();
+                            c.password = pw.clone();
+                        }
+                    }
+                } else if username.is_some() {
+                    let salt = s.panel.password_salt.clone();
+                    let hash = s.panel.password_hash.clone();
+                    sync_root_admin(&mut s.admins, &old_root, &s.panel.username, &salt, &hash);
+                    if let Some(ref mut c) = init_creds {
+                        c.username = s.panel.username.clone();
+                    }
                 }
             })?;
         }
@@ -149,20 +191,82 @@ pub fn cmd_uninstall(data_dir: &Path, purge: bool) -> Result<()> {
     }
 }
 
-pub fn cmd_reset_admin(data_dir: &Path, username: Option<String>, password: Option<String>) -> Result<()> {
+/// Keep the root sudo admin record in `s.admins` synchronized with `s.panel`
+/// so old credentials cannot remain active in `s.admins`.
+pub fn sync_root_admin(
+    admins: &mut Vec<crate::model::AdminRecord>,
+    old_username: &str,
+    new_username: &str,
+    salt: &str,
+    hash: &str,
+) {
+    if let Some(a) = admins
+        .iter_mut()
+        .find(|a| a.username == old_username || a.username == new_username)
+    {
+        a.username = new_username.to_string();
+        a.password_salt = salt.to_string();
+        a.password_hash = hash.to_string();
+        a.is_sudo = true;
+    } else {
+        admins.push(crate::model::AdminRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            username: new_username.to_string(),
+            password_salt: salt.to_string(),
+            password_hash: hash.to_string(),
+            is_sudo: true,
+            created_at: crate::model::now_secs(),
+        });
+    }
+}
+
+pub fn cmd_reset_admin(
+    data_dir: &Path,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<()> {
+    // Stop running systemd service BEFORE mutating state.json so the running daemon's
+    // periodic flush or shutdown hook cannot overwrite our new password with stale RAM state.
+    #[cfg(target_os = "linux")]
+    let was_running = Command::new("systemctl")
+        .args(["is-active", "--quiet", "rcore-server"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    if was_running {
+        let _ = Command::new("systemctl")
+            .args(["stop", "rcore-server"])
+            .status();
+    }
+
     let (store, _) = Store::load_or_init(data_dir)?;
     let new_pass = password.unwrap_or_else(|| generate_random_alnum(16));
     let salt = generate_random_hex(16);
     let hash = hash_password(&new_pass, &salt);
     let (final_user, port, base) = store.mutate(|s| {
+        let old_user = s.panel.username.clone();
         if let Some(u) = username {
-            s.panel.username = u;
+            if !u.trim().is_empty() {
+                s.panel.username = u.trim().to_string();
+            }
         }
-        s.panel.password_salt = salt;
-        s.panel.password_hash = hash;
+        s.panel.password_salt = salt.clone();
+        s.panel.password_hash = hash.clone();
+        // Rotate signing secret to invalidate any old session tokens
+        s.panel.jwt_secret = generate_random_hex(32);
+        sync_root_admin(&mut s.admins, &old_user, &s.panel.username, &salt, &hash);
         (s.panel.username.clone(), s.panel.port, s.panel.base_path.clone())
     })?;
-    println!("Admin credentials updated:");
+
+    #[cfg(target_os = "linux")]
+    if was_running {
+        let _ = Command::new("systemctl")
+            .args(["start", "rcore-server"])
+            .status();
+    }
+
+    println!("Admin credentials updated (and rcore-server service reloaded if active):");
     println!("  Panel Path : :{port}{base}");
     println!("  Username   : {final_user}");
     println!("  Password   : {new_pass}");

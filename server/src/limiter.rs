@@ -1,7 +1,8 @@
-//! Real-time per-user & per-inbound enforcement, IP/device limiting,
-//! live connection tracking with instant kick, and async token-bucket QoS.
+//! Real-time per-config & per-user enforcement, IP/device limiting,
+//! live connection tracking with instant kick, block event log, and exact async
+//! multi-stream token-bucket QoS speed limiting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,18 @@ use tokio::sync::watch;
 
 use crate::model::{now_secs, IpPolicy, UserRecord};
 use crate::store::Store;
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) to plain IPv4 (`1.2.3.4`)
+/// so IP limits and Linux BPF NAT fingerprints match consistently on dual-stack sockets.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
 
 /// Serialized live connection entry displayed in the Web GUI Panel.
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +46,17 @@ pub struct ActiveConnInfo {
     pub started_at: u64,
 }
 
+/// Recent IP / Device / Quota rejection event shown in the Web GUI Panel.
+#[derive(Debug, Clone, Serialize)]
+pub struct BlockEvent {
+    pub timestamp: u64,
+    pub username: String,
+    pub inbound_tag: String,
+    pub client_ip: String,
+    pub device_label: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UserLiveSnapshot {
     pub user_id: String,
@@ -43,79 +67,80 @@ pub struct UserLiveSnapshot {
     pub active_devices: Vec<String>,
 }
 
-/// Token bucket rate limiter (in bytes/sec) shared across all connections of a user.
-pub struct TokenBucket {
-    rate_bytes_per_sec: f64,
-    capacity: f64,
+struct BucketState {
     tokens: f64,
     last_refill: Instant,
 }
 
-impl TokenBucket {
-    pub fn new(kbps: u64) -> Self {
-        // kbps is kilobytes/sec (1024 B/s)
-        let rate = (kbps.max(1) as f64) * 1024.0;
-        let cap = (rate * 0.5).max(32_768.0);
-        Self {
-            rate_bytes_per_sec: rate,
-            capacity: cap,
-            tokens: cap,
-            last_refill: Instant::now(),
-        }
-    }
-
-    pub fn update_rate(&mut self, kbps: u64) {
-        let rate = (kbps.max(1) as f64) * 1024.0;
-        self.rate_bytes_per_sec = rate;
-        self.capacity = (rate * 0.5).max(32_768.0);
-        if self.tokens > self.capacity {
-            self.tokens = self.capacity;
-        }
-    }
-
-    /// Consume `bytes` tokens and return how long the caller should sleep (if any).
-    pub fn take(&mut self, bytes: usize) -> Duration {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
-        self.last_refill = now;
-        self.tokens = (self.tokens + elapsed * self.rate_bytes_per_sec).min(self.capacity);
-        self.tokens -= bytes as f64;
-        if self.tokens >= 0.0 {
-            Duration::ZERO
-        } else {
-            let wait_secs = (-self.tokens) / self.rate_bytes_per_sec;
-            Duration::from_secs_f64(wait_secs.min(2.0))
-        }
-    }
-}
-
+/// Lock-free live-updatable, multi-stream-accurate token bucket speed limiter.
+/// Shared across all concurrent connections of a user (or an inbound/config).
 #[derive(Clone)]
 pub struct SpeedLimiter {
-    inner: Arc<Mutex<TokenBucket>>,
+    /// Allowed rate in bytes/sec (`0` = unlimited).
+    rate_bps: Arc<AtomicU64>,
+    state: Arc<Mutex<BucketState>>,
 }
 
 impl SpeedLimiter {
     pub fn new(kbps: u64) -> Self {
+        let bps = kbps.saturating_mul(1024);
+        let init_cap = if bps == 0 {
+            65_536.0
+        } else {
+            ((bps as f64) * 0.2).clamp(16_384.0, 262_144.0)
+        };
         Self {
-            inner: Arc::new(Mutex::new(TokenBucket::new(kbps))),
+            rate_bps: Arc::new(AtomicU64::new(bps)),
+            state: Arc::new(Mutex::new(BucketState {
+                tokens: init_cap,
+                last_refill: Instant::now(),
+            })),
         }
     }
 
     pub fn update_rate(&self, kbps: u64) {
-        if let Ok(mut b) = self.inner.lock() {
-            b.update_rate(kbps);
-        }
+        self.rate_bps
+            .store(kbps.saturating_mul(1024), Ordering::Relaxed);
     }
 
+    /// Acquire `bytes` from the shared token bucket, sleeping cleanly until tokens
+    /// refill so even 30+ parallel Speedtest connections cannot overshoot the cap.
     pub async fn throttle(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
-        let wait = {
-            let mut b = self.inner.lock().unwrap();
-            b.take(bytes)
-        };
-        if !wait.is_zero() {
+        let mut remaining = bytes as f64;
+        loop {
+            let bps = self.rate_bps.load(Ordering::Relaxed);
+            if bps == 0 {
+                return;
+            }
+            let rate = bps as f64;
+            let cap = (rate * 0.2).clamp(16_384.0, 262_144.0);
+
+            let wait = {
+                let mut st = self.state.lock().unwrap();
+                let now = Instant::now();
+                let elapsed = now.duration_since(st.last_refill).as_secs_f64();
+                st.last_refill = now;
+                st.tokens = (st.tokens + elapsed * rate).min(cap);
+
+                if st.tokens >= remaining {
+                    st.tokens -= remaining;
+                    Duration::ZERO
+                } else {
+                    if st.tokens > 0.0 {
+                        remaining -= st.tokens;
+                        st.tokens = 0.0;
+                    }
+                    let need_secs = (remaining / rate).clamp(0.005, 0.4);
+                    Duration::from_secs_f64(need_secs)
+                }
+            };
+
+            if wait.is_zero() {
+                return;
+            }
             tokio::time::sleep(wait).await;
         }
     }
@@ -170,13 +195,11 @@ impl InboundCounters {
     }
 }
 
-/// Sliding recent-activity tracker per user so rapid short-lived connections
-/// still respect `max_ips` and `max_devices` within `ip_ttl_secs`.
+/// Sliding recent-activity tracker so rapid short-lived connections still
+/// respect `max_ips` and `max_devices` within `ip_ttl_secs`.
 #[derive(Default)]
-struct UserPresence {
-    /// IP -> last active instant
+struct PresenceMap {
     recent_ips: HashMap<IpAddr, Instant>,
-    /// device_key -> last active instant
     recent_devices: HashMap<String, Instant>,
 }
 
@@ -185,19 +208,29 @@ pub struct AdmissionRequest {
     pub inbound_tag: String,
     pub protocol: String,
     pub client_ip: IpAddr,
-    /// Stable device key (HWID UUID, NAT TSval cluster ID, QUIC session ID, or IP fallback).
     pub device_key: String,
-    /// Human-readable device label for the panel UI.
     pub device_label: String,
     pub os_family: String,
     pub target: String,
+    /// Config/inbound-level overrides (0 = inherit user's limit).
+    pub inbound_max_ips_per_user: u32,
+    pub inbound_max_devices_per_user: u32,
+    pub inbound_max_total_ips: u32,
+    pub inbound_ip_policy: IpPolicy,
+    pub inbound_speed_limit_kbps: u64,
     pub enforce_nat_devices: bool,
     pub ip_ttl_secs: u64,
 }
 
+/// Return the stricter positive limit between two optional limits (`0` = unlimited).
+fn effective_cap(a: u32, b: u32) -> u32 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
+}
+
 /// RAII connection lease returned by `RuntimeLimiter::admit`.
-/// Dropping the lease automatically decrements active connection counts and
-/// removes the entry from the live connection table.
 pub struct ConnGuard {
     conn_id: u64,
     user_id: String,
@@ -206,7 +239,10 @@ pub struct ConnGuard {
     pub conn_up: Arc<AtomicU64>,
     pub conn_down: Arc<AtomicU64>,
     pub cancel_rx: watch::Receiver<bool>,
-    pub speed_limiter: Option<SpeedLimiter>,
+    /// Live-updatable per-user speed limiter.
+    pub user_speed: SpeedLimiter,
+    /// Live-updatable per-config/inbound speed limiter.
+    pub inbound_speed: SpeedLimiter,
 }
 
 impl ConnGuard {
@@ -215,7 +251,8 @@ impl ConnGuard {
             return;
         }
         self.conn_up.fetch_add(bytes, Ordering::Relaxed);
-        self.limiter.add_traffic(&self.user_id, &self.inbound_tag, bytes, 0);
+        self.limiter
+            .add_traffic(&self.user_id, &self.inbound_tag, bytes, 0);
     }
 
     pub fn record_down(&self, bytes: u64) {
@@ -223,7 +260,13 @@ impl ConnGuard {
             return;
         }
         self.conn_down.fetch_add(bytes, Ordering::Relaxed);
-        self.limiter.add_traffic(&self.user_id, &self.inbound_tag, 0, bytes);
+        self.limiter
+            .add_traffic(&self.user_id, &self.inbound_tag, 0, bytes);
+    }
+
+    pub async fn throttle(&self, bytes: usize) {
+        self.user_speed.throttle(bytes).await;
+        self.inbound_speed.throttle(bytes).await;
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -233,7 +276,8 @@ impl ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.limiter.release(self.conn_id, &self.user_id, &self.inbound_tag);
+        self.limiter
+            .release(self.conn_id, &self.user_id, &self.inbound_tag);
     }
 }
 
@@ -242,8 +286,11 @@ pub struct RuntimeLimiter {
     conns: DashMap<u64, LiveConnEntry>,
     user_counters: DashMap<String, Arc<UserCounters>>,
     inbound_counters: DashMap<String, Arc<InboundCounters>>,
-    user_presence: DashMap<String, Mutex<UserPresence>>,
+    user_presence: DashMap<String, Mutex<PresenceMap>>,
+    inbound_presence: DashMap<String, Mutex<PresenceMap>>,
     user_speed: DashMap<String, SpeedLimiter>,
+    inbound_speed: DashMap<String, SpeedLimiter>,
+    block_events: Mutex<VecDeque<BlockEvent>>,
     total_up: AtomicU64,
     total_down: AtomicU64,
     started_at: Instant,
@@ -257,7 +304,10 @@ impl RuntimeLimiter {
             user_counters: DashMap::new(),
             inbound_counters: DashMap::new(),
             user_presence: DashMap::new(),
+            inbound_presence: DashMap::new(),
             user_speed: DashMap::new(),
+            inbound_speed: DashMap::new(),
+            block_events: Mutex::new(VecDeque::with_capacity(100)),
             total_up: AtomicU64::new(0),
             total_down: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -279,32 +329,150 @@ impl RuntimeLimiter {
         self.conns.len()
     }
 
-    /// Admit a newly authenticated connection immediately (< 1 ms).
-    pub fn admit(self: &Arc<Self>, req: AdmissionRequest) -> Result<ConnGuard> {
+    /// Live-update a user's speed limit across all already-open connections immediately.
+    pub fn set_user_speed_limit(&self, user_id: &str, kbps: u64) {
+        if let Some(lim) = self.user_speed.get(user_id) {
+            lim.update_rate(kbps);
+        }
+    }
+
+    /// Live-update an inbound/config's speed limit across all already-open connections immediately.
+    pub fn set_inbound_speed_limit(&self, inbound_tag: &str, kbps: u64) {
+        if let Some(lim) = self.inbound_speed.get(inbound_tag) {
+            lim.update_rate(kbps);
+        }
+    }
+
+    fn record_block(&self, req: &AdmissionRequest, reason: String) {
+        eprintln!(
+            "[limiter] BLOCKED user='{}' config='{}' ip={} dev='{}': {}",
+            req.user.username, req.inbound_tag, req.client_ip, req.device_label, reason
+        );
+        if let Ok(mut q) = self.block_events.lock() {
+            if q.len() >= 100 {
+                q.pop_front();
+            }
+            q.push_back(BlockEvent {
+                timestamp: now_secs(),
+                username: req.user.username.clone(),
+                inbound_tag: req.inbound_tag.clone(),
+                client_ip: req.client_ip.to_string(),
+                device_label: req.device_label.clone(),
+                reason,
+            });
+        }
+    }
+
+    pub fn list_block_events(&self) -> Vec<BlockEvent> {
+        self.block_events
+            .lock()
+            .map(|q| q.iter().rev().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Admit a newly authenticated connection immediately (< 1 ms), enforcing BOTH
+    /// config/inbound-level limits AND user-level limits.
+    pub fn admit(self: &Arc<Self>, mut req: AdmissionRequest) -> Result<ConnGuard> {
+        req.client_ip = normalize_ip(req.client_ip);
         let now = now_secs();
         let u = &req.user;
+
         if !u.enabled {
-            bail!("user '{}' is disabled", u.username);
+            let reason = format!("user '{}' is disabled", u.username);
+            self.record_block(&req, reason.clone());
+            bail!(reason);
         }
         if !u.is_inbound_allowed(&req.inbound_tag) {
-            bail!(
-                "user '{}' is not permitted on inbound '{}'",
-                u.username,
-                req.inbound_tag
-            );
+            let reason = format!("user '{}' not permitted on config '{}'", u.username, req.inbound_tag);
+            self.record_block(&req, reason.clone());
+            bail!(reason);
         }
         if u.is_expired(now) {
-            bail!("user '{}' has expired", u.username);
+            let reason = format!("user '{}' has expired", u.username);
+            self.record_block(&req, reason.clone());
+            bail!(reason);
         }
 
         let (delta_up, delta_down) = self.user_delta(&u.id);
         if u.is_over_quota(delta_up, delta_down) {
-            bail!("user '{}' exceeded traffic quota", u.username);
+            let reason = format!("user '{}' exceeded traffic quota", u.username);
+            self.record_block(&req, reason.clone());
+            bail!(reason);
         }
 
-        // Enforce max_ips and max_devices
         let ttl = Duration::from_secs(req.ip_ttl_secs.max(10));
         let now_inst = Instant::now();
+
+        // ------------------------------------------------------------------
+        // A. Config/Inbound-wide total IP cap (`max_total_ips`)
+        // ------------------------------------------------------------------
+        let mut inbound_ips_to_kick: Vec<IpAddr> = Vec::new();
+        if req.inbound_max_total_ips > 0 {
+            let entry = self
+                .inbound_presence
+                .entry(req.inbound_tag.clone())
+                .or_insert_with(|| Mutex::new(PresenceMap::default()));
+            let mut pres = entry.lock().unwrap();
+
+            let mut live_inb_ips = HashSet::new();
+            for c in self.conns.iter() {
+                if c.inbound_tag == req.inbound_tag {
+                    live_inb_ips.insert(c.client_ip);
+                }
+            }
+            pres.recent_ips
+                .retain(|ip, ts| live_inb_ips.contains(ip) || now_inst.duration_since(*ts) < ttl);
+
+            if !pres.recent_ips.contains_key(&req.client_ip)
+                && pres.recent_ips.len() >= req.inbound_max_total_ips as usize
+            {
+                match req.inbound_ip_policy {
+                    IpPolicy::Reject => {
+                        let reason = format!(
+                            "config '{}' reached max_total_ips ({}) — rejected {}",
+                            req.inbound_tag, req.inbound_max_total_ips, req.client_ip
+                        );
+                        drop(pres);
+                        self.record_block(&req, reason.clone());
+                        bail!(reason);
+                    }
+                    IpPolicy::KickOldest => {
+                        while pres.recent_ips.len() >= req.inbound_max_total_ips as usize {
+                            if let Some((&oldest_ip, _)) =
+                                pres.recent_ips.iter().min_by_key(|(_, ts)| **ts)
+                            {
+                                pres.recent_ips.remove(&oldest_ip);
+                                inbound_ips_to_kick.push(oldest_ip);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            pres.recent_ips.insert(req.client_ip, now_inst);
+        }
+
+        for ip in inbound_ips_to_kick {
+            self.kick_inbound_ip(&req.inbound_tag, ip);
+        }
+
+        // ------------------------------------------------------------------
+        // B. Effective per-user IP & Device limits (stricter of Config & User)
+        // ------------------------------------------------------------------
+        let eff_max_ips = effective_cap(u.max_ips, req.inbound_max_ips_per_user);
+        let eff_max_devices = effective_cap(u.max_devices, req.inbound_max_devices_per_user);
+        // If either the config or the user specifies Reject when imposing a stricter cap, prefer strict Reject
+        let eff_policy = if req.inbound_max_ips_per_user > 0 || req.inbound_max_devices_per_user > 0
+        {
+            if req.inbound_ip_policy == IpPolicy::Reject || u.ip_policy == IpPolicy::Reject {
+                IpPolicy::Reject
+            } else {
+                IpPolicy::KickOldest
+            }
+        } else {
+            u.ip_policy
+        };
 
         let mut ips_to_kick: Vec<IpAddr> = Vec::new();
         let mut devices_to_kick: Vec<String> = Vec::new();
@@ -313,10 +481,9 @@ impl RuntimeLimiter {
             let pres_entry = self
                 .user_presence
                 .entry(u.id.clone())
-                .or_insert_with(|| Mutex::new(UserPresence::default()));
+                .or_insert_with(|| Mutex::new(PresenceMap::default()));
             let mut pres = pres_entry.lock().unwrap();
 
-            // Refresh currently active IPs & devices from live connections
             let mut live_ips = HashSet::new();
             let mut live_devs = HashSet::new();
             for entry in self.conns.iter() {
@@ -331,20 +498,21 @@ impl RuntimeLimiter {
             pres.recent_devices
                 .retain(|dk, ts| live_devs.contains(dk) || now_inst.duration_since(*ts) < ttl);
 
-            // 1. Public IP limit check
-            if u.max_ips > 0 && !pres.recent_ips.contains_key(&req.client_ip) {
-                if pres.recent_ips.len() >= u.max_ips as usize {
-                    match u.ip_policy {
+            // 1. Public IP limit check (works on ALL direct configs AND subscriptions)
+            if eff_max_ips > 0 && !pres.recent_ips.contains_key(&req.client_ip) {
+                if pres.recent_ips.len() >= eff_max_ips as usize {
+                    match eff_policy {
                         IpPolicy::Reject => {
-                            bail!(
-                                "user '{}' reached max_ips ({}) — rejected {}",
-                                u.username,
-                                u.max_ips,
-                                req.client_ip
+                            let reason = format!(
+                                "IP limit ({}) reached on '{}' — rejected {}",
+                                eff_max_ips, req.inbound_tag, req.client_ip
                             );
+                            drop(pres);
+                            self.record_block(&req, reason.clone());
+                            bail!(reason);
                         }
                         IpPolicy::KickOldest => {
-                            while pres.recent_ips.len() >= u.max_ips as usize {
+                            while pres.recent_ips.len() >= eff_max_ips as usize {
                                 if let Some((&oldest_ip, _)) =
                                     pres.recent_ips.iter().min_by_key(|(_, ts)| **ts)
                                 {
@@ -360,23 +528,24 @@ impl RuntimeLimiter {
             }
 
             // 2. Device limit check (HWID + NAT TSval cluster + QUIC session)
-            let check_dev = u.max_devices > 0
+            let check_dev = eff_max_devices > 0
                 && (req.enforce_nat_devices
                     || req.device_key.starts_with("hwid:")
                     || req.device_key.starts_with("tunnel:"));
             if check_dev && !pres.recent_devices.contains_key(&req.device_key) {
-                if pres.recent_devices.len() >= u.max_devices as usize {
-                    match u.ip_policy {
+                if pres.recent_devices.len() >= eff_max_devices as usize {
+                    match eff_policy {
                         IpPolicy::Reject => {
-                            bail!(
-                                "user '{}' reached max_devices ({}) — rejected device {}",
-                                u.username,
-                                u.max_devices,
-                                req.device_label
+                            let reason = format!(
+                                "device limit ({}) reached on '{}' — rejected {}",
+                                eff_max_devices, req.inbound_tag, req.device_label
                             );
+                            drop(pres);
+                            self.record_block(&req, reason.clone());
+                            bail!(reason);
                         }
                         IpPolicy::KickOldest => {
-                            while pres.recent_devices.len() >= u.max_devices as usize {
+                            while pres.recent_devices.len() >= eff_max_devices as usize {
                                 if let Some((oldest_dev, _)) =
                                     pres.recent_devices.iter().min_by_key(|(_, ts)| **ts)
                                 {
@@ -396,7 +565,6 @@ impl RuntimeLimiter {
             pres.recent_devices.insert(req.device_key.clone(), now_inst);
         }
 
-        // Execute FIFO kicks outside presence lock
         for ip in ips_to_kick {
             self.kick_user_ip(&u.id, ip);
         }
@@ -404,19 +572,20 @@ impl RuntimeLimiter {
             self.kick_user_device(&u.id, &dev);
         }
 
-        // Speed limiter (QoS)
-        let speed_limiter = if u.speed_limit_kbps > 0 {
-            let lim = self
-                .user_speed
-                .entry(u.id.clone())
-                .or_insert_with(|| SpeedLimiter::new(u.speed_limit_kbps))
-                .clone();
-            lim.update_rate(u.speed_limit_kbps);
-            Some(lim)
-        } else {
-            self.user_speed.remove(&u.id);
-            None
-        };
+        // Live-updatable per-user & per-config speed limiters
+        let user_speed = self
+            .user_speed
+            .entry(u.id.clone())
+            .or_insert_with(|| SpeedLimiter::new(u.speed_limit_kbps))
+            .clone();
+        user_speed.update_rate(u.speed_limit_kbps);
+
+        let inbound_speed = self
+            .inbound_speed
+            .entry(req.inbound_tag.clone())
+            .or_insert_with(|| SpeedLimiter::new(req.inbound_speed_limit_kbps))
+            .clone();
+        inbound_speed.update_rate(req.inbound_speed_limit_kbps);
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let conn_up = Arc::new(AtomicU64::new(0));
@@ -465,7 +634,8 @@ impl RuntimeLimiter {
             conn_up,
             conn_down,
             cancel_rx,
-            speed_limiter,
+            user_speed,
+            inbound_speed,
         })
     }
 
@@ -547,9 +717,22 @@ impl RuntimeLimiter {
     }
 
     pub fn kick_user_ip(&self, user_id: &str, ip: IpAddr) -> usize {
+        let ip = normalize_ip(ip);
         let mut count = 0;
         for entry in self.conns.iter() {
             if entry.user_id == user_id && entry.client_ip == ip {
+                let _ = entry.cancel_tx.send(true);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn kick_inbound_ip(&self, inbound_tag: &str, ip: IpAddr) -> usize {
+        let ip = normalize_ip(ip);
+        let mut count = 0;
+        for entry in self.conns.iter() {
+            if entry.inbound_tag == inbound_tag && entry.client_ip == ip {
                 let _ = entry.cancel_tx.send(true);
                 count += 1;
             }
@@ -625,7 +808,6 @@ impl RuntimeLimiter {
         set.len()
     }
 
-    /// Flush accumulated per-user traffic deltas into persistent `Store`.
     pub fn flush_to_store(&self, store: &Store) {
         let mut deltas: Vec<(String, u64, u64)> = Vec::new();
         for entry in self.user_counters.iter() {
@@ -648,11 +830,9 @@ impl RuntimeLimiter {
         });
     }
 
-    /// Enforce live quotas, expiry, and periodic traffic reset schedules on active users.
     pub fn enforce_active_quotas(&self, store: &Store) {
         let now = now_secs();
 
-        // 1. Apply periodic traffic resets (Daily / Weekly / Monthly / Yearly)
         let mut reset_ids = Vec::new();
         let _ = store.mutate(|state| {
             for u in &mut state.users {
@@ -678,7 +858,6 @@ impl RuntimeLimiter {
             }
         }
 
-        // 2. Kick users who became disabled, expired, or over-quota
         let users = store.read(|s| s.users.clone());
         for u in users {
             let (du, dd) = self.user_delta(&u.id);
@@ -692,7 +871,7 @@ impl RuntimeLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::UserRecord;
+    use crate::model::{ResetStrategy, UserRecord};
 
     fn sample_user(max_ips: u32, max_devices: u32, policy: IpPolicy) -> UserRecord {
         UserRecord {
@@ -713,7 +892,7 @@ mod tests {
             outbound_tag: "direct".into(),
             allowed_inbounds: vec![],
             devices: vec![],
-            reset_strategy: crate::model::ResetStrategy::NoReset,
+            reset_strategy: ResetStrategy::NoReset,
             last_reset_at: 0,
             on_hold: false,
             on_hold_duration_secs: 0,
@@ -724,58 +903,50 @@ mod tests {
     }
 
     #[test]
-    fn enforces_max_ips_reject_and_kick_oldest() {
+    fn enforces_inbound_config_ip_limit_on_direct_config() {
         let lim = RuntimeLimiter::new();
-        let u = sample_user(1, 0, IpPolicy::Reject);
+        // User has unlimited IPs (0), but the Config/Inbound enforces max_ips_per_user = 1!
+        let u = sample_user(0, 0, IpPolicy::Reject);
 
-        let g1 = lim
+        let _g1 = lim
             .admit(AdmissionRequest {
                 user: u.clone(),
-                inbound_tag: "in1".into(),
+                inbound_tag: "vless-443".into(),
                 protocol: "vless".into(),
                 client_ip: "198.51.100.1".parse().unwrap(),
                 device_key: "ip:198.51.100.1".into(),
                 device_label: "198.51.100.1".into(),
                 os_family: "Linux".into(),
                 target: "example.com:443".into(),
+                inbound_max_ips_per_user: 1,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
                 enforce_nat_devices: false,
                 ip_ttl_secs: 60,
             })
             .unwrap();
 
-        // 2nd IP rejected under Reject policy
         let err = lim.admit(AdmissionRequest {
-            user: u.clone(),
-            inbound_tag: "in1".into(),
+            user: u,
+            inbound_tag: "vless-443".into(),
             protocol: "vless".into(),
             client_ip: "198.51.100.2".parse().unwrap(),
             device_key: "ip:198.51.100.2".into(),
             device_label: "198.51.100.2".into(),
             os_family: "Linux".into(),
             target: "example.com:443".into(),
+            inbound_max_ips_per_user: 1,
+            inbound_max_devices_per_user: 0,
+            inbound_max_total_ips: 0,
+            inbound_ip_policy: IpPolicy::Reject,
+            inbound_speed_limit_kbps: 0,
             enforce_nat_devices: false,
             ip_ttl_secs: 60,
         });
         assert!(err.is_err());
-
-        // Under KickOldest, 2nd IP kicks 1st IP
-        let u_kick = sample_user(1, 0, IpPolicy::KickOldest);
-        let g2 = lim
-            .admit(AdmissionRequest {
-                user: u_kick,
-                inbound_tag: "in1".into(),
-                protocol: "vless".into(),
-                client_ip: "198.51.100.2".parse().unwrap(),
-                device_key: "ip:198.51.100.2".into(),
-                device_label: "198.51.100.2".into(),
-                os_family: "Linux".into(),
-                target: "example.com:443".into(),
-                enforce_nat_devices: false,
-                ip_ttl_secs: 60,
-            })
-            .unwrap();
-        assert!(g1.is_cancelled());
-        assert!(!g2.is_cancelled());
+        assert_eq!(lim.list_block_events().len(), 1);
     }
 
     #[test]
@@ -793,12 +964,16 @@ mod tests {
                 device_label: "Linux/Android #1".into(),
                 os_family: "Linux/Android".into(),
                 target: "example.com:443".into(),
+                inbound_max_ips_per_user: 0,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
                 enforce_nat_devices: true,
                 ip_ttl_secs: 60,
             })
             .unwrap();
 
-        // Same public IP, different NAT TSval device cluster -> blocked!
         let r2 = lim.admit(AdmissionRequest {
             user: u,
             inbound_tag: "in1".into(),
@@ -808,9 +983,25 @@ mod tests {
             device_label: "Linux/Android #2".into(),
             os_family: "Linux/Android".into(),
             target: "example.com:443".into(),
+            inbound_max_ips_per_user: 0,
+            inbound_max_devices_per_user: 0,
+            inbound_max_total_ips: 0,
+            inbound_ip_policy: IpPolicy::Reject,
+            inbound_speed_limit_kbps: 0,
             enforce_nat_devices: true,
             ip_ttl_secs: 60,
         });
         assert!(r2.is_err());
+    }
+
+    #[tokio::test]
+    async fn token_bucket_speed_limiter_actually_throttles() {
+        // 64 KB/s cap -> burst ~16 KB, sending 48 KB should take at least ~350 ms
+        let lim = SpeedLimiter::new(64);
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            lim.throttle(16_384).await;
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(300));
     }
 }

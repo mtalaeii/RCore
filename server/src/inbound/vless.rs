@@ -232,6 +232,7 @@ pub async fn handle_vless(
                     if udp.send(&pkt).await.is_err() {
                         break;
                     }
+                    guard.throttle(plen).await;
                     guard.record_up(plen as u64);
                 }
             };
@@ -258,6 +259,7 @@ pub async fn handle_vless(
                     if sw.write_all(&frame).await.is_err() {
                         break;
                     }
+                    guard.throttle(n).await;
                     guard.record_down(n as u64);
                 }
                 let _ = sw.shutdown().await;
@@ -460,7 +462,6 @@ pub async fn handle_vless_vision(
     // Uplink: unpad Vision blocks from client, switch reader to direct mode on CMD_PADDING_DIRECT
     let st_up = vision_state.clone();
     let mut cancel_up = guard.cancel_rx.clone();
-    let speed_up = guard.speed_limiter.clone();
     let up = async {
         let mut pending = leftover;
         let mut tmp = vec![0u8; 16 * 1024];
@@ -487,9 +488,7 @@ pub async fn handle_vless_vision(
                             {
                                 st_up.is_tls.store(true, Ordering::Release);
                             }
-                            if let Some(ref lim) = speed_up {
-                                lim.throttle(chunk.len()).await;
-                            }
+                            guard.throttle(chunk.len()).await;
                             if rem_w.write_all(&chunk).await.is_err() {
                                 return;
                             }
@@ -578,9 +577,7 @@ pub async fn handle_vless_vision(
             if unpadding {
                 pending.extend_from_slice(&tmp[..n]);
             } else {
-                if let Some(ref lim) = speed_up {
-                    lim.throttle(n).await;
-                }
+                guard.throttle(n).await;
                 if rem_w.write_all(&tmp[..n]).await.is_err() {
                     break;
                 }
@@ -593,7 +590,6 @@ pub async fn handle_vless_vision(
     // Downlink: prepend VLESS response [0x00, 0x00], apply Vision padding & direct-copy switch
     let st_dn = vision_state.clone();
     let mut cancel_dn = guard.cancel_rx.clone();
-    let speed_dn = guard.speed_limiter.clone();
     let dn = async {
         let mut buf = vec![0u8; 16 * 1024];
         let mut sent_vless_resp = false;
@@ -614,9 +610,7 @@ pub async fn handle_vless_vision(
                 }
             };
             let data = &buf[..n];
-            if let Some(ref lim) = speed_dn {
-                lim.throttle(n).await;
-            }
+            guard.throttle(n).await;
             guard.record_down(n as u64);
 
             if !padding_active {

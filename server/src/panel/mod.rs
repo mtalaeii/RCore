@@ -132,9 +132,10 @@ pub async fn run_panel_server(ctx: Arc<ServerContext>, engine: Arc<ServerEngine>
         .route("/nodes", get(api_list_nodes).post(api_create_node))
         .route("/nodes/:id", delete(api_delete_node))
         .route("/nodes/:id/ping", post(api_ping_node))
-        // Live Connections
+        // Live Connections & Block Events
         .route("/connections", get(api_list_connections))
         .route("/connections/:id/kick", post(api_kick_connection))
+        .route("/events", get(api_list_events))
         // Outbounds & Routing
         .route("/outbounds", get(api_list_outbounds).post(api_upsert_outbound))
         .route("/outbounds/:tag", delete(api_delete_outbound))
@@ -550,6 +551,16 @@ struct InboundPayload {
     #[serde(default = "default_true_v")]
     pub sniffing: bool,
     #[serde(default)]
+    pub max_ips_per_user: u32,
+    #[serde(default)]
+    pub max_devices_per_user: u32,
+    #[serde(default)]
+    pub max_total_ips: u32,
+    #[serde(default)]
+    pub ip_policy: IpPolicy,
+    #[serde(default)]
+    pub speed_limit_kbps: u64,
+    #[serde(default)]
     pub remark: String,
 }
 
@@ -623,6 +634,11 @@ fn normalize_inbound(id: String, mut p: InboundPayload) -> InboundConfig {
         hy2_up_mbps: p.hy2_up_mbps,
         hy2_down_mbps: p.hy2_down_mbps,
         sniffing: p.sniffing,
+        max_ips_per_user: p.max_ips_per_user,
+        max_devices_per_user: p.max_devices_per_user,
+        max_total_ips: p.max_total_ips,
+        ip_policy: p.ip_policy,
+        speed_limit_kbps: p.speed_limit_kbps,
         remark: p.remark,
     }
 }
@@ -682,6 +698,9 @@ async fn api_update_inbound(
     if !updated {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "inbound not found" })));
     }
+    st.ctx
+        .limiter
+        .set_inbound_speed_limit(&inb.tag, inb.speed_limit_kbps);
     st.engine.reload().await;
     (StatusCode::OK, Json(serde_json::to_value(inb).unwrap()))
 }
@@ -926,7 +945,7 @@ async fn api_bulk_create_users(
             let ip_pol = tpl
                 .as_ref()
                 .map(|t| t.ip_policy)
-                .unwrap_or(IpPolicy::KickOldest);
+                .unwrap_or(IpPolicy::Reject);
             let allowed = tpl
                 .as_ref()
                 .map(|t| t.allowed_inbounds.clone())
@@ -1049,6 +1068,8 @@ async fn api_update_user(
     if kicked {
         st.ctx.limiter.kick_user(&id);
     }
+    // Live-update speed limit immediately on already-open connections!
+    st.ctx.limiter.set_user_speed_limit(&id, p.speed_limit_kbps);
 
     match updated {
         Some(u) => (StatusCode::OK, Json(serde_json::to_value(u).unwrap())),
@@ -1378,6 +1399,14 @@ async fn api_kick_connection(
     (StatusCode::OK, Json(json!({ "kicked": ok })))
 }
 
+async fn api_list_events(State(st): State<PanelState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&st, &headers) {
+        return e;
+    }
+    let events = st.ctx.limiter.list_block_events();
+    (StatusCode::OK, Json(serde_json::to_value(events).unwrap()))
+}
+
 async fn api_list_outbounds(State(st): State<PanelState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&st, &headers) {
         return e;
@@ -1510,13 +1539,21 @@ async fn api_update_settings(
             s.panel.port = dto.panel_port;
         }
         s.panel.base_path = dto.base_path.trim().to_string();
+        let old_user = s.panel.username.clone();
         if !dto.username.trim().is_empty() {
             s.panel.username = dto.username.trim().to_string();
         }
         if !dto.new_password.is_empty() {
             let salt = generate_random_hex(16);
-            s.panel.password_hash = hash_password(&dto.new_password, &salt);
-            s.panel.password_salt = salt;
+            let hash = hash_password(&dto.new_password, &salt);
+            s.panel.password_hash = hash.clone();
+            s.panel.password_salt = salt.clone();
+            s.panel.jwt_secret = generate_random_hex(32);
+            crate::install::sync_root_admin(&mut s.admins, &old_user, &s.panel.username, &salt, &hash);
+        } else if s.panel.username != old_user {
+            let salt = s.panel.password_salt.clone();
+            let hash = s.panel.password_hash.clone();
+            crate::install::sync_root_admin(&mut s.admins, &old_user, &s.panel.username, &salt, &hash);
         }
         s.settings = dto.settings;
         s.sub_settings = dto.sub_settings;
