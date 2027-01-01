@@ -14,9 +14,12 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::inbound::ServerContext;
@@ -31,6 +34,9 @@ use crate::store::{
     issue_session_token, verify_password, verify_session_token,
 };
 use crate::transport::mux::ServerEngine;
+use crate::transport::tls::{
+    build_panel_tls_acceptor, validate_pem_pair, write_self_signed_pem_in_dir,
+};
 
 const PANEL_HTML: &str = include_str!("../../web/index.html");
 
@@ -38,6 +44,18 @@ const PANEL_HTML: &str = include_str!("../../web/index.html");
 pub struct PanelState {
     pub ctx: Arc<ServerContext>,
     pub engine: Arc<ServerEngine>,
+    pub reload_tx: watch::Sender<u64>,
+}
+
+impl PanelState {
+    pub fn schedule_panel_reload(&self) {
+        let tx = self.reload_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let next = tx.borrow().wrapping_add(1);
+            let _ = tx.send(next);
+        });
+    }
 }
 
 struct AuthedAdmin {
@@ -93,90 +111,157 @@ fn require_sudo(admin: &AuthedAdmin) -> Result<(), (StatusCode, Json<Value>)> {
     }
 }
 
-/// Start the embedded Web GUI Panel & Subscription HTTP server.
+/// Start the embedded Web GUI Panel & Subscription HTTP/HTTPS server with live hot-reload
+/// when domain, SSL certificate, port, or base path is updated.
 pub async fn run_panel_server(ctx: Arc<ServerContext>, engine: Arc<ServerEngine>) -> anyhow::Result<()> {
-    let (bind, port, base_path) = ctx
-        .store
-        .read(|s| (s.panel.bind.clone(), s.panel.port, s.panel.base_path.clone()));
-
-    let pstate = PanelState { ctx, engine };
-
-    let api_router = Router::new()
-        .route("/login", post(api_login))
-        .route("/me", get(api_me))
-        .route("/stats", get(api_stats))
-        // Inbounds (3x-ui style with nested clients & traffic reset)
-        .route("/inbounds", get(api_list_inbounds).post(api_create_inbound))
-        .route(
-            "/inbounds/:id",
-            put(api_update_inbound).delete(api_delete_inbound),
-        )
-        .route("/inbounds/:id/reset", post(api_reset_inbound_traffic))
-        .route("/inbounds/:id/clients", post(api_add_inbound_client))
-        // Users
-        .route("/users", get(api_list_users).post(api_create_user))
-        .route("/users/bulk", post(api_bulk_create_users))
-        .route("/users/delete-expired", post(api_delete_expired_users))
-        .route("/users/:id", put(api_update_user).delete(api_delete_user))
-        .route("/users/:id/reset", post(api_reset_user_traffic))
-        .route("/users/:id/revoke-sub", post(api_revoke_user_sub))
-        .route("/users/:id/kick", post(api_kick_user))
-        .route("/users/:id/kick-ip", post(api_kick_user_ip))
-        .route("/users/:id/links", get(api_user_links))
-        .route("/users/:id/devices/:hwid", delete(api_revoke_user_device))
-        // Templates
-        .route("/templates", get(api_list_templates).post(api_create_template))
-        .route("/templates/:id", delete(api_delete_template))
-        // Admins (RBAC)
-        .route("/admins", get(api_list_admins).post(api_create_admin))
-        .route("/admins/:id", delete(api_delete_admin))
-        // Remote Nodes
-        .route("/nodes", get(api_list_nodes).post(api_create_node))
-        .route("/nodes/:id", delete(api_delete_node))
-        .route("/nodes/:id/ping", post(api_ping_node))
-        // Live Connections & Block Events
-        .route("/connections", get(api_list_connections))
-        .route("/connections/:id/kick", post(api_kick_connection))
-        .route("/events", get(api_list_events))
-        // Outbounds & Routing
-        .route("/outbounds", get(api_list_outbounds).post(api_upsert_outbound))
-        .route("/outbounds/:tag", delete(api_delete_outbound))
-        .route("/routing", get(api_get_routing).put(api_update_routing))
-        // Settings & Backup & Keygen
-        .route("/settings", get(api_get_settings).put(api_update_settings))
-        .route("/backup/export", get(api_backup_export))
-        .route("/backup/import", post(api_backup_import))
-        .route("/keygen/reality", post(api_keygen_reality))
-        .route("/keygen/uuid", post(api_keygen_uuid))
-        .route("/keygen/ss2022", post(api_keygen_ss2022));
-
-    let clean_base = base_path.trim().trim_end_matches('/').to_string();
-    let app = if clean_base.is_empty() || clean_base == "/" {
-        Router::new()
-            .route("/", get(serve_panel_html))
-            .route("/sub/:token", get(serve_subscription))
-            .nest("/api", api_router)
-            .with_state(pstate)
-    } else {
-        let base_slash = format!("{clean_base}/");
-        let base_api = format!("{clean_base}/api");
-        Router::new()
-            .route(&clean_base, get(serve_panel_html))
-            .route(&base_slash, get(serve_panel_html))
-            .route("/sub/:token", get(serve_subscription))
-            .nest(&base_api, api_router)
-            .with_state(pstate)
+    let (reload_tx, mut reload_rx) = watch::channel(0u64);
+    let pstate = PanelState {
+        ctx: ctx.clone(),
+        engine,
+        reload_tx,
     };
 
-    let addr = format!("{bind}:{port}");
-    let listener = TcpListener::bind(&addr).await?;
-    eprintln!(
-        "[panel] Web GUI Panel listening on http://{addr}{}",
-        if clean_base.is_empty() { "/" } else { &clean_base }
-    );
-    eprintln!("[panel] Subscription endpoint active at http://{addr}/sub/<token>");
-    axum::serve(listener, app).await?;
-    Ok(())
+    loop {
+        let panel_cfg = ctx.store.read(|s| s.panel.clone());
+        let bind = panel_cfg.bind.clone();
+        let port = panel_cfg.port;
+        let clean_base = panel_cfg.base_path.trim().trim_end_matches('/').to_string();
+
+        let api_router = Router::new()
+            .route("/login", post(api_login))
+            .route("/me", get(api_me))
+            .route("/stats", get(api_stats))
+            // Inbounds (3x-ui style with nested clients & traffic reset)
+            .route("/inbounds", get(api_list_inbounds).post(api_create_inbound))
+            .route(
+                "/inbounds/:id",
+                put(api_update_inbound).delete(api_delete_inbound),
+            )
+            .route("/inbounds/:id/reset", post(api_reset_inbound_traffic))
+            .route("/inbounds/:id/clients", post(api_add_inbound_client))
+            // Users
+            .route("/users", get(api_list_users).post(api_create_user))
+            .route("/users/bulk", post(api_bulk_create_users))
+            .route("/users/delete-expired", post(api_delete_expired_users))
+            .route("/users/:id", put(api_update_user).delete(api_delete_user))
+            .route("/users/:id/reset", post(api_reset_user_traffic))
+            .route("/users/:id/revoke-sub", post(api_revoke_user_sub))
+            .route("/users/:id/kick", post(api_kick_user))
+            .route("/users/:id/kick-ip", post(api_kick_user_ip))
+            .route("/users/:id/links", get(api_user_links))
+            .route("/users/:id/devices/:hwid", delete(api_revoke_user_device))
+            // Templates
+            .route("/templates", get(api_list_templates).post(api_create_template))
+            .route("/templates/:id", delete(api_delete_template))
+            // Admins (RBAC)
+            .route("/admins", get(api_list_admins).post(api_create_admin))
+            .route("/admins/:id", delete(api_delete_admin))
+            // Remote Nodes
+            .route("/nodes", get(api_list_nodes).post(api_create_node))
+            .route("/nodes/:id", delete(api_delete_node))
+            .route("/nodes/:id/ping", post(api_ping_node))
+            // Live Connections & Block Events
+            .route("/connections", get(api_list_connections))
+            .route("/connections/:id/kick", post(api_kick_connection))
+            .route("/events", get(api_list_events))
+            // Outbounds & Routing
+            .route("/outbounds", get(api_list_outbounds).post(api_upsert_outbound))
+            .route("/outbounds/:tag", delete(api_delete_outbound))
+            .route("/routing", get(api_get_routing).put(api_update_routing))
+            // Settings, Domain & SSL Binding, Backup, Keygen
+            .route("/settings", get(api_get_settings).put(api_update_settings))
+            .route("/ssl/bind", post(api_ssl_bind))
+            .route("/ssl/self-signed", post(api_ssl_self_signed))
+            .route("/backup/export", get(api_backup_export))
+            .route("/backup/import", post(api_backup_import))
+            .route("/keygen/reality", post(api_keygen_reality))
+            .route("/keygen/uuid", post(api_keygen_uuid))
+            .route("/keygen/ss2022", post(api_keygen_ss2022));
+
+        let app = if clean_base.is_empty() || clean_base == "/" {
+            Router::new()
+                .route("/", get(serve_panel_html))
+                .route("/sub/:token", get(serve_subscription))
+                .nest("/api", api_router)
+                .with_state(pstate.clone())
+        } else {
+            let base_slash = format!("{clean_base}/");
+            let base_api = format!("{clean_base}/api");
+            Router::new()
+                .route(&clean_base, get(serve_panel_html))
+                .route(&base_slash, get(serve_panel_html))
+                .route("/sub/:token", get(serve_subscription))
+                .nest(&base_api, api_router)
+                .with_state(pstate.clone())
+        };
+
+        let tls_acceptor = if panel_cfg.tls_enabled {
+            match build_panel_tls_acceptor(&panel_cfg, ctx.store.data_dir()) {
+                Ok(acc) => Some(acc),
+                Err(e) => {
+                    eprintln!(
+                        "[panel] failed to load panel SSL cert ({e:#}); falling back to HTTP so panel stays reachable"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let scheme = if tls_acceptor.is_some() { "https" } else { "http" };
+        let addr = format!("{bind}:{port}");
+        let listener = TcpListener::bind(&addr).await?;
+        let display_host = if !panel_cfg.public_host.trim().is_empty() {
+            panel_cfg.public_host.trim().to_string()
+        } else {
+            bind.clone()
+        };
+        eprintln!(
+            "[panel] Web GUI Panel listening on {scheme}://{display_host}:{port}{}",
+            if clean_base.is_empty() { "/" } else { &clean_base }
+        );
+        eprintln!("[panel] Subscription endpoint active at {scheme}://{display_host}:{port}/sub/<token>");
+
+        loop {
+            tokio::select! {
+                biased;
+                res = reload_rx.changed() => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                    eprintln!("[panel] reloading panel listener for updated domain / SSL / port settings...");
+                    break;
+                }
+                accepted = listener.accept() => {
+                    let Ok((tcp, _peer)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let _ = tcp.set_nodelay(true);
+                    let app_clone = app.clone();
+                    let acc_clone = tls_acceptor.clone();
+                    tokio::spawn(async move {
+                        let svc = TowerToHyperService::new(app_clone);
+                        if let Some(acc) = acc_clone {
+                            if let Ok(tls_stream) = acc.accept(tcp).await {
+                                let io = TokioIo::new(tls_stream);
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, svc)
+                                    .await;
+                            }
+                        } else {
+                            let io = TokioIo::new(tcp);
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        }
+                    });
+                }
+            }
+        }
+        drop(listener);
+    }
 }
 
 async fn serve_panel_html() -> Html<&'static str> {
@@ -1473,10 +1558,13 @@ async fn api_user_links(
     let pub_host = sub::resolve_public_host(&snap, req_host);
     let links = sub::build_all_share_links(&snap, user, &user.uuid, &pub_host);
 
+    let scheme = if snap.panel.tls_enabled { "https" } else { "http" };
     let sub_base = if !snap.panel.sub_base_url.trim().is_empty() {
         snap.panel.sub_base_url.trim().trim_end_matches('/').to_string()
+    } else if !snap.panel.public_host.trim().is_empty() {
+        format!("{scheme}://{}:{}", snap.panel.public_host.trim(), snap.panel.port)
     } else {
-        format!("http://{req_host}")
+        format!("{scheme}://{req_host}")
     };
     let sub_url = format!("{sub_base}/sub/{}", user.sub_token);
 
@@ -1737,6 +1825,12 @@ struct SettingsDto {
     sub_base_url: String,
     panel_port: u16,
     base_path: String,
+    #[serde(default)]
+    tls_enabled: bool,
+    #[serde(default)]
+    cert_path: String,
+    #[serde(default)]
+    key_path: String,
     username: String,
     #[serde(default)]
     new_password: String,
@@ -1757,6 +1851,9 @@ async fn api_get_settings(State(st): State<PanelState>, headers: HeaderMap) -> i
         sub_base_url: s.panel.sub_base_url.clone(),
         panel_port: s.panel.port,
         base_path: s.panel.base_path.clone(),
+        tls_enabled: s.panel.tls_enabled,
+        cert_path: s.panel.cert_path.clone(),
+        key_path: s.panel.key_path.clone(),
         username: s.panel.username.clone(),
         new_password: String::new(),
         settings: s.settings.clone(),
@@ -1777,13 +1874,36 @@ async fn api_update_settings(
     if let Err(e) = require_sudo(&admin) {
         return e;
     }
+    if dto.tls_enabled && (!dto.cert_path.trim().is_empty() || !dto.key_path.trim().is_empty()) {
+        if let Err(e) = validate_pem_pair(&dto.cert_path, &dto.key_path) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid SSL certificate/key: {e:#}") })),
+            );
+        }
+    }
+    let mut needs_reload = false;
     let _ = st.ctx.store.mutate(|s| {
         s.panel.public_host = dto.public_host.trim().to_string();
         s.panel.sub_base_url = dto.sub_base_url.trim().to_string();
-        if dto.panel_port > 0 {
+        if dto.panel_port > 0 && dto.panel_port != s.panel.port {
             s.panel.port = dto.panel_port;
+            needs_reload = true;
         }
-        s.panel.base_path = dto.base_path.trim().to_string();
+        let new_bp = dto.base_path.trim().to_string();
+        if new_bp != s.panel.base_path {
+            s.panel.base_path = new_bp;
+            needs_reload = true;
+        }
+        if dto.tls_enabled != s.panel.tls_enabled
+            || dto.cert_path.trim() != s.panel.cert_path
+            || dto.key_path.trim() != s.panel.key_path
+        {
+            s.panel.tls_enabled = dto.tls_enabled;
+            s.panel.cert_path = dto.cert_path.trim().to_string();
+            s.panel.key_path = dto.key_path.trim().to_string();
+            needs_reload = true;
+        }
         let old_user = s.panel.username.clone();
         if !dto.username.trim().is_empty() {
             s.panel.username = dto.username.trim().to_string();
@@ -1803,7 +1923,161 @@ async fn api_update_settings(
         s.settings = dto.settings;
         s.sub_settings = dto.sub_settings;
     });
-    (StatusCode::OK, Json(json!({ "ok": true })))
+    if needs_reload {
+        st.schedule_panel_reload();
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "reloading_panel": needs_reload })))
+}
+
+#[derive(Deserialize)]
+struct BindDomainReq {
+    domain: String,
+    #[serde(default = "default_true_v")]
+    tls_enabled: bool,
+    #[serde(default)]
+    cert_path: String,
+    #[serde(default)]
+    key_path: String,
+    #[serde(default)]
+    generate_self_signed: bool,
+    #[serde(default = "default_true_v")]
+    apply_to_inbounds: bool,
+}
+
+async fn api_ssl_bind(
+    State(st): State<PanelState>,
+    headers: HeaderMap,
+    Json(req): Json<BindDomainReq>,
+) -> impl IntoResponse {
+    let admin = match require_auth(&st, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = require_sudo(&admin) {
+        return e;
+    }
+    let domain = req.domain.trim().to_string();
+    if domain.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "domain name is required" })),
+        );
+    }
+
+    let (cert_path, key_path) = if req.generate_self_signed {
+        match write_self_signed_pem_in_dir(st.ctx.store.data_dir(), &domain) {
+            Ok((c, k)) => (
+                c.to_string_lossy().to_string(),
+                k.to_string_lossy().to_string(),
+            ),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("generating self-signed cert failed: {e:#}") })),
+                );
+            }
+        }
+    } else {
+        (req.cert_path.trim().to_string(), req.key_path.trim().to_string())
+    };
+
+    if req.tls_enabled {
+        if cert_path.is_empty() || key_path.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "certificate and key paths are required when HTTPS is enabled (or choose self-signed)" })),
+            );
+        }
+        if let Err(e) = validate_pem_pair(&cert_path, &key_path) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid certificate/key PEM: {e:#}") })),
+            );
+        }
+    }
+
+    let mut updated_inbounds = 0usize;
+    let panel_url = st
+        .ctx
+        .store
+        .mutate(|s| {
+            s.panel.public_host = domain.clone();
+            s.panel.tls_enabled = req.tls_enabled;
+            s.panel.cert_path = cert_path.clone();
+            s.panel.key_path = key_path.clone();
+            let scheme = if req.tls_enabled { "https" } else { "http" };
+            s.panel.sub_base_url = format!("{scheme}://{domain}:{}", s.panel.port);
+
+            if req.apply_to_inbounds {
+                for inb in &mut s.inbounds {
+                    if inb.security == Security::Tls || inb.protocol == Protocol::Hysteria2 {
+                        inb.tls.sni = domain.clone();
+                        inb.tls.cert_path = cert_path.clone();
+                        inb.tls.key_path = key_path.clone();
+                        updated_inbounds += 1;
+                    }
+                }
+            }
+
+            format!("{scheme}://{domain}:{}{}", s.panel.port, s.panel.base_path)
+        })
+        .unwrap_or_default();
+
+    if req.apply_to_inbounds && updated_inbounds > 0 {
+        st.engine.reload().await;
+    }
+    st.schedule_panel_reload();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "panel_url": panel_url,
+            "cert_path": cert_path,
+            "key_path": key_path,
+            "updated_inbounds": updated_inbounds,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct SelfSignedReq {
+    #[serde(default)]
+    domain: String,
+}
+
+async fn api_ssl_self_signed(
+    State(st): State<PanelState>,
+    headers: HeaderMap,
+    Json(req): Json<SelfSignedReq>,
+) -> impl IntoResponse {
+    let admin = match require_auth(&st, &headers) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    if let Err(e) = require_sudo(&admin) {
+        return e;
+    }
+    let dom = if req.domain.trim().is_empty() {
+        st.ctx
+            .store
+            .read(|s| s.panel.public_host.clone())
+    } else {
+        req.domain.trim().to_string()
+    };
+    match write_self_signed_pem_in_dir(st.ctx.store.data_dir(), &dom) {
+        Ok((c, k)) => (
+            StatusCode::OK,
+            Json(json!({
+                "cert_path": c.to_string_lossy(),
+                "key_path": k.to_string_lossy(),
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("{e:#}") })),
+        ),
+    }
 }
 
 async fn api_backup_export(State(st): State<PanelState>, headers: HeaderMap) -> impl IntoResponse {

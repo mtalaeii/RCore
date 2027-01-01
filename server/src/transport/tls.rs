@@ -1,17 +1,20 @@
 //! Standard TLS 1.2/1.3 server acceptor using `tokio-rustls`.
 //! Supports PEM certificate/key files on disk OR automatic self-signed Ed25519
-//! certificates generated in memory.
+//! certificates generated in memory or written as PEM files.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
-use crate::model::TlsSettings;
+use crate::model::{PanelConfig, TlsSettings};
 use crate::net_util::{generate_self_signed_ed25519, BoxStream};
 
 pub fn build_tls_acceptor(tls: &TlsSettings) -> Result<TlsAcceptor> {
@@ -43,6 +46,90 @@ pub fn build_tls_acceptor(tls: &TlsSettings) -> Result<TlsAcceptor> {
     }
 
     Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+/// Build a `TlsAcceptor` for the Web GUI Panel HTTPS server.
+pub fn build_panel_tls_acceptor(panel: &PanelConfig, data_dir: &Path) -> Result<TlsAcceptor> {
+    let (certs, key) = if !panel.cert_path.trim().is_empty() && !panel.key_path.trim().is_empty() {
+        load_pem_cert_and_key(panel.cert_path.trim(), panel.key_path.trim())?
+    } else {
+        let domain = if panel.public_host.trim().is_empty() {
+            "localhost"
+        } else {
+            panel.public_host.trim()
+        };
+        let (cert_path, key_path) = write_self_signed_pem_in_dir(data_dir, domain)?;
+        load_pem_cert_and_key(&cert_path.to_string_lossy(), &key_path.to_string_lossy())?
+    };
+
+    #[allow(deprecated)]
+    let mut cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("building panel HTTPS rustls ServerConfig")?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(cfg)))
+}
+
+/// Validate that a PEM certificate + private key pair exists, parses cleanly,
+/// and builds a valid `rustls::ServerConfig`.
+pub fn validate_pem_pair(cert_path: &str, key_path: &str) -> Result<()> {
+    let (certs, key) = load_pem_cert_and_key(cert_path.trim(), key_path.trim())?;
+    #[allow(deprecated)]
+    let _ = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("certificate and private key do not match or are invalid")?;
+    Ok(())
+}
+
+fn der_to_pem(label: &str, der: &[u8]) -> String {
+    let b64 = STANDARD.encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+/// Generate a pure-Rust self-signed Ed25519 X.509 PEM certificate & private key
+/// for `domain` inside `<data_dir>/certs/`.
+pub fn write_self_signed_pem_in_dir(data_dir: &Path, domain: &str) -> Result<(PathBuf, PathBuf)> {
+    let clean_dom = if domain.trim().is_empty() {
+        "localhost"
+    } else {
+        domain.trim()
+    };
+    let safe_name: String = clean_dom
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let certs_dir = data_dir.join("certs");
+    fs::create_dir_all(&certs_dir)
+        .with_context(|| format!("creating {}", certs_dir.display()))?;
+
+    let cert_path = certs_dir.join(format!("{safe_name}.crt"));
+    let key_path = certs_dir.join(format!("{safe_name}.key"));
+    let (cert_der, key_der) = generate_self_signed_ed25519(clean_dom);
+
+    fs::write(&cert_path, der_to_pem("CERTIFICATE", &cert_der))
+        .with_context(|| format!("writing {}", cert_path.display()))?;
+    fs::write(&key_path, der_to_pem("PRIVATE KEY", &key_der))
+        .with_context(|| format!("writing {}", key_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok((cert_path, key_path))
 }
 
 pub fn load_pem_cert_and_key(

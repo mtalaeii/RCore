@@ -320,13 +320,38 @@ details.xui-sec[open] > summary{margin-bottom:10px}
 
     <!-- SETTINGS -->
     <section id="page-settings" class="hidden">
-      <div class="topbar"><h2>Settings &amp; Backup</h2></div>
+      <div class="topbar"><h2>Settings, Domain &amp; SSL</h2></div>
+      <div class="card" style="margin-bottom:16px">
+        <h3>Domain &amp; SSL Certificate Binding (Panel HTTPS + TLS/Hysteria2 Inbounds) <span id="sslStatusBadge" class="badge b-muted">HTTP</span></h3>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Bind your domain and PEM certificate to serve both the Web Panel and Subscription URLs over <b>HTTPS</b>, and optionally push the same domain &amp; certificate to all TLS and Hysteria2 inbounds in one click.</p>
+        <div class="row">
+          <div class="field"><label>Domain Name</label><input id="sslDomain" placeholder="vpn.example.com"></div>
+          <div class="field" style="flex:0 0 180px"><label>Panel HTTPS</label><select id="sslEnabled"><option value="1">Enabled (HTTPS)</option><option value="0">Disabled (HTTP)</option></select></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Certificate PEM Path (fullchain.pem)</label><input id="sslCertPath" class="mono" placeholder="/etc/letsencrypt/live/vpn.example.com/fullchain.pem"></div>
+          <div class="field"><label>Private Key PEM Path (privkey.pem)</label><input id="sslKeyPath" class="mono" placeholder="/etc/letsencrypt/live/vpn.example.com/privkey.pem"></div>
+        </div>
+        <div class="row" style="margin-bottom:12px;justify-content:space-between">
+          <label style="font-size:13px"><input type="checkbox" id="sslApplyInb" checked> Also bind this domain &amp; certificate to all TLS &amp; Hysteria2 inbounds</label>
+          <div class="row">
+            <button class="btn" type="button" onclick="genSelfSignedCert()">Generate Self-Signed Cert</button>
+            <button class="btn btn-primary" type="button" onclick="bindDomainSsl()">Bind Domain &amp; Apply SSL</button>
+          </div>
+        </div>
+        <div id="sslResultBox" class="codebox hidden"></div>
+      </div>
+
       <div class="grid g2">
         <div class="card">
           <h3>Server, Subscription &amp; NAT Device Settings</h3>
           <div class="row">
             <div class="field"><label>Public Server Domain / IP (for Share Links)</label><input id="setPubHost" placeholder="vpn.example.com"></div>
             <div class="field"><label>Subscription Base URL (optional)</label><input id="setSubBase" placeholder="https://sub.example.com"></div>
+          </div>
+          <div class="row">
+            <div class="field"><label>Panel Port</label><input id="setPanelPort" type="number" value="2053"></div>
+            <div class="field"><label>Panel Secret Base Path</label><input id="setBasePath" class="mono" placeholder="/p-xxxx"></div>
           </div>
           <div class="row">
             <div class="field"><label>Subscription Profile Title</label><input id="setSubTitle"></div>
@@ -1281,12 +1306,21 @@ async function saveOutbound(){
 }
 async function delOutbound(tag){ await api('/outbounds/'+encodeURIComponent(tag),{method:'DELETE'}); loadRoutingAndOutbounds(); }
 
-// SETTINGS & BACKUP
+// SETTINGS, DOMAIN & SSL, BACKUP
 async function loadSettings(){
   if(!ME.is_sudo) return;
   const d = await api('/settings');
   document.getElementById('setPubHost').value = d.public_host||'';
   document.getElementById('setSubBase').value = d.sub_base_url||'';
+  document.getElementById('setPanelPort').value = d.panel_port||2053;
+  document.getElementById('setBasePath').value = d.base_path||'';
+  document.getElementById('sslDomain').value = d.public_host||'';
+  document.getElementById('sslEnabled').value = d.tls_enabled ? '1' : '0';
+  document.getElementById('sslCertPath').value = d.cert_path||'';
+  document.getElementById('sslKeyPath').value = d.key_path||'';
+  const sb = document.getElementById('sslStatusBadge');
+  sb.textContent = d.tls_enabled ? 'HTTPS Active' : 'HTTP Only';
+  sb.className = 'badge ' + (d.tls_enabled ? 'b-green' : 'b-amber');
   document.getElementById('setSubTitle').value = d.sub_settings.profile_title||'';
   document.getElementById('setSubInt').value = d.sub_settings.update_interval_hours||12;
   document.getElementById('setSubSup').value = d.sub_settings.support_url||'';
@@ -1299,13 +1333,43 @@ async function loadSettings(){
   document.getElementById('setAdminPass').value = '';
   window._curSettings = d;
 }
+async function genSelfSignedCert(){
+  const dom = document.getElementById('sslDomain').value.trim() || document.getElementById('setPubHost').value.trim() || 'localhost';
+  try{
+    const r = await api('/ssl/self-signed',{method:'POST',body:JSON.stringify({domain:dom})});
+    document.getElementById('sslCertPath').value = r.cert_path;
+    document.getElementById('sslKeyPath').value = r.key_path;
+    document.getElementById('sslEnabled').value = '1';
+    toast('Self-signed PEM cert generated');
+  }catch(e){ toast('Error: '+e.message); }
+}
+async function bindDomainSsl(){
+  const domain = document.getElementById('sslDomain').value.trim();
+  const tls_enabled = document.getElementById('sslEnabled').value === '1';
+  const cert_path = document.getElementById('sslCertPath').value.trim();
+  const key_path = document.getElementById('sslKeyPath').value.trim();
+  const apply_to_inbounds = document.getElementById('sslApplyInb').checked;
+  try{
+    const r = await api('/ssl/bind',{method:'POST',body:JSON.stringify({
+      domain, tls_enabled, cert_path, key_path, generate_self_signed: false, apply_to_inbounds
+    })});
+    const box = document.getElementById('sslResultBox');
+    box.classList.remove('hidden');
+    box.textContent = `Bound successfully! Panel reloading at: ${r.panel_url} (updated ${r.updated_inbounds} TLS/Hysteria2 inbounds)`;
+    toast('Domain & SSL bound — panel reloading...');
+    setTimeout(()=>{ window.location.href = r.panel_url; }, 1200);
+  }catch(e){ toast('SSL Bind Error: '+e.message); }
+}
 async function saveSettings(){
   const cur = window._curSettings || {};
-  await api('/settings',{method:'PUT',body:JSON.stringify({
+  const r = await api('/settings',{method:'PUT',body:JSON.stringify({
     public_host: document.getElementById('setPubHost').value.trim(),
     sub_base_url: document.getElementById('setSubBase').value.trim(),
-    panel_port: cur.panel_port || 2053,
-    base_path: cur.base_path || '',
+    panel_port: Number(document.getElementById('setPanelPort').value||cur.panel_port||2053),
+    base_path: document.getElementById('setBasePath').value.trim(),
+    tls_enabled: document.getElementById('sslEnabled').value === '1',
+    cert_path: document.getElementById('sslCertPath').value.trim(),
+    key_path: document.getElementById('sslKeyPath').value.trim(),
     username: document.getElementById('setAdminUser').value.trim(),
     new_password: document.getElementById('setAdminPass').value,
     settings: {
@@ -1322,7 +1386,7 @@ async function saveSettings(){
       announce: document.getElementById('setSubAnn').value.trim(),
     }
   })});
-  toast('Settings saved');
+  toast(r.reloading_panel ? 'Settings saved — reloading panel listener...' : 'Settings saved');
 }
 async function exportBackup(){
   const d = await api('/backup/export');

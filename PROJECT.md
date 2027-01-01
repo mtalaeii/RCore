@@ -76,8 +76,9 @@ server/                      Completely separate Cargo workspace package (`rcore
   install.sh                 Zero-knowledge 1-line Linux VPS installer (auto-detects x86_64/aarch64 static musl binary + systemd setup)
   web/index.html             Self-contained Sky Blue Dark Glass PasarGuard-style Web GUI Panel embedded into the binary via `include_str!`
   src/
-    main.rs                  CLI: serve | install | uninstall | reset-admin | keygen | info + graceful SIGTERM/Ctrl-C traffic flush
-    model.rs                 Users (quota, expiry, on-hold, periodic traffic reset, max_ips, max_devices, IP policy, speed limit, per-user outbound, HWID devices), Inbounds, Templates, Multi-Admin RBAC, Remote Nodes, Routing
+    main.rs                  CLI: interactive `x-ui`-style menu (default) | serve | bind-domain | install | uninstall | reset-admin | keygen | info + graceful SIGTERM/Ctrl-C traffic flush
+    menu.rs                  Interactive colored `x-ui`-style terminal management menu (start/stop/restart/logs/reset-admin/port/path/domain+SSL binding/certbot/self-signed/keygen/backup) + scriptable `bind-domain`
+    model.rs                 Users (quota, expiry, on-hold, periodic traffic reset, max_ips, max_devices, IP policy, speed limit, per-user outbound, HWID devices), Inbounds (3x-ui fields + config-level IP/device/speed/quota/expiry limits), Templates, Multi-Admin RBAC, Remote Nodes, Routing
     store.rs                 Crash-safe atomic `state.json` store, iterative HMAC-SHA256 password KDF, stateless session tokens, X25519 REALITY & SS-2022 keygen
     syn_fp.rs                Pure-Rust Linux `AF_PACKET` + classic BPF TCP-SYN sniffer + RFC 7323 `TSval` linear clock clustering (detects distinct behind-NAT devices on same Wi-Fi in < 1 ms)
     limiter.rs               Instant (< 1 ms) Public IP + HWID + NAT-TSval + QUIC tunnel limiter (`Reject` / `KickOldest` FIFO), live connection registry with instant kick, shared per-user async TokenBucket QoS, periodic traffic reset

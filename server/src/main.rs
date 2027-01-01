@@ -12,6 +12,7 @@
 mod inbound;
 mod install;
 mod limiter;
+mod menu;
 mod model;
 mod net_util;
 mod panel;
@@ -49,7 +50,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the proxy server core + embedded Web GUI panel (default)
+    /// Open interactive x-ui-style terminal management menu (default when run with no args)
+    Menu,
+    /// Run the proxy server core + embedded Web GUI panel daemon (used by systemd)
     Serve {
         /// Override Web GUI panel listen port
         #[arg(long)]
@@ -57,6 +60,27 @@ enum Commands {
         /// Run headless proxy core only (disable Web GUI panel)
         #[arg(long)]
         no_panel: bool,
+    },
+    /// Bind a domain & SSL certificate to the Panel and (optionally) all TLS & Hysteria2 inbounds
+    BindDomain {
+        /// Domain name (e.g. vpn.example.com)
+        #[arg(long)]
+        domain: String,
+        /// Path to PEM certificate chain (fullchain.pem)
+        #[arg(long)]
+        cert: Option<String>,
+        /// Path to PEM private key (privkey.pem)
+        #[arg(long)]
+        key: Option<String>,
+        /// Generate a self-signed Ed25519 PEM certificate automatically
+        #[arg(long)]
+        self_signed: bool,
+        /// Disable HTTPS on the panel and revert to HTTP
+        #[arg(long)]
+        disable_tls: bool,
+        /// Also bind this domain & certificate to all TLS and Hysteria2 inbounds
+        #[arg(long, default_value_t = true)]
+        apply_inbounds: bool,
     },
     /// Zero-knowledge clean Linux VPS install (copies binary, creates systemd service, prints Panel URL)
     Install {
@@ -98,10 +122,24 @@ async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Commands::Serve {
-        panel_port: None,
-        no_panel: false,
-    }) {
+    match cli.command.unwrap_or(Commands::Menu) {
+        Commands::Menu => menu::run_menu(&cli.data_dir),
+        Commands::BindDomain {
+            domain,
+            cert,
+            key,
+            self_signed,
+            disable_tls,
+            apply_inbounds,
+        } => menu::cmd_bind_domain(
+            &cli.data_dir,
+            domain,
+            cert,
+            key,
+            self_signed,
+            disable_tls,
+            apply_inbounds,
+        ),
         Commands::Install {
             panel_port,
             public_host,
@@ -129,9 +167,16 @@ async fn main() -> Result<()> {
         Commands::Info => {
             let (store, _) = Store::load_or_init(&cli.data_dir)?;
             let s = store.snapshot();
+            let scheme = if s.panel.tls_enabled { "https" } else { "http" };
+            let host = if s.panel.public_host.is_empty() {
+                &s.panel.bind
+            } else {
+                &s.panel.public_host
+            };
             println!("rcore-server v{}", env!("CARGO_PKG_VERSION"));
             println!("  Data dir : {}", store.data_dir().display());
-            println!("  Panel    : http://{}:{}{}", s.panel.bind, s.panel.port, s.panel.base_path);
+            println!("  Panel    : {scheme}://{host}:{}{}", s.panel.port, s.panel.base_path);
+            println!("  HTTPS    : {}", s.panel.tls_enabled);
             println!("  Admin    : {}", s.panel.username);
             println!("  Inbounds : {} ({} enabled)", s.inbounds.len(), s.inbounds.iter().filter(|i| i.enabled).count());
             println!("  Users    : {}", s.users.len());

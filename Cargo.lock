@@ -4083,6 +4083,8 @@ dependencies = [
  "hkdf",
  "hmac",
  "http",
+ "hyper",
+ "hyper-util",
  "libc",
  "md-5",
  "ml-kem",
