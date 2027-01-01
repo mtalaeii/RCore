@@ -36,7 +36,7 @@ const MAX_CHUNK: usize = 8192;
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
-    m.update(data);
+    hmac::Mac::update(&mut m, data);
     m.finalize().into_bytes().into()
 }
 

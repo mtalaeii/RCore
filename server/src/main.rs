@@ -88,6 +88,7 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let cli = Cli::parse();

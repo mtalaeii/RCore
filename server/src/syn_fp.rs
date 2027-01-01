@@ -206,13 +206,14 @@ impl SynTracker {
         }
 
         // Try matching an existing cluster for this public IP
+        let tsval_unreliable = st.tsval_unreliable;
         let mut matched_idx: Option<usize> = None;
         for (idx, c) in st.clusters.iter_mut().enumerate() {
             if c.os_family != os {
                 continue;
             }
             match (c.anchor_tsval, fp.tsval) {
-                (Some(ref_ts), Some(cur_ts)) if !st.tsval_unreliable => {
+                (Some(ref_ts), Some(cur_ts)) if !tsval_unreliable => {
                     let dt = now
                         .saturating_duration_since(c.anchor_time)
                         .as_secs_f64()
@@ -246,7 +247,7 @@ impl SynTracker {
                     }
                 }
                 // Without TSval (e.g. Windows or TSval marked unreliable), match by OS + TCP options sig
-                (None, None) | (_, _) if st.tsval_unreliable || fp.tsval.is_none() => {
+                (None, None) | (_, _) if tsval_unreliable || fp.tsval.is_none() => {
                     if c.opts_sig == fp.opts_sig {
                         c.last_seen = now;
                         matched_idx = Some(idx);
@@ -294,12 +295,13 @@ impl SynTracker {
 
         let cid = st.next_cluster_id;
         st.next_cluster_id = st.next_cluster_id.saturating_add(1);
+        let anchor_tsval = if st.tsval_unreliable { None } else { fp.tsval };
         st.clusters.push(TsCluster {
             id: cid,
             os_family: os,
             opts_sig: fp.opts_sig,
             anchor_time: now,
-            anchor_tsval: if st.tsval_unreliable { None } else { fp.tsval },
+            anchor_tsval,
             clock_hz: 0,
             last_seen: now,
         });

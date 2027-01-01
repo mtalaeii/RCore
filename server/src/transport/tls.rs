@@ -30,6 +30,7 @@ pub fn build_tls_acceptor(tls: &TlsSettings) -> Result<TlsAcceptor> {
         )
     };
 
+    #[allow(deprecated)]
     let mut cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
