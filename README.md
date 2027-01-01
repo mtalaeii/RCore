@@ -1,9 +1,10 @@
 # rcore
 
-A **100% pure-Rust** proxy core & ultra-lightweight desktop GUI workspace — split into **two independently installable packages** in one repository:
+A **100% pure-Rust** proxy core, desktop GUI, and standalone server + Web GUI panel workspace — split into **three independently installable packages** in one repository:
 
-1. **`rcore` (CLI Core)** — Headless, zero GUI dependencies, zero external proxy/network helpers (`xray`, `sing-box`, `ip`, `ping`, `curl`) and zero C TCP/IP bindings.
+1. **`rcore` (Client CLI Core)** — Headless, zero GUI dependencies, zero external proxy/network helpers (`xray`, `sing-box`, `ip`, `ping`, `curl`) and zero C TCP/IP bindings.
 2. **`rcore-gui` (Desktop GUI)** — Lightweight **Rust + Iced** desktop app inspired by **Throne + v2rayN + NekoRay**, featuring a **live Download/Upload speed graph**, one-click **GitHub Releases core auto-downloader** & native **Browse...** picker (**`rcore` [Always Recommended]**, `sing-box`, or `xray`), **System TUN**, and **System Proxy with selectable HTTP / SOCKS5 / Both**.
+3. **`rcore-server` (Server Core + Embedded Web GUI Panel)** — Completely separate, single static Linux binary combining a pure-Rust multi-protocol server core (**VLESS + post-quantum REALITY + Vision**, **VMess AEAD**, **Trojan**, **Shadowsocks 2022**, **Hysteria2 + Salamander**), **Single-Port `:443` L4/L7 Multiplexer**, **instant (< 1 ms) Public IP + HWID + Linux BPF `TSval` NAT Device Limiter**, **per-user QoS speed limits**, **Universal Subscriptions** (Base64, ClashMeta YAML, `sing-box` JSON), and an embedded PasarGuard-style **Web GUI Panel** with zero-knowledge `rcore-server install`.
 
 ---
 

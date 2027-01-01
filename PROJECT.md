@@ -70,6 +70,33 @@ gui/                         Separate Cargo workspace package (`rcore-gui`, Iced
     core.rs                  Multi-core process manager (`rcore` [default/recommended], `sing-box`, `xray`), one-time Linux `setcap` TUN capability grant, Windows `CREATE_NO_WINDOW`, live log ring buffer, full `rcore` CLI diagnostics (`real-delay`, `ws`, `tcping`, `ping`, `loss`, `all`, `info`)
     sysproxy.rs              Cross-platform OS System Proxy (Windows WinINet + Linux GNOME/KDE D-Bus) with selectable HTTP+SOCKS5 / HTTP / SOCKS5 modes
     tray.rs                  Throne-style cross-platform System Tray & taskbar icon (Linux pure-Rust `ksni` D-Bus SNI + Windows native `tray-icon`) using the custom embedded app icon + live status dot, close-to-tray, and complete Exit
+
+server/                      Completely separate Cargo workspace package (`rcore-server`, zero GUI/TUN/client deps, single static musl Linux binary)
+  Cargo.toml                 Independent `rcore-server` manifest (`axum`, `dashmap`, `quinn`, `rustls`, `ml-kem`, `sha3`, pure-Rust crypto)
+  install.sh                 Zero-knowledge 1-line Linux VPS installer (auto-detects x86_64/aarch64 static musl binary + systemd setup)
+  web/index.html             Self-contained Sky Blue Dark Glass PasarGuard-style Web GUI Panel embedded into the binary via `include_str!`
+  src/
+    main.rs                  CLI: serve | install | uninstall | reset-admin | keygen | info + graceful SIGTERM/Ctrl-C traffic flush
+    model.rs                 Users (quota, expiry, on-hold, periodic traffic reset, max_ips, max_devices, IP policy, speed limit, per-user outbound, HWID devices), Inbounds, Templates, Multi-Admin RBAC, Remote Nodes, Routing
+    store.rs                 Crash-safe atomic `state.json` store, iterative HMAC-SHA256 password KDF, stateless session tokens, X25519 REALITY & SS-2022 keygen
+    syn_fp.rs                Pure-Rust Linux `AF_PACKET` + classic BPF TCP-SYN sniffer + RFC 7323 `TSval` linear clock clustering (detects distinct behind-NAT devices on same Wi-Fi in < 1 ms)
+    limiter.rs               Instant (< 1 ms) Public IP + HWID + NAT-TSval + QUIC tunnel limiter (`Reject` / `KickOldest` FIFO), live connection registry with instant kick, shared per-user async TokenBucket QoS, periodic traffic reset
+    net_util.rs              `PrefixedStream` zero-copy peek/replay, `dial_target` (`direct`/`block`/`socks5`), TLS SNI/HTTP Host/BitTorrent sniffer, metered/QoS/cancelable `relay_bidirectional`, pure-Rust X.509 Ed25519 DER cert builder
+    install.rs               Zero-knowledge `rcore-server install/uninstall/reset-admin` systemd manager with `CAP_NET_BIND_SERVICE` + `CAP_NET_RAW`
+    transport/
+      reality.rs             100% pure-Rust XTLS REALITY TLS 1.3 server (post-quantum `X25519MLKEM768` + `X25519`, AES-256-GCM SessionId auth, HMAC-SHA512 cert, Ed25519 CertificateVerify, atomic Vision direct-copy switch, transparent `dest` splice fallback)
+      tls.rs                 `tokio-rustls` TLS server acceptor (PEM files or auto self-signed Ed25519)
+      stream.rs              Server WebSocket, HTTPUpgrade, gRPC Gun (`h2`) acceptors, L7 HTTP peek, and decoy HTML fallback
+      mux.rs                 True Single-Port L4/L7 Multiplexer (`:443` shared across multiple REALITY configs, TLS SNIs, WS/HTTPUpgrade/gRPC paths, Trojan/VLESS/VMess/SS-2022) + zero-downtime hot reload
+    inbound/
+      vless.rs               VLESS TCP (`0x01`) + UDP (`0x02`) + full XTLS-RPRX-Vision server state machine
+      vmess.rs               VMess AEAD TCP + UDP server (`AES-128-GCM`, `ChaCha20-Poly1305`, `None`, SHAKE128 ChunkMasking)
+      trojan.rs              Trojan TCP + UDP server with transparent fallback splice / decoy HTTP
+      shadowsocks.rs         Shadowsocks 2022 (SIP022 BLAKE3 + multi-user EIH) TCP server
+      hysteria2.rs           Hysteria2 QUIC (`quinn`) + Salamander BLAKE2b-256 + HTTP/3 `/auth` (`233`) + TCP `0x401` & UDP datagram server with per-session tunnel limiting
+    panel/
+      mod.rs                 Embedded `axum` REST API + Multi-Admin RBAC + Templates + Bulk Users + Nodes + Live Connection Inspector + Backup/Restore + `/sub/:token` with HWID device binding
+      sub.rs                 Share-link generator (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`) + Universal Subscriptions (Base64, Plain, ClashMeta/Mihomo YAML, strict `sing-box` 1.11+ JSON)
   router/
     mod.rs                   Pure-Rust CIDR/domain/keyword/port/ip_is_private/rule_set router + automatic LAN & proxy-server IP bypass
     ruleset.rs               100% pure-Rust sing-box `.srs` binary parser (zlib + succinct domain trie + sorted IP range set) & HTTPS downloader/cache
