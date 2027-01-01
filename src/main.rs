@@ -99,6 +99,10 @@ struct Cli {
     #[arg(long = "system-proxy", global = true)]
     system_proxy: bool,
 
+    /// Password for decrypting `slipnet-bundle-enc://` bundles (prompts interactively if omitted)
+    #[arg(long = "slipnet-password", value_name = "PASS", global = true)]
+    slipnet_password: Option<String>,
+
     /// Enable built-in pure-Rust GeoShield privacy suite (timezone/locale sync, WebRTC/STUN & IPv6 leak shield, Zero-ECS browser DoH, fail-closed Kill Switch, and Browser Companion bridge) [run]
     #[arg(long = "geoshield", global = true)]
     geoshield: bool,
@@ -314,6 +318,56 @@ enum GeoShieldCmd {
     Presets,
     /// Restore original OS timezone, locale, location sensors & browser policies from any saved snapshot
     Restore,
+}
+
+fn read_slipnet_bundle_password(cli_pw: Option<&str>) -> Result<String> {
+    if let Some(pw) = cli_pw.filter(|s| !s.is_empty()) {
+        return Ok(pw.to_string());
+    }
+    use std::io::{self, Write};
+    eprint!("SlipNet bundle password: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .context("reading SlipNet bundle password from stdin")?;
+    let pw = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if pw.is_empty() {
+        anyhow::bail!("empty password for slipnet-bundle-enc:// bundle");
+    }
+    Ok(pw)
+}
+
+fn select_raw_link_from_bundle(text: &str, node_filter: Option<&str>) -> Result<String> {
+    let raw_links: Vec<(String, ProxyLink)> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && ProxyLink::is_share_link(l))
+        .filter_map(|l| ProxyLink::parse(l).ok().map(|p| (l.to_string(), p)))
+        .collect();
+    if raw_links.is_empty() {
+        anyhow::bail!("decrypted slipnet-bundle-enc:// bundle contains no supported proxy links");
+    }
+    if let Some(sel) = node_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(idx) = sel.parse::<usize>() {
+            if idx >= 1 && idx <= raw_links.len() {
+                return Ok(raw_links[idx - 1].0.clone());
+            }
+            anyhow::bail!(
+                "bundle node index {idx} out of range (available: 1..={})",
+                raw_links.len()
+            );
+        }
+        let needle = sel.to_ascii_lowercase();
+        if let Some((raw, _)) = raw_links.iter().find(|(_, p)| {
+            p.name().to_ascii_lowercase().contains(&needle)
+                || p.address().to_ascii_lowercase().contains(&needle)
+        }) {
+            return Ok(raw.clone());
+        }
+        anyhow::bail!("no node matching '{sel}' in decrypted SlipNet bundle");
+    }
+    Ok(raw_links[0].0.clone())
 }
 
 fn first_link_in_text(text: &str) -> Option<String> {
@@ -662,7 +716,19 @@ async fn run_main() -> Result<()> {
         return elevate::install_elevation_service();
     }
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    // Unwrap password-encrypted `slipnet-bundle-enc://` bundles before dispatch
+    let mut decrypted_bundle_text: Option<String> = None;
+    if let Some(ref raw_cfg) = cli.config {
+        if config::share_link::is_slipnet_bundle_enc(raw_cfg) {
+            let pw = read_slipnet_bundle_password(cli.slipnet_password.as_deref())?;
+            let plain = config::share_link::decrypt_slipnet_bundle(raw_cfg, &pw)?;
+            let selected = select_raw_link_from_bundle(&plain, cli.sub_node.as_deref())?;
+            decrypted_bundle_text = Some(plain);
+            cli.config = Some(selected);
+        }
+    }
 
     if let Some(ref lp) = cli.elevate_log_pipe {
         elevate::attach_elevated_session(lp, cli.elevate_ctl_pipe.as_deref(), cli.elevate_color);
@@ -782,7 +848,15 @@ async fn run_main() -> Result<()> {
             Ok(())
         }
         Cmd::Info => {
-            let (links, skipped) = load_proxy_links(cli.config, &sub_opts).await?;
+            let (links, skipped) = if let Some(ref bundle_plain) = decrypted_bundle_text {
+                let all = all_links_in_text(bundle_plain);
+                if all.is_empty() {
+                    anyhow::bail!("decrypted slipnet-bundle-enc:// bundle contains no supported proxy links");
+                }
+                (select_from_links(all, sub_opts.node.as_deref())?, 0)
+            } else {
+                load_proxy_links(cli.config, &sub_opts).await?
+            };
             let total = links.len();
             if total == 1 {
                 links[0].print_info();

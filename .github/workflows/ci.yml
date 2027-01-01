@@ -36,9 +36,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
-      - name: Install clang & lld
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-      - run: cargo build --release --target aarch64-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+      - name: Setup Zig aarch64-linux-musl C toolchain wrappers
+        run: |
+          printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' | sudo tee /usr/local/bin/aarch64-musl-cc >/dev/null
+          printf '#!/bin/sh\nexec zig ar "$@"\n' | sudo tee /usr/local/bin/aarch64-musl-ar >/dev/null
+          sudo chmod +x /usr/local/bin/aarch64-musl-cc /usr/local/bin/aarch64-musl-ar
+      - name: Build static ARM64 musl binary
+        env:
+          CC_aarch64_unknown_linux_musl: /usr/local/bin/aarch64-musl-cc
+          AR_aarch64_unknown_linux_musl: /usr/local/bin/aarch64-musl-ar
+          CFLAGS_aarch64_unknown_linux_musl: ""
+        run: cargo build --release --target aarch64-unknown-linux-musl
       - name: Package Linux ARM64
         run: |
           mkdir -p artifacts

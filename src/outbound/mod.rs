@@ -5,6 +5,7 @@ pub mod direct;
 pub mod dnstunnel;
 pub mod hysteria2;
 pub mod shadowsocks;
+pub mod tor;
 pub mod trojan;
 pub mod vless;
 pub mod vmess;
@@ -266,6 +267,12 @@ pub async fn build_one(
                 password.clone(),
                 bind_iface,
             )?;
+            Ok(Arc::new(ob))
+        }
+        OutboundConfig::Tor { tag, bridges } => {
+            let ob = tor::TorOutbound::new(tag.clone(), bridges, bind_iface, bypass_ips)
+                .await
+                .with_context(|| format!("tor outbound '{tag}'"))?;
             Ok(Arc::new(ob))
         }
     }

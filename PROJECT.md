@@ -58,8 +58,9 @@ src/
     noise_nk.rs              Pure-Rust `Noise_NK_25519_ChaChaPoly_BLAKE2s` (`dnstt 2020-04-13` prologue, `[u16 BE]` framing)
     kcp.rs                   Pure-Rust 24-byte LE `xtaci/kcp-go` ARQ reliability engine (`stream=true`, `nc=true`)
     smux.rs                  Pure-Rust 8-byte LE `xtaci/smux` v1 client stream multiplexer
-    dnstt.rs                 DNSTT + NoizDNS DPI-evasion + VayDNS outbound (DNS TXT <-> KCP <-> Noise NK <-> smux <-> SOCKS5/raw)
+    dnstt.rs                 DNSTT + NoizDNS DPI-evasion + VayDNS outbound (DNS TXT/TCP/DoT/DoH <-> KCP <-> Noise NK <-> smux <-> SOCKS5/raw)
     slipstream.rs            Pure-Rust small-MTU QUIC v1 (`rustls::quic` + RFC 9000/9001, `ALPN = picoquic_sample`) over DNS TXT outbound (zero `picoquic` C FFI, fits inside 255B QNAME)
+  tor.rs                     100% pure-Rust Arti (`arti-client`) Tor + WebTunnel bridge outbound (custom `tor-rtcompat` `NetStreamProvider` speaking TLS + HTTP/1.1 `Upgrade: websocket` with TUN pinning; supports SlipNet `snowflake` links)
 
 gui/                         Separate Cargo workspace package (`rcore-gui`, Iced 0.14 + `tiny-skia` software renderer + canvas, zero `wgpu`/Vulkan bloat, zero GUI deps in `rcore` CLI)
   Cargo.toml                 Independent `rcore-gui` package manifest

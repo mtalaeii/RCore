@@ -5,9 +5,13 @@
 
 use std::collections::HashMap;
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::Aes256Gcm;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use url::Url;
 use uuid::Uuid;
 
@@ -1175,6 +1179,100 @@ fn parse_dnst_spec_link(link: &str) -> Result<ProxyLink> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct TorConfig {
+    pub name: String,
+    pub bridges: Vec<String>,
+}
+
+impl TorConfig {
+    pub fn display_host(&self) -> String {
+        for line in &self.bridges {
+            if let Ok(Some(parsed)) = crate::outbound::tor::parse_tor_bridge_line(line, 1) {
+                if let Some(wt) = parsed.webtunnel {
+                    return wt.host;
+                }
+                return parsed.addr.ip().to_string();
+            }
+        }
+        "tor".to_string()
+    }
+
+    pub fn print_info(&self) {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        println!("== Config ==");
+        println!("  Name       : {}", dash(&self.name));
+        println!("  Protocol   : tor (pure-Rust Arti)");
+        println!("  Bridges    : {} configured", self.bridges.len());
+        for (i, b) in self.bridges.iter().enumerate() {
+            println!("    [{}] {}", i + 1, b);
+        }
+    }
+}
+
+pub fn is_slipnet_enc(s: &str) -> bool {
+    strip_prefix_ascii_ci(s.trim(), "slipnet-enc://").is_some()
+}
+
+pub fn is_slipnet_bundle_enc(s: &str) -> bool {
+    strip_prefix_ascii_ci(s.trim(), "slipnet-bundle-enc://").is_some()
+}
+
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("hmac accepts any key");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut dk = u;
+    for _ in 1..iterations {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(password).expect("hmac accepts any key");
+        m.update(&u);
+        u = m.finalize().into_bytes().into();
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+    dk
+}
+
+/// Decrypt a password-encrypted SlipNet bundle (`slipnet-bundle-enc://<base64>`)
+/// using SlipNet's exact `BundleCrypto` wire format:
+/// `[version=0x01][salt=16B][iv=12B][AES-256-GCM ciphertext+tag]`
+/// with PBKDF2-HMAC-SHA256 (600,000 iterations).
+pub fn decrypt_slipnet_bundle(link: &str, password: &str) -> Result<String> {
+    if password.is_empty() {
+        bail!("password is required to decrypt slipnet-bundle-enc:// bundle");
+    }
+    let b64 = strip_prefix_ascii_ci(link.trim(), "slipnet-bundle-enc://")
+        .ok_or_else(|| anyhow!("expected slipnet-bundle-enc:// URI"))?
+        .trim();
+    let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let data = STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .context("invalid Base64 inside slipnet-bundle-enc:// URI")?;
+
+    if data.is_empty() || data[0] != 0x01 {
+        bail!("unsupported slipnet-bundle-enc:// format version");
+    }
+    if data.len() < 1 + 16 + 12 + 16 {
+        bail!("slipnet-bundle-enc:// bundle is truncated");
+    }
+    let salt = &data[1..17];
+    let iv = &data[17..29];
+    let ct = &data[29..];
+
+    let key = pbkdf2_hmac_sha256_32(password.as_bytes(), salt, 600_000);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("invalid AES-256 key"))?;
+    let plain = cipher
+        .decrypt(iv.into(), ct)
+        .map_err(|_| anyhow!("wrong password or corrupted slipnet-bundle-enc:// bundle"))?;
+    String::from_utf8(plain).context("decrypted slipnet-bundle-enc:// payload is not valid UTF-8")
+}
+
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.as_bytes()
         .get(..prefix.len())
@@ -1446,9 +1544,34 @@ fn parse_slipnet_link(link: &str) -> Result<ProxyLink> {
                     allow_insecure: true,
                 }));
             }
+            "snowflake" | "tor" => {
+                // v12+: field 26 holds Base64-encoded Tor bridge lines (e.g., webtunnel / direct)
+                let bridges_b64 = get_f(26);
+                let bridges: Vec<String> = if !bridges_b64.is_empty() {
+                    let raw_lines = decode_b64_utf8(bridges_b64)
+                        .context("decoding Base64 Tor bridge lines (field 26) inside slipnet://")?;
+                    raw_lines
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(String::from)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let display_name = if name.is_empty() {
+                    "Tor".to_string()
+                } else {
+                    name
+                };
+                return Ok(ProxyLink::Tor(TorConfig {
+                    name: display_name,
+                    bridges,
+                }));
+            }
             other => {
                 bail!(
-                    "unsupported slipnet:// tunnel type '{other}' (supported: dnstt, ss/slipstream, vaydns, sayedns/noizdns, vless)"
+                    "unsupported slipnet:// tunnel type '{other}' (supported: dnstt, ss/slipstream, vaydns, sayedns/noizdns, snowflake/tor, vless)"
                 );
             }
         }
@@ -1619,6 +1742,7 @@ pub enum ProxyLink {
     Hysteria2(Hysteria2Config),
     Dnstt(DnsttConfig),
     Slipstream(SlipstreamConfig),
+    Tor(TorConfig),
 }
 
 impl ProxyLink {
@@ -1644,6 +1768,14 @@ impl ProxyLink {
             parse_dnst_spec_link(trimmed)
         } else if strip_prefix_ascii_ci(trimmed, "slipnet://").is_some() {
             parse_slipnet_link(trimmed)
+        } else if is_slipnet_enc(trimmed) {
+            bail!(
+                "slipnet-enc:// links are locked with SlipNet's private build-time key (not a user password) and cannot be decrypted outside official SlipNet builds; export an unlocked slipnet:// link or a password-protected slipnet-bundle-enc:// bundle instead"
+            )
+        } else if is_slipnet_bundle_enc(trimmed) {
+            bail!(
+                "slipnet-bundle-enc:// requires a password (pass --slipnet-password or paste into rcore-gui to enter the bundle password)"
+            )
         } else {
             bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, hy2://, dnstt://, noizdns://, slipstream://, dnst://, or slipnet://)")
         }
@@ -1664,6 +1796,7 @@ impl ProxyLink {
             || t.starts_with("slipstream://")
             || t.starts_with("dnst://")
             || strip_prefix_ascii_ci(t, "slipnet://").is_some()
+            || is_slipnet_enc(t)
     }
 
     pub fn name(&self) -> &str {
@@ -1676,6 +1809,7 @@ impl ProxyLink {
             Self::Hysteria2(c) => &c.name,
             Self::Dnstt(c) => &c.name,
             Self::Slipstream(c) => &c.name,
+            Self::Tor(c) => &c.name,
         }
     }
 
@@ -1689,6 +1823,7 @@ impl ProxyLink {
             Self::Hysteria2(c) => &c.address,
             Self::Dnstt(c) => &c.domain,
             Self::Slipstream(c) => &c.domain,
+            Self::Tor(_) => "tor",
         }
     }
 
@@ -1701,6 +1836,7 @@ impl ProxyLink {
             Self::WireGuard(c) => c.port,
             Self::Hysteria2(c) => c.port,
             Self::Dnstt(_) | Self::Slipstream(_) => 53,
+            Self::Tor(_) => 443,
         }
     }
 
@@ -1714,6 +1850,7 @@ impl ProxyLink {
             Self::Hysteria2(c) => c.print_info(),
             Self::Dnstt(c) => c.print_info(),
             Self::Slipstream(c) => c.print_info(),
+            Self::Tor(c) => c.print_info(),
         }
     }
 
@@ -1837,6 +1974,10 @@ impl ProxyLink {
                 backend: c.backend.clone(),
                 username: c.username.clone(),
                 password: c.password.clone(),
+            }),
+            Self::Tor(c) => Ok(OutboundConfig::Tor {
+                tag: tag.into(),
+                bridges: c.bridges.clone(),
             }),
         }
     }
@@ -2155,6 +2296,10 @@ impl ProxyLink {
                 username: username.clone(),
                 password: password.clone(),
             }))),
+            OutboundConfig::Tor { tag, bridges } => Ok(Some(Self::Tor(TorConfig {
+                name: tag.clone(),
+                bridges: bridges.clone(),
+            }))),
             OutboundConfig::Direct { .. } | OutboundConfig::Block { .. } => Ok(None),
         }
     }
@@ -2391,5 +2536,36 @@ mod tests {
             panic!("expected native vaydns from v30 pipe slipnet://");
         };
         assert_eq!(d6.client_id_size, 2);
+
+        // 8. slipnet:// v28 snowflake (Tor with Base64 WebTunnel bridges in field 26)
+        let wt_lines = "webtunnel [2001:db8:1::1]:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example.com/path ver=0.0.5\nwebtunnel [2001:db8:1::2]:443 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB url=https://bridge2.example.com/path2 ver=0.0.5";
+        let mut sf_fields = vec![String::new(); 30];
+        sf_fields[0] = "28".into();
+        sf_fields[1] = "snowflake".into();
+        sf_fields[2] = "@TorNode".into();
+        sf_fields[26] = STANDARD.encode(wt_lines);
+        let l9 = format!("slipnet://{}", STANDARD.encode(sf_fields.join("|")));
+        let ProxyLink::Tor(tor_cfg) = ProxyLink::parse(&l9).unwrap() else {
+            panic!("expected Tor from slipnet:// snowflake link");
+        };
+        assert_eq!(tor_cfg.name, "@TorNode");
+        assert_eq!(tor_cfg.bridges.len(), 2);
+        assert_eq!(tor_cfg.display_host(), "bridge.example.com");
+
+        // 9. slipnet-bundle-enc:// PBKDF2-HMAC-SHA256 + AES-256-GCM roundtrip
+        let salt = [0x11u8; 16];
+        let iv = [0x22u8; 12];
+        let key = pbkdf2_hmac_sha256_32(b"test-pass", &salt, 600_000);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ct = cipher.encrypt((&iv).into(), l9.as_bytes()).unwrap();
+        let mut blob = Vec::with_capacity(1 + 16 + 12 + ct.len());
+        blob.push(0x01);
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&iv);
+        blob.extend_from_slice(&ct);
+        let bundle_uri = format!("slipnet-bundle-enc://{}", STANDARD.encode(&blob));
+        let decrypted = decrypt_slipnet_bundle(&bundle_uri, "test-pass").unwrap();
+        assert_eq!(decrypted, l9);
+        assert!(decrypt_slipnet_bundle(&bundle_uri, "wrong-pass").is_err());
     }
 }

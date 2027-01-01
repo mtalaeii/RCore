@@ -483,6 +483,14 @@ const ALLOWED_SLIPSTREAM_OUTBOUND_KEYS: &[&str] = &[
     "bind_interface",
 ];
 
+const ALLOWED_TOR_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "bridges",
+    "bridge",
+    "bind_interface",
+];
+
 const KNOWN_UNIMPLEMENTED_SINGBOX_OUTBOUNDS: &[&str] = &[
     "hysteria",
     "tuic",
@@ -1648,6 +1656,18 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     password,
                 });
             }
+            "tor" | "snowflake" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_TOR_OUTBOUND_KEYS,
+                    &format!("tor outbound '{tag}'"),
+                )?;
+                let mut bridges = str_or_vec(ob.get("bridges"));
+                if bridges.is_empty() {
+                    bridges = str_or_vec(ob.get("bridge"));
+                }
+                outbounds.push(OutboundConfig::Tor { tag, bridges });
+            }
             "direct" => {
                 reject_unknown_keys(
                     ob,
@@ -2266,7 +2286,8 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
             | OutboundConfig::WireGuard { tag, .. }
             | OutboundConfig::Hysteria2 { tag, .. }
             | OutboundConfig::Dnstt { tag, .. }
-            | OutboundConfig::Slipstream { tag, .. } => Some(tag.as_str()),
+            | OutboundConfig::Slipstream { tag, .. }
+            | OutboundConfig::Tor { tag, .. } => Some(tag.as_str()),
             _ => None,
         })
         .unwrap_or(cfg.route.final_outbound.as_str());
@@ -2674,6 +2695,15 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 }
                 if let Some(p) = password {
                     obj.insert("password".into(), Value::String(p.clone()));
+                }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Tor { tag, bridges } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("tor".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                if !bridges.is_empty() {
+                    obj.insert("bridges".into(), json!(bridges));
                 }
                 outbounds_out.push(Value::Object(obj));
             }

@@ -41,7 +41,8 @@ use downloader::{
 use graph::{format_speed, format_total_bytes, GraphWindow, SpeedGraph, TrafficTracker};
 use icons::{connection_ring, filter_icon, nav_icon, pill_switch, NavGlyph};
 use profile::{
-    find_geoshield_poll_choice, find_geoshield_preset_choice, generate_runtime_config,
+    contains_slipnet_enc_uri, decrypt_slipnet_bundle, find_geoshield_poll_choice,
+    find_geoshield_preset_choice, find_slipnet_bundle_enc_uri, generate_runtime_config,
     parse_bulk_profiles, AppTheme, CoreEngine, GeoShieldPollChoice, GeoShieldPresetChoice,
     PersistedState, Profile, RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
     DEFAULT_FONT_SIZE, GEOSHIELD_POLL_CHOICES, GEOSHIELD_PRESET_CHOICES, MAX_FONT_SIZE,
@@ -250,6 +251,11 @@ struct App {
     edit_sub_name: String,
     edit_sub_url: String,
     edit_sub_header: String,
+    /// Inline password prompt when importing a `slipnet-bundle-enc://` password-encrypted bundle.
+    pending_enc_bundle: Option<(String, String)>,
+    enc_bundle_password_input: String,
+    enc_bundle_busy: bool,
+    enc_bundle_error: Option<String>,
     qr_modal_title: String,
     qr_modal_payload: String,
     qr_modal_matrix: Option<qr::QrMatrix>,
@@ -346,6 +352,10 @@ enum Message {
     SelectAllProfiles,
     RequestClipboardPaste,
     ClipboardRead(Option<String>),
+    EncBundlePasswordChanged(String),
+    SubmitEncBundlePassword,
+    EncBundleDecrypted(String, Result<String, String>),
+    CancelEncBundlePrompt,
     CopyProfileLink(u64),
     BrowseImportFile,
     ImportFileLoaded(Option<(String, String)>),
@@ -575,6 +585,10 @@ impl App {
             edit_sub_name: String::new(),
             edit_sub_url: String::new(),
             edit_sub_header: String::new(),
+            pending_enc_bundle: None,
+            enc_bundle_password_input: String::new(),
+            enc_bundle_busy: false,
+            enc_bundle_error: None,
             qr_modal_title: String::new(),
             qr_modal_payload: String::new(),
             qr_modal_matrix: None,
@@ -1037,13 +1051,33 @@ impl App {
     }
 
     fn import_text_into_group(&mut self, raw: &str, group: &str) -> usize {
+        // Password-encrypted SlipNet bundle (`slipnet-bundle-enc://...`): prompt inline for password!
+        if let Some(bundle_uri) = find_slipnet_bundle_enc_uri(raw) {
+            self.pending_enc_bundle = Some((bundle_uri, group.to_string()));
+            self.enc_bundle_password_input.clear();
+            self.enc_bundle_busy = false;
+            self.enc_bundle_error = None;
+            self.active_section = NavSection::Profiles;
+            self.status_note =
+                "Encrypted SlipNet bundle detected — enter password to decrypt & import".into();
+            self.runtime
+                .push_log(LogLevelTag::Info, format!("[gui] {}", self.status_note));
+            return 0;
+        }
+
         let mut next_id = self.state.next_id.max(1);
         let added = parse_bulk_profiles(raw, group, &mut next_id);
         let count = added.len();
         if count == 0 {
-            self.status_note = "Clipboard/input has no valid proxy link or sing-box JSON".into();
-            self.runtime
-                .push_log(LogLevelTag::Warn, format!("[gui] {}", self.status_note));
+            if contains_slipnet_enc_uri(raw) {
+                self.status_note = "slipnet-enc:// is locked with SlipNet's private build key (not a password) — export an unlocked slipnet:// link or password-encrypted slipnet-bundle-enc:// bundle".into();
+                self.runtime
+                    .push_log(LogLevelTag::Warn, format!("[gui] {}", self.status_note));
+            } else {
+                self.status_note = "Clipboard/input has no valid proxy link or sing-box JSON".into();
+                self.runtime
+                    .push_log(LogLevelTag::Warn, format!("[gui] {}", self.status_note));
+            }
         } else {
             self.state.next_id = next_id;
             let first_id = added[0].id;
@@ -1872,6 +1906,66 @@ impl App {
                     }
                 } else {
                     self.status_note = "Clipboard has no text".into();
+                }
+                Task::none()
+            }
+            Message::EncBundlePasswordChanged(pw) => {
+                self.enc_bundle_password_input = pw;
+                self.enc_bundle_error = None;
+                Task::none()
+            }
+            Message::CancelEncBundlePrompt => {
+                self.pending_enc_bundle = None;
+                self.enc_bundle_password_input.clear();
+                self.enc_bundle_busy = false;
+                self.enc_bundle_error = None;
+                Task::none()
+            }
+            Message::SubmitEncBundlePassword => {
+                if self.enc_bundle_busy {
+                    return Task::none();
+                }
+                let Some((uri, grp)) = self.pending_enc_bundle.clone() else {
+                    return Task::none();
+                };
+                let pw = self.enc_bundle_password_input.clone();
+                if pw.is_empty() {
+                    self.enc_bundle_error = Some("Enter the bundle password first".into());
+                    return Task::none();
+                }
+                self.enc_bundle_busy = true;
+                self.enc_bundle_error = None;
+                self.status_note = "Decrypting SlipNet bundle (PBKDF2-SHA256)...".into();
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            decrypt_slipnet_bundle(&uri, &pw).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("decryption task failed: {e}")));
+                        (grp, res)
+                    },
+                    |(grp, res)| Message::EncBundleDecrypted(grp, res),
+                )
+            }
+            Message::EncBundleDecrypted(grp, res) => {
+                self.enc_bundle_busy = false;
+                match res {
+                    Ok(plain) => {
+                        self.pending_enc_bundle = None;
+                        self.enc_bundle_password_input.clear();
+                        self.enc_bundle_error = None;
+                        let added = self.import_text_into_group(&plain, &grp);
+                        if added > 0 {
+                            self.active_section = NavSection::Profiles;
+                        }
+                    }
+                    Err(err) => {
+                        self.enc_bundle_error = Some(err.clone());
+                        self.status_note = format!("Bundle decryption failed: {err}");
+                        self.runtime
+                            .push_log(LogLevelTag::Warn, format!("[gui] {}", self.status_note));
+                    }
                 }
                 Task::none()
             }
@@ -4005,6 +4099,58 @@ impl App {
         );
 
         let mut col = column![header, group_bar].spacing(8);
+
+        // Inline password prompt for password-encrypted `slipnet-bundle-enc://` bundles
+        if self.pending_enc_bundle.is_some() {
+            let mut prompt_col = column![
+                row![
+                    text("Encrypted SlipNet Bundle — Enter Password")
+                        .size(self.fs(12.5))
+                        .color(theme::text_primary(light)),
+                    space::horizontal(),
+                    button(text("Cancel").size(self.fs(11.0)))
+                        .padding([4, 10])
+                        .style(|t, s| theme::action_pill(t, s, false))
+                        .on_press(Message::CancelEncBundlePrompt),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Bundle password...", &self.enc_bundle_password_input)
+                        .secure(true)
+                        .on_input(Message::EncBundlePasswordChanged)
+                        .on_submit(Message::SubmitEncBundlePassword)
+                        .width(Length::Fill)
+                        .size(self.fs(11.5))
+                        .padding([6, 10]),
+                    button(
+                        text(if self.enc_bundle_busy {
+                            "Decrypting..."
+                        } else {
+                            "Decrypt & Import"
+                        })
+                        .size(self.fs(11.5)),
+                    )
+                    .padding([6, 14])
+                    .style(|t, s| theme::action_pill(t, s, true))
+                    .on_press(Message::SubmitEncBundlePassword),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6);
+            if let Some(ref err) = self.enc_bundle_error {
+                prompt_col = prompt_col.push(
+                    text(err.as_str())
+                        .size(self.fs(11.0))
+                        .color(Color::from_rgb(0.95, 0.40, 0.40)),
+                );
+            }
+            let prompt_card = container(prompt_col)
+                .padding(10)
+                .width(Length::Fill)
+                .style(move |t| theme::sub_card(t, opacity));
+            col = col.push(prompt_card);
+        }
 
         // Unified Inline Add Drawer (Config link/JSON + New Subscription Group TOGETHER — no separate windows!)
         if self.show_add_drawer {

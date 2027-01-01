@@ -250,6 +250,11 @@ pub enum OutboundConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
     },
+    Tor {
+        tag: String,
+        #[serde(default)]
+        bridges: Vec<String>,
+    },
     Direct {
         tag: String,
     },
@@ -269,6 +274,7 @@ impl OutboundConfig {
             | Self::Hysteria2 { tag, .. }
             | Self::Dnstt { tag, .. }
             | Self::Slipstream { tag, .. }
+            | Self::Tor { tag, .. }
             | Self::Direct { tag }
             | Self::Block { tag } => tag,
         }

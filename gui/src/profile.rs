@@ -7,11 +7,15 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::Aes256Gcm;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::Sha256;
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -624,6 +628,110 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+pub fn is_slipnet_enc(s: &str) -> bool {
+    strip_prefix_ascii_ci(s.trim(), "slipnet-enc://").is_some()
+}
+
+pub fn is_slipnet_bundle_enc(s: &str) -> bool {
+    strip_prefix_ascii_ci(s.trim(), "slipnet-bundle-enc://").is_some()
+}
+
+/// Extract the first `slipnet-bundle-enc://...` token from clipboard/input text, if any.
+pub fn find_slipnet_bundle_enc_uri(text: &str) -> Option<String> {
+    let t = text.trim();
+    if is_slipnet_bundle_enc(t) && !t.contains(char::is_whitespace) {
+        return Some(t.to_string());
+    }
+    for tok in t.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        if is_slipnet_bundle_enc(clean) {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+/// Check whether text contains a locked `slipnet-enc://` link.
+pub fn contains_slipnet_enc_uri(text: &str) -> bool {
+    let t = text.trim();
+    if is_slipnet_enc(t) {
+        return true;
+    }
+    t.split_whitespace().any(|tok| {
+        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        is_slipnet_enc(clean)
+    })
+}
+
+fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("hmac accepts any key");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut dk = u;
+    for _ in 1..iterations {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(password).expect("hmac accepts any key");
+        m.update(&u);
+        u = m.finalize().into_bytes().into();
+        for i in 0..32 {
+            dk[i] ^= u[i];
+        }
+    }
+    dk
+}
+
+/// Decrypt a password-encrypted SlipNet bundle (`slipnet-bundle-enc://<base64>`)
+/// using SlipNet's exact `BundleCrypto` format (`[0x01][16B salt][12B IV][AES-256-GCM ct+tag]`,
+/// PBKDF2-HMAC-SHA256 600,000 iterations).
+pub fn decrypt_slipnet_bundle(link: &str, password: &str) -> Result<String> {
+    if password.is_empty() {
+        bail!("Password cannot be empty");
+    }
+    let b64 = strip_prefix_ascii_ci(link.trim(), "slipnet-bundle-enc://")
+        .ok_or_else(|| anyhow!("expected slipnet-bundle-enc:// URI"))?
+        .trim();
+    let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let data = STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .context("invalid Base64 inside slipnet-bundle-enc:// URI")?;
+
+    if data.is_empty() || data[0] != 0x01 {
+        bail!("Unsupported encrypted bundle format version");
+    }
+    if data.len() < 1 + 16 + 12 + 16 {
+        bail!("Encrypted bundle is truncated");
+    }
+    let salt = &data[1..17];
+    let iv = &data[17..29];
+    let ct = &data[29..];
+
+    let key = pbkdf2_hmac_sha256_32(password.as_bytes(), salt, 600_000);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("invalid AES-256 key"))?;
+    let plain = cipher
+        .decrypt(iv.into(), ct)
+        .map_err(|_| anyhow!("Wrong password or corrupted bundle"))?;
+    String::from_utf8(plain).context("Decrypted bundle is not valid UTF-8")
+}
+
+fn extract_tor_bridge_display_host(bridges: &[String]) -> String {
+    for line in bridges {
+        for tok in line.split_whitespace() {
+            if let Some(url_str) = tok.strip_prefix("url=").or_else(|| tok.strip_prefix("URL=")) {
+                if let Ok(u) = Url::parse(url_str) {
+                    if let Some(h) = u.host_str() {
+                        return h.trim_matches(|c| c == '[' || c == ']').to_string();
+                    }
+                }
+            }
+        }
+    }
+    "tor".to_string()
+}
+
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.as_bytes()
         .get(..prefix.len())
@@ -922,6 +1030,40 @@ fn parse_slipnet_pipe(dt: &str, frag: Option<&str>) -> Result<Option<ParsedSlipn
                 name,
                 address: server,
                 port,
+                outbound: Value::Object(obj),
+            }))
+        }
+        "snowflake" | "tor" => {
+            let bridges_b64 = get_f(26);
+            let bridges: Vec<String> = if !bridges_b64.is_empty() {
+                let raw_lines = decode_b64_utf8(bridges_b64)
+                    .context("decoding Base64 Tor bridge lines inside slipnet://")?;
+                raw_lines
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(String::from)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let display_name = if name.is_empty() {
+                "Tor".to_string()
+            } else {
+                name
+            };
+            let display_host = extract_tor_bridge_display_host(&bridges);
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("tor"));
+            obj.insert("tag".into(), json!("proxy"));
+            if !bridges.is_empty() {
+                obj.insert("bridges".into(), json!(bridges));
+            }
+            Ok(Some(ParsedSlipnetPipe {
+                protocol_label: "Tor",
+                name: display_name,
+                address: display_host,
+                port: 443,
                 outbound: Value::Object(obj),
             }))
         }
@@ -1275,6 +1417,8 @@ fn extract_first_outbound_meta(v: &Value) -> Option<(String, String, u16, String
             .to_string();
         let default_port = if matches!(ty, "dnstt" | "noizdns" | "vaydns" | "slipstream") {
             53
+        } else if matches!(ty, "tor" | "snowflake") {
+            443
         } else {
             0
         };
@@ -2530,5 +2674,39 @@ mod tests {
         assert!(cfg_vay.contains("\"type\": \"dnstt\""));
         assert!(cfg_vay.contains("tcp://198.51.100.4:53"));
         assert!(cfg_vay.contains("\"username\": \"user3\""));
+
+        // Tor / WebTunnel snowflake slipnet:// v28 link + slipnet-bundle-enc:// decryption
+        let wt_bridges = "webtunnel [2001:db8:1::1]:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example.com/secret ver=0.0.5";
+        let mut sf = vec![String::new(); 30];
+        sf[0] = "28".into();
+        sf[1] = "snowflake".into();
+        sf[2] = "@TorNode".into();
+        sf[26] = STANDARD.encode(wt_bridges);
+        let tor_link = format!("slipnet://{}", STANDARD.encode(sf.join("|")));
+
+        let tor_profs = parse_bulk_profiles(&tor_link, "Local", &mut next_id);
+        assert_eq!(tor_profs.len(), 1);
+        assert_eq!(tor_profs[0].protocol, "Tor");
+        assert_eq!(tor_profs[0].address, "bridge.example.com");
+        let cfg_tor = generate_runtime_config(&tor_profs[0], &settings).unwrap();
+        assert!(cfg_tor.contains("\"type\": \"tor\""));
+        assert!(cfg_tor.contains("bridge.example.com/secret"));
+
+        // slipnet-bundle-enc:// roundtrip
+        let salt = [0x33u8; 16];
+        let iv = [0x44u8; 12];
+        let key = pbkdf2_hmac_sha256_32(b"my-bundle-pw", &salt, 600_000);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ct = cipher.encrypt((&iv).into(), tor_link.as_bytes()).unwrap();
+        let mut blob = Vec::with_capacity(1 + 16 + 12 + ct.len());
+        blob.push(0x01);
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&iv);
+        blob.extend_from_slice(&ct);
+        let enc_uri = format!("slipnet-bundle-enc://{}", STANDARD.encode(&blob));
+        assert_eq!(find_slipnet_bundle_enc_uri(&enc_uri).as_deref(), Some(enc_uri.as_str()));
+        let dec = decrypt_slipnet_bundle(&enc_uri, "my-bundle-pw").unwrap();
+        assert_eq!(dec, tor_link);
+        assert!(decrypt_slipnet_bundle(&enc_uri, "wrong").is_err());
     }
 }

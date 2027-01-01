@@ -308,6 +308,18 @@ fn link_summary_parts(link: &ProxyLink) -> (&'static str, String, String, u16, S
                 "dns-txt".into()
             },
         ),
+        ProxyLink::Tor(c) => (
+            "tor",
+            c.name.clone(),
+            c.display_host(),
+            443,
+            "tor-arti".into(),
+            if c.bridges.is_empty() {
+                "direct".into()
+            } else {
+                format!("{} bridge(s)", c.bridges.len())
+            },
+        ),
     }
 }
 
@@ -390,7 +402,8 @@ impl SubscriptionResult {
                             | OutboundConfig::WireGuard { tag, .. }
                             | OutboundConfig::Hysteria2 { tag, .. }
                             | OutboundConfig::Dnstt { tag, .. }
-                            | OutboundConfig::Slipstream { tag, .. } => Some(tag.clone()),
+                            | OutboundConfig::Slipstream { tag, .. }
+                            | OutboundConfig::Tor { tag, .. } => Some(tag.clone()),
                             _ => None,
                         })
                         .collect();
