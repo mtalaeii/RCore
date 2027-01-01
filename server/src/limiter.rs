@@ -982,6 +982,9 @@ mod tests {
             inbound_max_total_ips: 0,
             inbound_ip_policy: IpPolicy::Reject,
             inbound_speed_limit_kbps: 0,
+            inbound_total_quota_bytes: 0,
+            inbound_persisted_bytes: 0,
+            inbound_expires_at: 0,
             enforce_nat_devices: false,
             ip_ttl_secs: 60,
         });
@@ -1031,6 +1034,9 @@ mod tests {
             inbound_max_total_ips: 0,
             inbound_ip_policy: IpPolicy::Reject,
             inbound_speed_limit_kbps: 0,
+            inbound_total_quota_bytes: 0,
+            inbound_persisted_bytes: 0,
+            inbound_expires_at: 0,
             enforce_nat_devices: true,
             ip_ttl_secs: 60,
         });
