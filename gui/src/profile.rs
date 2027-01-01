@@ -624,6 +624,311 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .map(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        .unwrap_or(false)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_slipnet_pipe_resolvers(raw: &str, dns_transport: &str) -> (Vec<String>, Option<String>) {
+    let mut resolvers = Vec::new();
+    let mut dot: Option<String> = None;
+
+    for item in raw.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.starts_with("https://") || s.starts_with("tls://") || s.starts_with("tcp://") {
+            if s.starts_with("tls://") && dot.is_none() {
+                dot = Some(s.to_string());
+            }
+            resolvers.push(s.to_string());
+            continue;
+        }
+        // Strip SlipNet's trailing `:0` / `:1` authoritative flag
+        let host_port = if let Some(rest) = s.strip_suffix(":0").or_else(|| s.strip_suffix(":1")) {
+            if (rest.starts_with('[') && rest.contains("]:")) || rest.matches(':').count() == 1 {
+                rest
+            } else {
+                s
+            }
+        } else {
+            s
+        };
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            if let Some((h, tail)) = rest.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|ps| ps.parse::<u16>().ok())
+                    .unwrap_or(53);
+                (h.to_string(), p)
+            } else {
+                (host_port.to_string(), 53)
+            }
+        } else if host_port.matches(':').count() == 1 {
+            let (h, ps) = host_port.split_once(':').unwrap();
+            (h.to_string(), ps.parse::<u16>().unwrap_or(53))
+        } else {
+            (host_port.to_string(), 53)
+        };
+        if host.is_empty() {
+            continue;
+        }
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        match dns_transport {
+            "tcp" => resolvers.push(format!("tcp://{host_fmt}:{port}")),
+            "dot" => {
+                let dot_port = if port == 53 { 853 } else { port };
+                if dot.is_none() {
+                    dot = Some(format!("tls://{host_fmt}:{dot_port}"));
+                }
+                resolvers.push(format!("{host_fmt}:{port}"));
+            }
+            _ => resolvers.push(format!("{host_fmt}:{port}")),
+        }
+    }
+
+    (resolvers, dot)
+}
+
+struct ParsedSlipnetPipe {
+    protocol_label: &'static str,
+    name: String,
+    address: String,
+    port: u16,
+    outbound: Value,
+}
+
+/// Parse `anonvector/SlipNet` pipe-delimited Base64 profile payload (versions v1..v30+):
+/// `version|tunnelType|name|domain|resolvers|authMode|keepAlive|cc|port|host|gso|dnsttPublicKey|socksUser|socksPass|...`
+fn parse_slipnet_pipe(dt: &str, frag: Option<&str>) -> Result<Option<ParsedSlipnetPipe>> {
+    let fields: Vec<&str> = dt.split('|').collect();
+    if fields.len() < 11 || fields[0].trim().parse::<u32>().is_err() {
+        return Ok(None);
+    }
+    let get_f = |idx: usize| fields.get(idx).map(|s| s.trim()).unwrap_or("");
+    let tunnel_type = get_f(1).to_ascii_lowercase();
+    let domain = get_f(3).trim_matches('.').to_string();
+    let name = {
+        let n = get_f(2);
+        if !n.is_empty() {
+            n.to_string()
+        } else {
+            frag.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| domain.clone())
+        }
+    };
+
+    // v17+: hidden resolvers (field 37) replace field 4 when field 36 == "1"
+    let resolvers_raw = if get_f(36) == "1" && !get_f(37).is_empty() {
+        get_f(37)
+    } else {
+        get_f(4)
+    };
+    let dns_transport = {
+        let tr = get_f(22).to_ascii_lowercase();
+        if tr.is_empty() { "udp".to_string() } else { tr }
+    };
+    let (mut resolvers, dot) = parse_slipnet_pipe_resolvers(resolvers_raw, &dns_transport);
+    if resolvers.is_empty() {
+        resolvers = if dns_transport == "tcp" {
+            vec!["tcp://8.8.8.8:53".into(), "tcp://1.1.1.1:53".into()]
+        } else {
+            vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()]
+        };
+    }
+    let doh = if dns_transport == "doh" && !get_f(21).is_empty() {
+        Some(get_f(21).to_string())
+    } else {
+        None
+    };
+
+    let pubkey = get_f(11).to_string();
+    let username = (!get_f(12).is_empty()).then(|| get_f(12).to_string());
+    let password = (!get_f(13).is_empty()).then(|| get_f(13).to_string());
+    let noiz_stealth = get_f(38) == "1";
+    let mtu = get_f(39).parse::<u64>().ok().filter(|&m| m >= 48);
+    let vaydns_dnstt_compat = get_f(41) == "1";
+    let vaydns_cid_size = get_f(49).parse::<u64>().unwrap_or(0);
+
+    match tunnel_type.as_str() {
+        "ss" | "slipstream" | "slipstream_ssh" => {
+            if domain.is_empty() {
+                bail!("slipnet:// Slipstream profile missing domain");
+            }
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("slipstream"));
+            obj.insert("tag".into(), json!("proxy"));
+            obj.insert("domain".into(), json!(domain));
+            obj.insert("resolvers".into(), json!(resolvers));
+            if let Some(d) = doh {
+                obj.insert("doh".into(), json!(d));
+            }
+            if let Some(d) = dot {
+                obj.insert("dot".into(), json!(d));
+            }
+            if let Some(u) = username {
+                obj.insert("username".into(), json!(u));
+            }
+            if let Some(p) = password {
+                obj.insert("password".into(), json!(p));
+            }
+            obj.insert("insecure".into(), json!(true));
+            Ok(Some(ParsedSlipnetPipe {
+                protocol_label: "Slipstream",
+                name,
+                address: domain,
+                port: 53,
+                outbound: Value::Object(obj),
+            }))
+        }
+        "dnstt" | "dnstt_ssh" | "sayedns" | "sayedns_ssh" | "noizdns" | "noizdns_ssh"
+        | "vaydns" | "vaydns_ssh" => {
+            if domain.is_empty() {
+                bail!("slipnet:// {tunnel_type} profile missing domain");
+            }
+            if pubkey.len() != 64 || !pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("slipnet:// {tunnel_type} profile missing valid 64-char hex public key");
+            }
+            let is_noiz = tunnel_type.starts_with("sayedns")
+                || tunnel_type.starts_with("noizdns")
+                || noiz_stealth;
+            let is_vaydns = tunnel_type.starts_with("vaydns");
+            let cid = if is_vaydns {
+                if vaydns_dnstt_compat {
+                    8
+                } else if vaydns_cid_size > 0 {
+                    vaydns_cid_size
+                } else {
+                    2
+                }
+            } else {
+                8
+            };
+            let label = if is_vaydns {
+                "VayDNS"
+            } else if is_noiz {
+                "NoizDNS"
+            } else {
+                "DNSTT"
+            };
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("dnstt"));
+            obj.insert("tag".into(), json!("proxy"));
+            obj.insert("domain".into(), json!(domain));
+            obj.insert("pubkey".into(), json!(pubkey));
+            obj.insert("resolvers".into(), json!(resolvers));
+            if let Some(d) = doh {
+                obj.insert("doh".into(), json!(d));
+            }
+            if let Some(d) = dot {
+                obj.insert("dot".into(), json!(d));
+            }
+            if cid != 8 {
+                obj.insert("client_id_size".into(), json!(cid));
+            }
+            if is_noiz {
+                obj.insert("noiz".into(), json!(true));
+            }
+            if let Some(m) = mtu {
+                obj.insert("mtu".into(), json!(m));
+            }
+            if let Some(u) = username {
+                obj.insert("username".into(), json!(u));
+            }
+            if let Some(p) = password {
+                obj.insert("password".into(), json!(p));
+            }
+            Ok(Some(ParsedSlipnetPipe {
+                protocol_label: label,
+                name,
+                address: domain,
+                port: 53,
+                outbound: Value::Object(obj),
+            }))
+        }
+        "vless" => {
+            let uuid = get_f(62);
+            if uuid.is_empty() {
+                bail!("slipnet:// VLESS profile missing UUID");
+            }
+            let security = {
+                let s = get_f(63).to_ascii_lowercase();
+                if s.is_empty() { "tls".to_string() } else { s }
+            };
+            let net = {
+                let n = get_f(64).to_ascii_lowercase();
+                if n.is_empty() { "ws".to_string() } else { n }
+            };
+            let path = {
+                let p = get_f(65);
+                if p.is_empty() { "/".to_string() } else { p.to_string() }
+            };
+            let server = {
+                let cdn = get_f(66);
+                if !cdn.is_empty() {
+                    cdn.to_string()
+                } else if !domain.is_empty() {
+                    domain.clone()
+                } else {
+                    bail!("slipnet:// VLESS profile missing domain / CDN IP");
+                }
+            };
+            let port = get_f(67).parse::<u16>().unwrap_or(443);
+            let sni = {
+                let s78 = get_f(78);
+                let s71 = get_f(71);
+                if !s78.is_empty() {
+                    s78.to_string()
+                } else if !s71.is_empty() {
+                    s71.to_string()
+                } else {
+                    domain.clone()
+                }
+            };
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("vless"));
+            obj.insert("tag".into(), json!("proxy"));
+            obj.insert("server".into(), json!(server));
+            obj.insert("server_port".into(), json!(port));
+            obj.insert("uuid".into(), json!(uuid));
+            if security == "tls" {
+                let mut tmap = Map::new();
+                tmap.insert("enabled".into(), json!(true));
+                tmap.insert("insecure".into(), json!(true));
+                if !sni.is_empty() {
+                    tmap.insert("server_name".into(), json!(sni));
+                }
+                obj.insert("tls".into(), Value::Object(tmap));
+            }
+            if let Some(tr) = build_singbox_transport(&net, &domain, &path, "") {
+                obj.insert("transport".into(), tr);
+            }
+            Ok(Some(ParsedSlipnetPipe {
+                protocol_label: "VLESS",
+                name,
+                address: server,
+                port,
+                outbound: Value::Object(obj),
+            }))
+        }
+        other => bail!("unsupported slipnet:// tunnel type '{other}'"),
+    }
+}
+
 fn decode_b64_utf8(s: &str) -> Result<String> {
     let compact: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let bytes = STANDARD
@@ -741,7 +1046,7 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
         });
     }
 
-    if let Some(rest) = trimmed.strip_prefix("slipnet://") {
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "slipnet://") {
         let (b64_part, frag) = match rest.split_once('#') {
             Some((a, b)) => (a.trim(), Some(percent_decode(b))),
             None => (rest.trim(), None),
@@ -752,6 +1057,10 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             || dt.starts_with("dnstt://")
             || dt.starts_with("noizdns://")
             || dt.starts_with("slipstream://")
+            || dt.starts_with("vless://")
+            || dt.starts_with("vmess://")
+            || dt.starts_with("trojan://")
+            || dt.starts_with("ss://")
         {
             let mut p = parse_profile_input(dt, group, id)?;
             if let Some(f) = frag.filter(|s| !s.is_empty()) {
@@ -759,6 +1068,25 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
             }
             p.raw = trimmed.to_string();
             return Ok(p);
+        }
+        if let Some(parsed) = parse_slipnet_pipe(dt, frag.as_deref())? {
+            return Ok(Profile {
+                id,
+                name: parsed.name,
+                group: group.into(),
+                protocol: parsed.protocol_label.into(),
+                address: parsed.address,
+                port: parsed.port,
+                raw: trimmed.to_string(),
+                latency_ms: None,
+                test_result: None,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                exit_ip: None,
+                exit_location: None,
+                unlocks: Vec::new(),
+                speed_mbps: None,
+            });
         }
         let v: Value = serde_json::from_str(dt).context("parsing slipnet:// JSON")?;
         let str_any = |keys: &[&str]| -> String {
@@ -1085,6 +1413,22 @@ fn extract_all_proxy_outbounds(root: &Value) -> Vec<(bool, Value)> {
     nodes
 }
 
+fn looks_like_share_link_token(s: &str) -> bool {
+    s.starts_with("vless://")
+        || s.starts_with("vmess://")
+        || s.starts_with("trojan://")
+        || s.starts_with("ss://")
+        || s.starts_with("wg://")
+        || s.starts_with("wireguard://")
+        || s.starts_with("hy2://")
+        || s.starts_with("hysteria2://")
+        || s.starts_with("dnstt://")
+        || s.starts_with("noizdns://")
+        || s.starts_with("slipstream://")
+        || s.starts_with("dnst://")
+        || strip_prefix_ascii_ci(s, "slipnet://").is_some()
+}
+
 fn extract_profiles_from_lines(text: &str, group: &str, next_id: &mut u64) -> Vec<Profile> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -1095,6 +1439,17 @@ fn extract_profiles_from_lines(text: &str, group: &str, next_id: &mut u64) -> Ve
         if let Ok(p) = parse_profile_input(l, group, *next_id) {
             *next_id += 1;
             out.push(p);
+            continue;
+        }
+        // Fallback: extract embedded share links from pasted chat messages or space-separated lists
+        for tok in l.split_whitespace() {
+            let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+            if looks_like_share_link_token(clean) {
+                if let Ok(p) = parse_profile_input(clean, group, *next_id) {
+                    *next_id += 1;
+                    out.push(p);
+                }
+            }
         }
     }
     out
@@ -1357,7 +1712,7 @@ pub fn share_link_to_singbox_outbound(raw: &str) -> Result<Value> {
         || t.starts_with("noizdns://")
         || t.starts_with("slipstream://")
         || t.starts_with("dnst://")
-        || t.starts_with("slipnet://")
+        || strip_prefix_ascii_ci(t, "slipnet://").is_some()
     {
         return dns_tunnel_link_to_outbound(t);
     }
@@ -1368,9 +1723,12 @@ pub fn share_link_to_singbox_outbound(raw: &str) -> Result<Value> {
 fn dns_tunnel_link_to_outbound(raw: &str) -> Result<Value> {
     let t = raw.trim();
 
-    // Unwrap slipnet:// Base64 JSON or embedded URI
-    if let Some(rest) = t.strip_prefix("slipnet://") {
-        let b64_part = rest.split('#').next().unwrap_or(rest).trim();
+    // Unwrap slipnet:// Base64 pipe-delimited (v1..v30+), JSON, or embedded URI
+    if let Some(rest) = strip_prefix_ascii_ci(t, "slipnet://") {
+        let (b64_part, frag) = match rest.split_once('#') {
+            Some((a, b)) => (a.trim(), Some(percent_decode(b))),
+            None => (rest.trim(), None),
+        };
         let dec = decode_b64_utf8(b64_part)?;
         let dt = dec.trim();
         if dt.starts_with("dnst://")
@@ -1379,6 +1737,16 @@ fn dns_tunnel_link_to_outbound(raw: &str) -> Result<Value> {
             || dt.starts_with("slipstream://")
         {
             return dns_tunnel_link_to_outbound(dt);
+        }
+        if dt.starts_with("vless://")
+            || dt.starts_with("vmess://")
+            || dt.starts_with("trojan://")
+            || dt.starts_with("ss://")
+        {
+            return share_link_to_singbox_outbound(dt);
+        }
+        if let Some(parsed) = parse_slipnet_pipe(dt, frag.as_deref())? {
+            return Ok(parsed.outbound);
         }
         let v: Value = serde_json::from_str(dt)?;
         let str_any = |keys: &[&str]| -> String {
@@ -2109,5 +2477,58 @@ mod tests {
         assert!(cfg.contains("\"listen_port\": 1080"));
         assert!(cfg.contains("\"listen_port\": 8080"));
         assert!(cfg.contains("\"type\": \"mixed\""));
+    }
+
+    #[test]
+    fn parses_and_generates_config_for_slipnet_v30_pipe_links_on_paste() {
+        let pk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dnstt_pipe = format!(
+            "30|dnstt|@Demo|d.example.com|198.51.100.1:53:0,198.51.100.2:53:0|0|5000|bbr|1080|127.0.0.1|0|{pk}|user1|pass1|0|||22|0|127.0.0.1|0||tcp|password"
+        );
+        let ss_pipe = "30|ss|@Demo|t.example.com|198.51.100.3:53:0|0|5000|bbr|1080|127.0.0.1|0||user2|pass2|0|||22|0|127.0.0.1|0||udp|password";
+        let mut vay = vec![""; 50];
+        vay[0] = "30";
+        vay[1] = "vaydns";
+        vay[2] = "@Demo";
+        vay[3] = "v.example.com";
+        vay[4] = "198.51.100.4:53:0";
+        vay[11] = pk;
+        vay[12] = "user3";
+        vay[13] = "pass3";
+        vay[22] = "tcp";
+        vay[41] = "1";
+
+        let clipboard_text = format!(
+            "Here are configs:\nslipnet://{}\n\nslipnet://{}\n\nslipnet://{}",
+            STANDARD.encode(dnstt_pipe),
+            STANDARD.encode(ss_pipe),
+            STANDARD.encode(vay.join("|")),
+        );
+
+        let mut next_id = 1;
+        let profiles = parse_bulk_profiles(&clipboard_text, "Local", &mut next_id);
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].protocol, "DNSTT");
+        assert_eq!(profiles[0].address, "d.example.com");
+        assert_eq!(profiles[1].protocol, "Slipstream");
+        assert_eq!(profiles[1].address, "t.example.com");
+        assert_eq!(profiles[2].protocol, "VayDNS");
+        assert_eq!(profiles[2].address, "v.example.com");
+
+        let settings = GuiSettings::default();
+        let cfg_dnstt = generate_runtime_config(&profiles[0], &settings).unwrap();
+        assert!(cfg_dnstt.contains("\"type\": \"dnstt\""));
+        assert!(cfg_dnstt.contains("tcp://198.51.100.1:53"));
+        assert!(cfg_dnstt.contains("\"username\": \"user1\""));
+
+        let cfg_ss = generate_runtime_config(&profiles[1], &settings).unwrap();
+        assert!(cfg_ss.contains("\"type\": \"slipstream\""));
+        assert!(cfg_ss.contains("198.51.100.3:53"));
+        assert!(cfg_ss.contains("\"username\": \"user2\""));
+
+        let cfg_vay = generate_runtime_config(&profiles[2], &settings).unwrap();
+        assert!(cfg_vay.contains("\"type\": \"dnstt\""));
+        assert!(cfg_vay.contains("tcp://198.51.100.4:53"));
+        assert!(cfg_vay.contains("\"username\": \"user3\""));
     }
 }

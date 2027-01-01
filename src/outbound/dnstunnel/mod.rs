@@ -1,7 +1,7 @@
 //! 100% pure-Rust DNS-tunneling core (`DNSTT` / `NoizDNS` / `VayDNS` / `Slipstream` / `SlipNet`):
 //! - RFC 1035 DNS wire encoder/decoder (Base32 lowercase no-pad QNAME label splitting, EDNS0 `OPT 1232`,
 //!   multi-string TXT answer extraction)
-//! - Multi-transport DNS sender: UDP (with strict TUN interface pinning), DoT (RFC 7858), DoH (RFC 8484)
+//! - Multi-transport DNS sender: UDP (with strict TUN interface pinning), TCP (RFC 1035), DoT (RFC 7858), DoH (RFC 8484)
 //! - Multi-resolver failover / round-robin pool
 //! - SOCKS5 client handshake inside tunneled streams (RFC 1928 + RFC 1929 auth)
 //! - Built-in parallel DNS Resolver Scanner (`scan_resolvers`) for finding working TXT resolvers during outages
@@ -34,6 +34,8 @@ pub use slipstream::SlipstreamOutbound;
 pub enum DnsTransport {
     /// Direct UDP DNS (`resolver_ip:53`, supports multiple resolvers with round-robin/failover).
     Udp(Vec<SocketAddr>),
+    /// Plain DNS-over-TCP (RFC 1035 §4.2.2, 2-byte big-endian length prefix, e.g. `tcp://resolver_ip:53`).
+    Tcp(Vec<SocketAddr>),
     /// DNS-over-TLS (RFC 7858, e.g. `1.1.1.1:853` with SNI `cloudflare-dns.com`).
     Dot {
         addr: SocketAddr,
@@ -301,6 +303,14 @@ impl DnsExchanger {
                 let addr = resolvers[idx];
                 self.exchange_udp(addr, query, tx_id, timeout).await
             }
+            DnsTransport::Tcp(resolvers) => {
+                if resolvers.is_empty() {
+                    bail!("no TCP DNS resolvers configured");
+                }
+                let idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % resolvers.len();
+                let addr = resolvers[idx];
+                self.exchange_tcp(addr, query, tx_id, timeout).await
+            }
             DnsTransport::Dot { addr, sni } => {
                 self.exchange_dot(*addr, sni, query, tx_id, timeout).await
             }
@@ -335,6 +345,36 @@ impl DnsExchanger {
             .await
             .map_err(|_| anyhow!("UDP DNS query to {resolver} timed out"))??;
         parse_dns_txt_response(&buf[..n], Some(tx_id))
+    }
+
+    async fn exchange_tcp(
+        &self,
+        addr: SocketAddr,
+        query: &[u8],
+        tx_id: u16,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        tokio::time::timeout(timeout, async {
+            let mut tcp = dial_tcp(addr, self.bind_iface.as_deref())
+                .await
+                .with_context(|| format!("dialing TCP DNS resolver {addr}"))?;
+            let mut framed = Vec::with_capacity(2 + query.len());
+            framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+            framed.extend_from_slice(query);
+            tcp.write_all(&framed).await?;
+            tcp.flush().await?;
+            let mut lb = [0u8; 2];
+            tcp.read_exact(&mut lb).await?;
+            let rlen = u16::from_be_bytes(lb) as usize;
+            if rlen > 8192 {
+                bail!("TCP DNS response too large ({rlen}B)");
+            }
+            let mut resp = vec![0u8; rlen];
+            tcp.read_exact(&mut resp).await?;
+            parse_dns_txt_response(&resp, Some(tx_id))
+        })
+        .await
+        .map_err(|_| anyhow!("TCP DNS query to {addr} timed out"))?
     }
 
     async fn exchange_dot(
@@ -418,9 +458,25 @@ impl DnsExchanger {
     }
 }
 
-/// Resolve a list of resolver strings (`"8.8.8.8"`, `"1.1.1.1:53"`, `"tls://dns.google:853"`,
-/// `"https://dns.google/dns-query"`) into a `DnsTransport` and populate `bypass_ips`
-/// so TUN mode never loops DNS tunnel queries.
+/// Strip SlipNet's optional trailing `:0` / `:1` authoritative flag from a resolver string
+/// (`208.67.222.222:53:0` -> `208.67.222.222:53`, `[2606:4700::1111]:53:1` -> `[2606:4700::1111]:53`).
+fn strip_resolver_auth_flag(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_suffix(":0").or_else(|| s.strip_suffix(":1")) {
+        if rest.starts_with('[') {
+            if rest.contains("]:") {
+                return rest;
+            }
+        } else if rest.matches(':').count() == 1 {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Resolve a list of resolver strings (`"8.8.8.8"`, `"1.1.1.1:53"`, `"tcp://1.1.1.1:53"`,
+/// `"tls://dns.google:853"`, `"https://dns.google/dns-query"`) into a `DnsTransport`
+/// and populate `bypass_ips` so TUN mode never loops DNS tunnel queries.
 pub async fn resolve_dns_transport(
     resolvers: &[String],
     doh: Option<&str>,
@@ -481,6 +537,7 @@ pub async fn resolve_dns_transport(
     }
 
     let mut addrs = Vec::new();
+    let mut use_tcp = false;
     let list: Vec<String> = if resolvers.is_empty() {
         vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()]
     } else {
@@ -498,15 +555,26 @@ pub async fn resolve_dns_transport(
         if t.starts_with("tls://") {
             return Box::pin(resolve_dns_transport(&[], None, Some(t), bypass_ips)).await;
         }
-        let sa = if let Ok(sa) = t.parse::<SocketAddr>() {
+        let body = if let Some(rest) = t.strip_prefix("tcp://") {
+            use_tcp = true;
+            strip_resolver_auth_flag(rest)
+        } else if let Some(rest) = t.strip_prefix("udp://") {
+            strip_resolver_auth_flag(rest)
+        } else {
+            strip_resolver_auth_flag(t)
+        };
+        let sa = if let Ok(sa) = body.parse::<SocketAddr>() {
             sa
-        } else if let Ok(ip) = t.parse::<IpAddr>() {
+        } else if let Ok(ip) = body.parse::<IpAddr>() {
             SocketAddr::new(ip, 53)
         } else {
-            let (h, p) = if let Some((h, ps)) = t.rsplit_once(':') {
-                (h, ps.parse::<u16>().unwrap_or(53))
+            let (h, p) = if let Some((h, ps)) = body.rsplit_once(':') {
+                (
+                    h.trim_matches(|c| c == '[' || c == ']'),
+                    ps.parse::<u16>().unwrap_or(53),
+                )
             } else {
-                (t, 53)
+                (body, 53)
             };
             tokio::net::lookup_host((h, p))
                 .await
@@ -523,7 +591,11 @@ pub async fn resolve_dns_transport(
     if addrs.is_empty() {
         bail!("no valid DNS resolvers found");
     }
-    Ok(DnsTransport::Udp(addrs))
+    if use_tcp {
+        Ok(DnsTransport::Tcp(addrs))
+    } else {
+        Ok(DnsTransport::Udp(addrs))
+    }
 }
 
 // ============================================================================

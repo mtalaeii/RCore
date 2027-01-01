@@ -1175,12 +1175,92 @@ fn parse_dnst_spec_link(link: &str) -> Result<ProxyLink> {
     }
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .map(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
+        .unwrap_or(false)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Parse SlipNet's comma-separated `host:port:authoritative` resolver list (e.g.
+/// `208.67.222.222:53:0,9.9.9.10:53:0`) into normalized resolver endpoints for
+/// `udp`, `tcp`, `dot`, or `doh` DNS transport.
+fn parse_slipnet_pipe_resolvers(raw: &str, dns_transport: &str) -> (Vec<String>, Option<String>) {
+    let mut resolvers = Vec::new();
+    let mut dot: Option<String> = None;
+
+    for item in raw.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.starts_with("https://") || s.starts_with("tls://") || s.starts_with("tcp://") {
+            if s.starts_with("tls://") && dot.is_none() {
+                dot = Some(s.to_string());
+            }
+            resolvers.push(s.to_string());
+            continue;
+        }
+        // Strip optional `:0` / `:1` authoritative flag
+        let host_port = if let Some(rest) = s.strip_suffix(":0").or_else(|| s.strip_suffix(":1")) {
+            if (rest.starts_with('[') && rest.contains("]:")) || rest.matches(':').count() == 1 {
+                rest
+            } else {
+                s
+            }
+        } else {
+            s
+        };
+        let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+            if let Some((h, tail)) = rest.split_once(']') {
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|ps| ps.parse::<u16>().ok())
+                    .unwrap_or(53);
+                (h.to_string(), p)
+            } else {
+                (host_port.to_string(), 53)
+            }
+        } else if host_port.matches(':').count() == 1 {
+            let (h, ps) = host_port.split_once(':').unwrap();
+            (h.to_string(), ps.parse::<u16>().unwrap_or(53))
+        } else {
+            (host_port.to_string(), 53)
+        };
+        if host.is_empty() {
+            continue;
+        }
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        match dns_transport {
+            "tcp" => resolvers.push(format!("tcp://{host_fmt}:{port}")),
+            "dot" => {
+                let dot_port = if port == 53 { 853 } else { port };
+                if dot.is_none() {
+                    dot = Some(format!("tls://{host_fmt}:{dot_port}"));
+                }
+                resolvers.push(format!("{host_fmt}:{port}"));
+            }
+            _ => resolvers.push(format!("{host_fmt}:{port}")),
+        }
+    }
+
+    (resolvers, dot)
+}
+
 /// Parse `slipnet://<base64-payload>[#name]` exported by `anonvector/SlipNet`
-/// (supports Base64-encoded JSON profile objects as well as wrapped `dnst://`/`dnstt://`/`slipstream://` URIs).
+/// (supports SlipNet Android/CLI v1..v30+ pipe-delimited profiles, Base64 JSON
+/// profile objects, and wrapped `dnst://`/`dnstt://`/`slipstream://`/`vless://` URIs).
 fn parse_slipnet_link(link: &str) -> Result<ProxyLink> {
-    let rest = link
-        .trim()
-        .strip_prefix("slipnet://")
+    let rest = strip_prefix_ascii_ci(link.trim(), "slipnet://")
         .ok_or_else(|| anyhow!("SlipNet link must start with slipnet://"))?;
     let (payload_raw, frag_name) = match rest.split_once('#') {
         Some((p, f)) => (p.trim(), Some(percent_decode_str(f))),
@@ -1192,15 +1272,189 @@ fn parse_slipnet_link(link: &str) -> Result<ProxyLink> {
     let trimmed = decoded.trim();
 
     // Case 1: Embedded URI inside slipnet://
-    if trimmed.starts_with("dnst://")
-        || trimmed.starts_with("dnstt://")
-        || trimmed.starts_with("noizdns://")
-        || trimmed.starts_with("slipstream://")
-    {
+    if ProxyLink::is_share_link(trimmed) && strip_prefix_ascii_ci(trimmed, "slipnet://").is_none() {
         return ProxyLink::parse(trimmed);
     }
 
-    // Case 2: JSON profile object exported by SlipNet / SlipGate
+    // Case 2: Pipe-delimited SlipNet Android/CLI export format (v1..v30+):
+    // version|tunnelType|name|domain|resolvers|authMode|keepAlive|cc|port|host|gso|dnsttPublicKey|socksUser|socksPass|...
+    let pipe_fields: Vec<&str> = trimmed.split('|').collect();
+    if pipe_fields.len() >= 11 && pipe_fields[0].trim().parse::<u32>().is_ok() {
+        let get_f = |idx: usize| pipe_fields.get(idx).map(|s| s.trim()).unwrap_or("");
+        let tunnel_type = get_f(1).to_ascii_lowercase();
+        let domain = get_f(3).trim_matches('.').to_string();
+        let name = {
+            let n = get_f(2);
+            if !n.is_empty() {
+                n.to_string()
+            } else {
+                frag_name
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| domain.clone())
+            }
+        };
+
+        // v17+: hidden resolvers override position 4 when position 36 == "1"
+        let resolvers_raw = if get_f(36) == "1" && !get_f(37).is_empty() {
+            get_f(37)
+        } else {
+            get_f(4)
+        };
+        let dns_transport = {
+            let tr = get_f(22).to_ascii_lowercase();
+            if tr.is_empty() { "udp".to_string() } else { tr }
+        };
+        let (mut resolvers, dot) = parse_slipnet_pipe_resolvers(resolvers_raw, &dns_transport);
+        if resolvers.is_empty() {
+            resolvers = if dns_transport == "tcp" {
+                vec!["tcp://8.8.8.8:53".into(), "tcp://1.1.1.1:53".into()]
+            } else {
+                vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()]
+            };
+        }
+        let doh = if dns_transport == "doh" && !get_f(21).is_empty() {
+            Some(get_f(21).to_string())
+        } else {
+            None
+        };
+
+        let pubkey = get_f(11).to_string();
+        let username = (!get_f(12).is_empty()).then(|| get_f(12).to_string());
+        let password = (!get_f(13).is_empty()).then(|| get_f(13).to_string());
+        let noiz_stealth = get_f(38) == "1";
+        let mtu = get_f(39).parse::<usize>().ok().filter(|&m| m >= 48);
+        let vaydns_dnstt_compat = get_f(41) == "1";
+        let vaydns_cid_size = get_f(49).parse::<usize>().unwrap_or(0);
+
+        match tunnel_type.as_str() {
+            // In SlipNet, `ss` is the short code for Slipstream (QUIC-over-DNS)
+            "ss" | "slipstream" | "slipstream_ssh" => {
+                if domain.is_empty() {
+                    bail!("slipnet:// Slipstream profile missing tunnel domain");
+                }
+                return Ok(ProxyLink::Slipstream(SlipstreamConfig {
+                    name,
+                    domain,
+                    resolvers,
+                    doh,
+                    dot,
+                    sni: String::new(),
+                    allow_insecure: true,
+                    backend: "socks".into(),
+                    username,
+                    password,
+                }));
+            }
+            "dnstt" | "dnstt_ssh" | "sayedns" | "sayedns_ssh" | "noizdns" | "noizdns_ssh"
+            | "vaydns" | "vaydns_ssh" => {
+                if domain.is_empty() {
+                    bail!("slipnet:// {tunnel_type} profile missing tunnel domain");
+                }
+                if pubkey.is_empty() {
+                    bail!("slipnet:// {tunnel_type} profile missing Curve25519 public key (field 11)");
+                }
+                let _ = crate::outbound::dnstunnel::dnstt::parse_dnstt_pubkey(&pubkey)?;
+                let is_noiz = tunnel_type.starts_with("sayedns")
+                    || tunnel_type.starts_with("noizdns")
+                    || noiz_stealth;
+                let is_vaydns = tunnel_type.starts_with("vaydns");
+                let client_id_size = if is_vaydns {
+                    if vaydns_dnstt_compat {
+                        8
+                    } else if vaydns_cid_size > 0 {
+                        vaydns_cid_size
+                    } else {
+                        2
+                    }
+                } else {
+                    8
+                };
+                return Ok(ProxyLink::Dnstt(DnsttConfig {
+                    name,
+                    domain,
+                    pubkey,
+                    resolvers,
+                    doh,
+                    dot,
+                    client_id_size,
+                    noiz: is_noiz,
+                    mtu,
+                    backend: "socks".into(),
+                    username,
+                    password,
+                }));
+            }
+            "vless" => {
+                let uuid_str = get_f(62);
+                if uuid_str.is_empty() {
+                    bail!("slipnet:// VLESS profile missing UUID (field 62)");
+                }
+                let uuid = Uuid::parse_str(uuid_str)
+                    .context("invalid UUID inside slipnet:// VLESS profile")?;
+                let security = {
+                    let s = get_f(63).to_ascii_lowercase();
+                    if s.is_empty() { "tls".into() } else { s }
+                };
+                let network = {
+                    let n = get_f(64).to_ascii_lowercase();
+                    if n.is_empty() { "ws".into() } else { n }
+                };
+                let path = {
+                    let p = get_f(65);
+                    if p.is_empty() { "/".into() } else { p.to_string() }
+                };
+                let address = {
+                    let cdn = get_f(66);
+                    if !cdn.is_empty() {
+                        cdn.to_string()
+                    } else if !domain.is_empty() {
+                        domain.clone()
+                    } else {
+                        bail!("slipnet:// VLESS profile missing domain / CDN IP");
+                    }
+                };
+                let port = get_f(67).parse::<u16>().unwrap_or(443);
+                // v28 stores SNI in field 78; v25..v27 used field 71; fallback to domain (WS Host)
+                let sni = {
+                    let s78 = get_f(78);
+                    let s71 = get_f(71);
+                    if !s78.is_empty() {
+                        s78.to_string()
+                    } else if !s71.is_empty() {
+                        s71.to_string()
+                    } else {
+                        domain.clone()
+                    }
+                };
+                return Ok(ProxyLink::Vless(VlessConfig {
+                    name,
+                    address,
+                    port,
+                    uuid,
+                    encryption: "none".into(),
+                    flow: String::new(),
+                    network,
+                    host: domain,
+                    path,
+                    service_name: String::new(),
+                    security,
+                    sni,
+                    alpn: Vec::new(),
+                    fingerprint: String::new(),
+                    public_key: String::new(),
+                    short_id: String::new(),
+                    allow_insecure: true,
+                }));
+            }
+            other => {
+                bail!(
+                    "unsupported slipnet:// tunnel type '{other}' (supported: dnstt, ss/slipstream, vaydns, sayedns/noizdns, vless)"
+                );
+            }
+        }
+    }
+
+    // Case 3: JSON profile object exported by SlipNet / SlipGate
     if trimmed.starts_with('{') {
         let v: serde_json::Value =
             serde_json::from_str(trimmed).context("parsing JSON inside slipnet:// URI")?;
@@ -1352,7 +1606,7 @@ fn parse_slipnet_link(link: &str) -> Result<ProxyLink> {
         }));
     }
 
-    bail!("unrecognized slipnet:// payload (expected Base64 JSON profile or dnst/dnstt/slipstream URI)")
+    bail!("unrecognized slipnet:// payload (expected SlipNet pipe-delimited profile, Base64 JSON profile, or embedded URI)")
 }
 
 #[derive(Debug, Clone)]
@@ -1388,7 +1642,7 @@ impl ProxyLink {
             Ok(Self::Slipstream(SlipstreamConfig::parse(trimmed)?))
         } else if trimmed.starts_with("dnst://") {
             parse_dnst_spec_link(trimmed)
-        } else if trimmed.starts_with("slipnet://") {
+        } else if strip_prefix_ascii_ci(trimmed, "slipnet://").is_some() {
             parse_slipnet_link(trimmed)
         } else {
             bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, hy2://, dnstt://, noizdns://, slipstream://, dnst://, or slipnet://)")
@@ -1409,7 +1663,7 @@ impl ProxyLink {
             || t.starts_with("noizdns://")
             || t.starts_with("slipstream://")
             || t.starts_with("dnst://")
-            || t.starts_with("slipnet://")
+            || strip_prefix_ascii_ci(t, "slipnet://").is_some()
     }
 
     pub fn name(&self) -> &str {
@@ -2076,5 +2330,66 @@ mod tests {
         assert!(d3.noiz);
         assert_eq!(d3.domain, "t.example.com");
         assert_eq!(d3.resolvers, vec!["198.51.100.10:53"]);
+
+        // 5. slipnet:// v30 pipe-delimited DNSTT (TCP DNS + SOCKS5 auth)
+        let pipe_dnstt = format!(
+            "30|dnstt|@Node1|d.example.com|198.51.100.1:53:0,198.51.100.2:53:1|0|5000|bbr|1080|127.0.0.1|0|{pk}|alice@node|secret123|0|||22|0|127.0.0.1|0||tcp|password"
+        );
+        let l5 = format!("slipnet://{}", STANDARD.encode(pipe_dnstt));
+        let ProxyLink::Dnstt(d4) = ProxyLink::parse(&l5).unwrap() else {
+            panic!("expected dnstt from v30 pipe slipnet://");
+        };
+        assert_eq!(d4.name, "@Node1");
+        assert_eq!(d4.domain, "d.example.com");
+        assert_eq!(d4.pubkey, pk);
+        assert_eq!(
+            d4.resolvers,
+            vec!["tcp://198.51.100.1:53", "tcp://198.51.100.2:53"]
+        );
+        assert_eq!(d4.username.as_deref(), Some("alice@node"));
+        assert_eq!(d4.password.as_deref(), Some("secret123"));
+        assert_eq!(d4.client_id_size, 8);
+
+        // 6. slipnet:// v30 pipe-delimited `ss` (= Slipstream QUIC-over-DNS, UDP DNS)
+        let pipe_ss = "30|ss|@Node1|s.example.com|198.51.100.3:53:0,198.51.100.4:53:0|0|5000|bbr|1080|127.0.0.1|0||bob@node|pass456|0|||22|0|127.0.0.1|0||udp|password";
+        let l6 = format!("slipnet://{}", STANDARD.encode(pipe_ss));
+        let ProxyLink::Slipstream(s2) = ProxyLink::parse(&l6).unwrap() else {
+            panic!("expected slipstream from v30 pipe `ss` slipnet://");
+        };
+        assert_eq!(s2.name, "@Node1");
+        assert_eq!(s2.domain, "s.example.com");
+        assert_eq!(s2.resolvers, vec!["198.51.100.3:53", "198.51.100.4:53"]);
+        assert_eq!(s2.username.as_deref(), Some("bob@node"));
+        assert_eq!(s2.password.as_deref(), Some("pass456"));
+        assert!(s2.allow_insecure);
+
+        // 7. slipnet:// v30 pipe-delimited VayDNS (dnsttCompat=1 -> 8-byte ClientID, TCP DNS)
+        let mut vay_fields = vec![""; 50];
+        vay_fields[0] = "30";
+        vay_fields[1] = "vaydns";
+        vay_fields[2] = "@VayNode";
+        vay_fields[3] = "v.example.com";
+        vay_fields[4] = "198.51.100.5:53:0";
+        vay_fields[11] = pk;
+        vay_fields[12] = "carol";
+        vay_fields[13] = "pw";
+        vay_fields[22] = "tcp";
+        vay_fields[41] = "1"; // vaydnsDnsttCompat = true
+        let l7 = format!("slipnet://{}", STANDARD.encode(vay_fields.join("|")));
+        let ProxyLink::Dnstt(d5) = ProxyLink::parse(&l7).unwrap() else {
+            panic!("expected dnstt/vaydns from v30 pipe slipnet://");
+        };
+        assert_eq!(d5.name, "@VayNode");
+        assert_eq!(d5.domain, "v.example.com");
+        assert_eq!(d5.client_id_size, 8);
+        assert_eq!(d5.resolvers, vec!["tcp://198.51.100.5:53"]);
+
+        // Native VayDNS (dnsttCompat=0 -> default 2-byte ClientID)
+        vay_fields[41] = "0";
+        let l8 = format!("slipnet://{}", STANDARD.encode(vay_fields.join("|")));
+        let ProxyLink::Dnstt(d6) = ProxyLink::parse(&l8).unwrap() else {
+            panic!("expected native vaydns from v30 pipe slipnet://");
+        };
+        assert_eq!(d6.client_id_size, 2);
     }
 }

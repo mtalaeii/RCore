@@ -140,7 +140,7 @@ fn start_kcp_dns_stream(
     mtu_override: Option<usize>,
 ) -> Result<BoxStream> {
     let raw_cap = dns_name_capacity(&domain);
-    let cid_len = client_id_size.clamp(4, 16);
+    let cid_len = client_id_size.clamp(1, 16);
     // Reserve client_id + padding header (1) + min data padding (3) + packet len prefix (1)
     let overhead = cid_len + 5;
     if raw_cap <= overhead + 40 {
