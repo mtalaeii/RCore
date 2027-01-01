@@ -6,7 +6,6 @@ mod kdf;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt};
@@ -117,7 +116,7 @@ fn create_auth_id(cmd_key: &[u8; 16], ts: u64) -> [u8; 16] {
 
 /// AuthID(16) | Enc(len)(18) | ConnNonce(8) | Enc(header)
 fn seal_header(cmd_key: &[u8; 16], header: &[u8]) -> Result<Vec<u8>> {
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let ts = crate::common::calibrated_unix_secs();
     let auth_id = create_auth_id(cmd_key, ts);
     let mut nonce = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut nonce);

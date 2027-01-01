@@ -14,7 +14,6 @@
 //! 5. Exposes an encrypted RFC 8446 TLS 1.3 record stream as a plain `BoxStream`.
 
 use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
@@ -445,7 +444,7 @@ fn build_reality_client_hello(
     ch.extend_from_slice(&body);
 
     // Build 16-byte REALITY SessionId plaintext: [ver(3), 0, unix_ts_u32_be, short_id(8)]
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as u32;
+    let ts = crate::common::calibrated_unix_secs() as u32;
     let mut sid_pt = [0u8; 16];
     sid_pt[0] = 26;
     sid_pt[1] = 2;

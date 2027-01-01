@@ -5,11 +5,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
@@ -274,4 +276,218 @@ pub async fn bind_udp(v6: bool, bind_iface: Option<&str>) -> Result<UdpSocket> {
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = bind_iface;
     Ok(sock)
+}
+
+// ============================================================================
+// Pure-Rust In-Memory Network UTC Clock Calibration (Linux & Windows, No Root)
+// ============================================================================
+
+static CLOCK_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
+static CLOCK_CALIBRATED: AtomicBool = AtomicBool::new(false);
+
+/// Return current Unix timestamp in seconds adjusted by the auto-calibrated
+/// network UTC offset. Ensures VMess AEAD, XTLS REALITY, and Shadowsocks 2022
+/// succeed on both Linux and Windows even when the OS clock is wrong or NTP is masked.
+pub fn calibrated_unix_secs() -> u64 {
+    let raw = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let off = CLOCK_OFFSET_SECS.load(Ordering::Relaxed);
+    raw.saturating_add(off).max(0) as u64
+}
+
+/// Parse an SNTP (RFC 4330) 48-byte reply and extract Unix seconds (UTC).
+fn parse_sntp_unix_secs(pkt: &[u8]) -> Option<u64> {
+    if pkt.len() < 48 {
+        return None;
+    }
+    // Transmit Timestamp (bytes 40..44): seconds since 1900-01-01 00:00:00 UTC.
+    const NTP_UNIX_EPOCH_DELTA: u64 = 2_208_988_800;
+    let ntp_secs = u32::from_be_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]) as u64;
+    ntp_secs.checked_sub(NTP_UNIX_EPOCH_DELTA)
+}
+
+/// Parse an HTTP `Date:` header (RFC 7231 IMF-fixdate, e.g. `Date: Thu, 02 Jan 2026 12:34:56 GMT`)
+/// into Unix epoch seconds (UTC) with zero external date crates.
+fn parse_http_date_unix_secs(resp: &str) -> Option<u64> {
+    let date_val = resp.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("date") {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })?;
+    // Format: "Thu, 02 Jan 2026 12:34:56 GMT"
+    let after_comma = date_val.split_once(',').map(|(_, r)| r.trim()).unwrap_or(date_val);
+    let mut parts = after_comma.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let mon: i64 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_s = parts.next()?;
+    let mut tparts = time_s.split(':');
+    let hour: i64 = tparts.next()?.parse().ok()?;
+    let min: i64 = tparts.next()?.parse().ok()?;
+    let sec: i64 = tparts.next()?.parse().ok()?;
+    if !(1970..=2100).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (exact proleptic Gregorian UTC).
+    let y = year - if mon <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = mon + if mon > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days * 86_400 + hour * 3600 + min * 60 + sec;
+    u64::try_from(total).ok()
+}
+
+async fn query_sntp_once(host: &str, bind_iface: Option<&str>) -> Option<u64> {
+    let sa = tokio::time::timeout(
+        Duration::from_millis(900),
+        tokio::net::lookup_host((host, 123)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .next()?;
+    let sock = bind_udp(sa.is_ipv6(), bind_iface).await.ok()?;
+    let mut req = [0u8; 48];
+    req[0] = 0x1b; // LI=0, VN=3, Mode=3 (client)
+    tokio::time::timeout(Duration::from_millis(900), sock.send_to(&req, sa))
+        .await
+        .ok()?
+        .ok()?;
+    let mut resp = [0u8; 64];
+    let (n, _) = tokio::time::timeout(Duration::from_millis(900), sock.recv_from(&mut resp))
+        .await
+        .ok()?
+        .ok()?;
+    parse_sntp_unix_secs(&resp[..n])
+}
+
+async fn query_http_date_once(host: &str, port: u16, bind_iface: Option<&str>) -> Option<u64> {
+    let sa = if let Ok(ip) = host.parse::<IpAddr>() {
+        SocketAddr::new(ip, port)
+    } else {
+        tokio::time::timeout(
+            Duration::from_millis(900),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .next()?
+    };
+    let mut tcp = tokio::time::timeout(Duration::from_millis(900), dial_tcp(sa, bind_iface))
+        .await
+        .ok()?
+        .ok()?;
+    let req = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    tokio::time::timeout(Duration::from_millis(900), tcp.write_all(req.as_bytes()))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_millis(900), tcp.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n == 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_http_date_unix_secs(text)
+}
+
+/// Auto-calibrate the in-memory UTC clock offset once per process (bounded to ~1.5s,
+/// works on Linux & Windows with zero root/admin privileges, SNTP UDP/123 + HTTP `Date:` fallback).
+pub async fn calibrate_clock_offset(bind_iface: Option<&str>) {
+    if CLOCK_CALIBRATED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    // Try fast SNTP first (Cloudflare, Google, Windows, NTP pool), then plain HTTP Date fallback.
+    let net_utc = tokio::time::timeout(Duration::from_millis(1800), async {
+        for host in [
+            "time.cloudflare.com",
+            "time.google.com",
+            "time.windows.com",
+            "pool.ntp.org",
+        ] {
+            if let Some(ts) = query_sntp_once(host, bind_iface).await {
+                return Some(ts);
+            }
+        }
+        for (host, port) in [
+            ("1.1.1.1", 80u16),
+            ("captive.apple.com", 80u16),
+            ("connectivitycheck.gstatic.com", 80u16),
+            ("www.msftconnecttest.com", 80u16),
+        ] {
+            if let Some(ts) = query_http_date_once(host, port, bind_iface).await {
+                return Some(ts);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(net_ts) = net_utc {
+        let local_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let offset = (net_ts as i64).saturating_sub(local_ts);
+        if offset.abs() > 15 {
+            CLOCK_OFFSET_SECS.store(offset, Ordering::Relaxed);
+            crate::log_warn!(
+                "clock",
+                "OS clock skew detected ({offset:+}s vs UTC); auto-calibrated in-memory UTC offset for VMess/REALITY/SS-2022"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn parses_rfc7231_http_date_and_sntp_timestamp() {
+        let hdr = "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n";
+        assert_eq!(parse_http_date_unix_secs(hdr), Some(0));
+
+        let hdr2 = "HTTP/1.1 301 Moved\r\nDate: Thu, 01 Jan 2026 00:00:00 GMT\r\nServer: cf\r\n\r\n";
+        assert_eq!(parse_http_date_unix_secs(hdr2), Some(1_767_225_600));
+
+        let mut sntp = [0u8; 48];
+        let ntp_val: u32 = (1_767_225_600u64 + 2_208_988_800u64) as u32;
+        sntp[40..44].copy_from_slice(&ntp_val.to_be_bytes());
+        assert_eq!(parse_sntp_unix_secs(&sntp), Some(1_767_225_600));
+    }
 }

@@ -84,7 +84,7 @@ impl Store {
                 private_key: priv_key,
                 public_key: pub_key,
                 short_ids: vec![short_id],
-                max_time_diff_ms: 120_000,
+                max_time_diff_ms: 0,
                 fingerprint: "chrome".to_string(),
                 spider_x: "/".to_string(),
             },

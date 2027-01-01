@@ -21,7 +21,7 @@ http = "1"
 dashmap = "6"
 
 # Web GUI Panel & Subscription HTTP/HTTPS server (100% pure Rust)
-axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service", "http1", "server"] }
 

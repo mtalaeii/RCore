@@ -3,7 +3,8 @@
 //! for full interoperability with `rcore`, Xray, sing-box, v2rayNG, and Shadowrocket.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt};
 use aes::Aes128;
@@ -11,6 +12,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::Aes128Gcm;
 use anyhow::{anyhow, bail, Result};
 use chacha20poly1305::ChaCha20Poly1305;
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rand::RngCore;
@@ -262,12 +264,35 @@ impl ChunkCodec {
 
 enum AuthMatch {
     Ok(UserRecord, Option<RegisteredDevice>, [u8; 16]),
+    Replay { username: String },
     ClockSkew { username: String, skew_secs: i64 },
     NotFound,
 }
 
+fn check_and_record_auth_id(auth_id: [u8; 16]) -> bool {
+    static CACHE: OnceLock<DashMap<[u8; 16], Instant>> = OnceLock::new();
+    let map = CACHE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(600));
+    }
+    if let Some(prev) = map.get(&auth_id) {
+        if now.duration_since(*prev) < Duration::from_secs(600) {
+            return false;
+        }
+    }
+    map.insert(auth_id, now);
+    true
+}
+
 /// Match a 16-byte VMess AEAD `AuthID` against all enabled users (including per-device HWID UUIDs).
-fn match_vmess_auth_id(ctx: &ServerContext, auth_id: &[u8; 16]) -> AuthMatch {
+/// Cryptographically verifies AES-128 decryption + CRC32 + AuthID replay cache, and only
+/// enforces timestamp skew when `max_clock_skew_secs > 0` (matching modern 3x-ui default `0`).
+fn match_vmess_auth_id(
+    ctx: &ServerContext,
+    auth_id: &[u8; 16],
+    max_clock_skew_secs: u64,
+) -> AuthMatch {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -303,7 +328,12 @@ fn match_vmess_auth_id(ctx: &ServerContext, auth_id: &[u8; 16]) -> AuthMatch {
                 block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
             ]) as i64;
             let skew = now - ts;
-            if skew.abs() <= 120 {
+            if max_clock_skew_secs == 0 || skew.abs() <= max_clock_skew_secs as i64 {
+                if !check_and_record_auth_id(*auth_id) {
+                    return AuthMatch::Replay {
+                        username: u.username.clone(),
+                    };
+                }
                 return AuthMatch::Ok(u, dev, ck);
             }
             skew_match = Some((u.username.clone(), skew));
@@ -342,14 +372,22 @@ pub async fn handle_vmess(
     let mut nonce = [0u8; 8];
     nonce.copy_from_slice(&prefix[34..42]);
 
-    let (user, device, ck) = match match_vmess_auth_id(&ctx, &auth_id) {
+    let max_skew = ctx.store.read(|s| s.settings.max_clock_skew_secs);
+    let (user, device, ck) = match match_vmess_auth_id(&ctx, &auth_id, max_skew) {
         AuthMatch::Ok(u, d, ck) => (u, d, ck),
+        AuthMatch::Replay { username } => {
+            eprintln!(
+                "[vmess] '{}' rejected replayed AuthID for '{}' from {peer}",
+                inb.tag, username
+            );
+            return;
+        }
         AuthMatch::ClockSkew {
             username,
             skew_secs,
         } => {
             eprintln!(
-                "[vmess] '{}' rejected user '{}' from {peer}: clock skew {skew_secs}s exceeds ±120s (sync server/client NTP clock)",
+                "[vmess] '{}' rejected user '{}' from {peer}: clock skew {skew_secs}s exceeds ±{max_skew}s",
                 inb.tag, username
             );
             return;

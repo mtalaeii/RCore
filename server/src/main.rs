@@ -212,6 +212,16 @@ async fn run_serve(data_dir: PathBuf, panel_port: Option<u16>, no_panel: bool) -
     let engine = ServerEngine::new(ctx.clone());
     engine.reload().await;
 
+    // 1 Hz live throughput sampler (feeds WebSocket live monitor & 60s dashboard chart)
+    let bg_lim_tp = limiter.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            bg_lim_tp.sample_throughput();
+        }
+    });
+
     // Background traffic flush + periodic reset + live quota/expiry enforcer
     let bg_store = store.clone();
     let bg_lim = limiter.clone();

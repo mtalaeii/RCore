@@ -3,8 +3,8 @@
 //! `2022-blake3-chacha20-poly1305`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt};
 use aes::{Aes128, Aes256};
@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chacha20poly1305::ChaCha20Poly1305;
+use dashmap::DashMap;
 use rand::RngCore;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -177,6 +178,22 @@ fn parse_socks5_addr_slice(buf: &[u8]) -> Option<(TargetAddr, usize)> {
     }
 }
 
+fn check_and_record_ss2022_salt(salt: &[u8]) -> bool {
+    static CACHE: OnceLock<DashMap<Vec<u8>, Instant>> = OnceLock::new();
+    let map = CACHE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(600));
+    }
+    if let Some(prev) = map.get(salt) {
+        if now.duration_since(*prev) < Duration::from_secs(600) {
+            return false;
+        }
+    }
+    map.insert(salt.to_vec(), now);
+    true
+}
+
 pub async fn handle_ss2022(
     ctx: Arc<ServerContext>,
     inb: InboundConfig,
@@ -281,13 +298,20 @@ pub async fn handle_ss2022(
         fixed_pt[1], fixed_pt[2], fixed_pt[3], fixed_pt[4], fixed_pt[5], fixed_pt[6], fixed_pt[7],
         fixed_pt[8],
     ]) as i64;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let skew = (now - ts).abs();
-    if skew > 120 {
-        eprintln!("[ss2022] '{}' rejected {peer}: clock skew {skew}s > 120s", inb.tag);
+    let max_skew = ctx.store.read(|s| s.settings.max_clock_skew_secs);
+    if max_skew > 0 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let skew = (now - ts).abs();
+        if skew > max_skew as i64 {
+            eprintln!("[ss2022] '{}' rejected {peer}: clock skew {skew}s > {max_skew}s", inb.tag);
+            return;
+        }
+    }
+    if !check_and_record_ss2022_salt(&req_salt) {
+        eprintln!("[ss2022] '{}' rejected replayed request salt from {peer}", inb.tag);
         return;
     }
     let var_len = u16::from_be_bytes([fixed_pt[9], fixed_pt[10]]) as usize;

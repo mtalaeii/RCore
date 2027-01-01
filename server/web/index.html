@@ -154,6 +154,7 @@ details.xui-sec[open] > summary{margin-bottom:10px}
       <div class="topbar">
         <h2>Dashboard</h2>
         <div class="row">
+          <span id="wsBadge" class="badge b-amber">WS Connecting…</span>
           <span id="sharedPortBadges" class="row"></span>
           <button class="btn btn-sm" onclick="refreshAll()">Refresh</button>
         </div>
@@ -161,7 +162,7 @@ details.xui-sec[open] > summary{margin-bottom:10px}
       <div class="grid g4" id="dashCards"></div>
       <div class="grid g2" style="margin-top:16px">
         <div class="card">
-          <h3>Live Throughput <span class="badge b-sky" id="liveRateLbl">0 KB/s</span></h3>
+          <h3>Live Throughput <span class="badge b-sky" id="liveRateLbl">↓ 0 B/s · ↑ 0 B/s</span></h3>
           <svg id="trafficChart" viewBox="0 0 600 160" style="width:100%;height:160px;display:block"></svg>
         </div>
         <div class="card">
@@ -368,6 +369,7 @@ details.xui-sec[open] > summary{margin-bottom:10px}
           <div class="row">
             <div class="field"><label>TSval Window (sec)</label><input id="setTsWin" type="number" value="180"></div>
             <div class="field"><label>IP Presence TTL (sec)</label><input id="setIpTtl" type="number" value="90"></div>
+            <div class="field"><label>Max Clock Skew (sec, 0=unlimited / 3x-ui)</label><input id="setClockSkew" type="number" value="0"></div>
           </div>
           <div class="row">
             <div class="field"><label>Admin Username</label><input id="setAdminUser"></div>
@@ -402,7 +404,9 @@ let ME = { username: '', is_sudo: false };
 let USERS = [], INBOUNDS = [], TEMPLATES = [], OUTBOUNDS = [], NODES = [], ADMINS = [];
 let USER_FILTER = 'all';
 let RATE_HISTORY = [];
-let LAST_TRAFFIC = null;
+let LIVE_WS = null;
+let WS_RECONNECT_TIMER = null;
+let WS_RETRY_MS = 1000;
 
 function toast(msg){
   const t=document.getElementById('toast');
@@ -448,6 +452,7 @@ async function doLogin(){
 document.getElementById('loginPass').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
 
 function logout(){
+  closeLiveWs();
   TOKEN=''; localStorage.removeItem('rcore_srv_token');
   document.getElementById('appView').classList.add('hidden');
   document.getElementById('loginView').classList.remove('hidden');
@@ -457,10 +462,61 @@ function go(page){
   document.querySelectorAll('main > section').forEach(s=>s.classList.add('hidden'));
   document.getElementById('page-'+page).classList.remove('hidden');
   document.querySelectorAll('.nav-item').forEach(n=>n.classList.toggle('active', n.dataset.page===page));
-  if(page==='conns') loadConnections();
+  if(page==='conns' && (!LIVE_WS || LIVE_WS.readyState !== WebSocket.OPEN)) loadConnections();
   if(page==='routing') loadRoutingAndOutbounds();
   if(page==='settings') loadSettings();
   if(page==='nodes') loadNodesAndAdmins();
+}
+
+function setWsBadge(text, cls){
+  const b = document.getElementById('wsBadge');
+  if(!b) return;
+  b.textContent = text;
+  b.className = 'badge ' + cls;
+}
+
+function closeLiveWs(){
+  clearTimeout(WS_RECONNECT_TIMER);
+  WS_RECONNECT_TIMER = null;
+  if(LIVE_WS){
+    try{ LIVE_WS.onclose = null; LIVE_WS.close(); }catch{}
+    LIVE_WS = null;
+  }
+}
+
+function connectLiveWs(){
+  closeLiveWs();
+  if(!TOKEN) return;
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${window.location.host}${API}/ws?token=${encodeURIComponent(TOKEN)}`;
+  setWsBadge('WS Connecting…', 'b-amber');
+  const ws = new WebSocket(url);
+  LIVE_WS = ws;
+
+  ws.onopen = () => {
+    WS_RETRY_MS = 1000;
+    setWsBadge('WS Live · 1s', 'b-green');
+  };
+  ws.onmessage = (ev) => {
+    try{
+      const msg = JSON.parse(ev.data);
+      if(msg.type === 'snapshot'){
+        if(msg.stats) applyStats(msg.stats);
+        if(msg.connections || msg.events) renderConnections(msg.connections||[], msg.events||[]);
+        if(msg.user_live) applyUserLive(msg.user_live);
+        if(msg.inbound_live) applyInboundLive(msg.inbound_live);
+      }
+    }catch{}
+  };
+  ws.onerror = () => {
+    try{ ws.close(); }catch{}
+  };
+  ws.onclose = () => {
+    if(!TOKEN) return;
+    setWsBadge('WS Reconnecting…', 'b-amber');
+    WS_RECONNECT_TIMER = setTimeout(connectLiveWs, WS_RETRY_MS);
+    WS_RETRY_MS = Math.min(10000, Math.round(WS_RETRY_MS * 1.5));
+  };
 }
 
 async function bootApp(){
@@ -470,65 +526,146 @@ async function bootApp(){
     document.getElementById('loginView').classList.add('hidden');
     document.getElementById('appView').classList.remove('hidden');
     await refreshAll();
-    clearInterval(window._poll);
-    window._poll = setInterval(()=>{ loadStats(); if(!document.getElementById('page-conns').classList.contains('hidden')) loadConnections(); }, 3000);
+    connectLiveWs();
   }catch{ logout(); }
 }
 
 async function refreshAll(){
   await Promise.all([loadStats(), loadUsers(), loadInbounds(), loadTemplates(), loadRoutingAndOutbounds()]);
+  if(LIVE_WS && LIVE_WS.readyState === WebSocket.OPEN){
+    try{ LIVE_WS.send('refresh'); }catch{}
+  }
+}
+
+function applyStats(s){
+  const upBps = Number(s.up_bps || 0);
+  const dnBps = Number(s.down_bps || 0);
+  if(Array.isArray(s.history) && s.history.length){
+    RATE_HISTORY = s.history.map(p => ({ up: Number(p.up_bps||0), dn: Number(p.down_bps||0) }));
+  } else {
+    RATE_HISTORY.push({ up: upBps, dn: dnBps });
+    if(RATE_HISTORY.length > 60) RATE_HISTORY.shift();
+  }
+  document.getElementById('liveRateLbl').textContent = `↓ ${fmtBytes(dnBps)}/s · ↑ ${fmtBytes(upBps)}/s`;
+  drawChart();
+
+  const memPct = s.mem_total_mb ? Math.round((s.mem_used_mb/s.mem_total_mb)*100) : 0;
+  document.getElementById('dashCards').innerHTML = `
+    <div class="card"><div class="stat-label">CPU Load</div><div class="stat-val">${s.cpu_pct}%</div><div class="stat-sub">Uptime ${fmtDur(s.uptime_secs)}</div><div class="bar"><span style="width:${Math.min(100,s.cpu_pct)}%"></span></div></div>
+    <div class="card"><div class="stat-label">Memory</div><div class="stat-val">${s.mem_used_mb} MB</div><div class="stat-sub">of ${s.mem_total_mb} MB (${memPct}%)</div><div class="bar"><span style="width:${memPct}%"></span></div></div>
+    <div class="card"><div class="stat-label">Online / Active</div><div class="stat-val">${s.online_users} <span style="font-size:15px;color:var(--muted)">users</span></div><div class="stat-sub">${s.active_conns} live connections · ${s.inbounds_enabled}/${s.inbounds_total} inbounds</div></div>
+    <div class="card"><div class="stat-label">Total Traffic</div><div class="stat-val">${fmtBytes((s.total_up_bytes||0)+(s.total_down_bytes||0))}</div><div class="stat-sub">↑ ${fmtBytes(s.total_up_bytes)} · ↓ ${fmtBytes(s.total_down_bytes)}</div></div>
+  `;
+  const nb = document.getElementById('natBadge');
+  nb.textContent = s.nat_sniffer_active ? `NAT TSval: ON (${s.nat_tracked_devices} dev)` : 'NAT TSval: Fallback';
+  nb.className = 'badge ' + (s.nat_sniffer_active ? 'b-green' : 'b-amber');
+
+  document.getElementById('sharedPortBadges').innerHTML = (s.shared_ports||[]).map(p=>`<span class="badge b-purple">Shared Mux :${p}</span>`).join('');
+
+  const u = s.users;
+  document.getElementById('userStatusGrid').innerHTML = `
+    <div class="card" style="padding:12px"><div class="stat-label">Active</div><div class="stat-val" style="color:var(--green)">${u.active}</div></div>
+    <div class="card" style="padding:12px"><div class="stat-label">On-Hold</div><div class="stat-val" style="color:var(--accent)">${u.on_hold}</div></div>
+    <div class="card" style="padding:12px"><div class="stat-label">Limited</div><div class="stat-val" style="color:var(--amber)">${u.limited}</div></div>
+    <div class="card" style="padding:12px"><div class="stat-label">Expired</div><div class="stat-val" style="color:var(--red)">${u.expired}</div></div>
+    <div class="card" style="padding:12px"><div class="stat-label">Disabled</div><div class="stat-val" style="color:var(--muted)">${u.disabled}</div></div>
+    <div class="card" style="padding:12px"><div class="stat-label">Total</div><div class="stat-val">${u.total}</div></div>
+  `;
 }
 
 async function loadStats(){
   try{
     const s = await api('/stats');
-    const now = Date.now();
-    const curTotal = (s.live_up_bytes||0) + (s.live_down_bytes||0);
-    let rate = 0;
-    if(LAST_TRAFFIC){
-      const dt = Math.max(0.5, (now - LAST_TRAFFIC.t)/1000);
-      rate = Math.max(0, (curTotal - LAST_TRAFFIC.v)/dt);
-    }
-    LAST_TRAFFIC = {t: now, v: curTotal};
-    RATE_HISTORY.push(rate);
-    if(RATE_HISTORY.length > 36) RATE_HISTORY.shift();
-    document.getElementById('liveRateLbl').textContent = fmtBytes(rate) + '/s';
-    drawChart();
-
-    const memPct = s.mem_total_mb ? Math.round((s.mem_used_mb/s.mem_total_mb)*100) : 0;
-    document.getElementById('dashCards').innerHTML = `
-      <div class="card"><div class="stat-label">CPU Load</div><div class="stat-val">${s.cpu_pct}%</div><div class="stat-sub">Uptime ${fmtDur(s.uptime_secs)}</div><div class="bar"><span style="width:${Math.min(100,s.cpu_pct)}%"></span></div></div>
-      <div class="card"><div class="stat-label">Memory</div><div class="stat-val">${s.mem_used_mb} MB</div><div class="stat-sub">of ${s.mem_total_mb} MB (${memPct}%)</div><div class="bar"><span style="width:${memPct}%"></span></div></div>
-      <div class="card"><div class="stat-label">Online / Active</div><div class="stat-val">${s.online_users} <span style="font-size:15px;color:var(--muted)">users</span></div><div class="stat-sub">${s.active_conns} live connections · ${s.inbounds_enabled}/${s.inbounds_total} inbounds</div></div>
-      <div class="card"><div class="stat-label">Total Traffic</div><div class="stat-val">${fmtBytes((s.total_up_bytes||0)+(s.total_down_bytes||0))}</div><div class="stat-sub">↑ ${fmtBytes(s.total_up_bytes)} · ↓ ${fmtBytes(s.total_down_bytes)}</div></div>
-    `;
-    const nb = document.getElementById('natBadge');
-    nb.textContent = s.nat_sniffer_active ? `NAT TSval: ON (${s.nat_tracked_devices} dev)` : 'NAT TSval: Fallback';
-    nb.className = 'badge ' + (s.nat_sniffer_active ? 'b-green' : 'b-amber');
-
-    document.getElementById('sharedPortBadges').innerHTML = (s.shared_ports||[]).map(p=>`<span class="badge b-purple">Shared Mux :${p}</span>`).join('');
-
-    const u = s.users;
-    document.getElementById('userStatusGrid').innerHTML = `
-      <div class="card" style="padding:12px"><div class="stat-label">Active</div><div class="stat-val" style="color:var(--green)">${u.active}</div></div>
-      <div class="card" style="padding:12px"><div class="stat-label">On-Hold</div><div class="stat-val" style="color:var(--accent)">${u.on_hold}</div></div>
-      <div class="card" style="padding:12px"><div class="stat-label">Limited</div><div class="stat-val" style="color:var(--amber)">${u.limited}</div></div>
-      <div class="card" style="padding:12px"><div class="stat-label">Expired</div><div class="stat-val" style="color:var(--red)">${u.expired}</div></div>
-      <div class="card" style="padding:12px"><div class="stat-label">Disabled</div><div class="stat-val" style="color:var(--muted)">${u.disabled}</div></div>
-      <div class="card" style="padding:12px"><div class="stat-label">Total</div><div class="stat-val">${u.total}</div></div>
-    `;
+    applyStats(s);
   }catch{}
+}
+
+function applyUserLive(liveList){
+  if(!USERS.length) return;
+  const byId = new Map(liveList.map(x => [x.id, x]));
+  let changed = false;
+  for(const u of USERS){
+    const m = byId.get(u.id);
+    if(!m) continue;
+    if(u.total_up_bytes !== m.total_up_bytes || u.total_down_bytes !== m.total_down_bytes || u.active_conns !== m.active_conns || u.status !== m.status){
+      u.total_up_bytes = m.total_up_bytes;
+      u.total_down_bytes = m.total_down_bytes;
+      u.active_conns = m.active_conns;
+      u.active_ips = m.active_ips;
+      u.status = m.status;
+      changed = true;
+    }
+  }
+  // Also live-update nested client rows inside INBOUNDS
+  let inbClientChanged = false;
+  for(const i of INBOUNDS){
+    for(const c of (i.clients||[])){
+      const m = byId.get(c.id);
+      if(!m) continue;
+      if(c.total_up_bytes !== m.total_up_bytes || c.total_down_bytes !== m.total_down_bytes || c.active_conns !== m.active_conns || c.status !== m.status){
+        c.total_up_bytes = m.total_up_bytes;
+        c.total_down_bytes = m.total_down_bytes;
+        c.active_conns = m.active_conns;
+        c.active_ips = m.active_ips;
+        c.status = m.status;
+        inbClientChanged = true;
+      }
+    }
+  }
+  if(changed && !document.getElementById('page-users').classList.contains('hidden')) renderUsers();
+  if(inbClientChanged && !document.getElementById('page-inbounds').classList.contains('hidden')) renderInbounds();
+}
+
+function applyInboundLive(liveList){
+  if(!INBOUNDS.length) return;
+  const byId = new Map(liveList.map(x => [x.id, x]));
+  let changed = false;
+  for(const i of INBOUNDS){
+    const m = byId.get(i.id);
+    if(!m) continue;
+    if(i.total_up_bytes !== m.total_up_bytes || i.total_down_bytes !== m.total_down_bytes || i.active_conns !== m.active_conns){
+      i.total_up_bytes = m.total_up_bytes;
+      i.total_down_bytes = m.total_down_bytes;
+      i.active_conns = m.active_conns;
+      changed = true;
+    }
+  }
+  if(changed && !document.getElementById('page-inbounds').classList.contains('hidden')) renderInbounds();
 }
 
 function drawChart(){
   const svg = document.getElementById('trafficChart');
-  const max = Math.max(1024, ...RATE_HISTORY);
   const w=600, h=150;
-  if(RATE_HISTORY.length<2){ svg.innerHTML=''; return; }
-  const pts = RATE_HISTORY.map((v,i)=>[i*(w/(RATE_HISTORY.length-1)), h - (v/max)*(h-18) - 6]);
-  const line = pts.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+','+p[1].toFixed(1)).join(' ');
-  const area = line + ` L${w},${h} L0,${h} Z`;
-  svg.innerHTML = `<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity=".35"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/></linearGradient></defs><path d="${area}" fill="url(#g)"/><path d="${line}" fill="none" stroke="#38bdf8" stroke-width="2.5"/>`;
+  if(RATE_HISTORY.length < 2){
+    svg.innerHTML = `<line x1="0" y1="${h-6}" x2="${w}" y2="${h-6}" stroke="#334155" stroke-dasharray="4 4"/>`;
+    return;
+  }
+  let peak = 1024;
+  for(const p of RATE_HISTORY){
+    if(p.dn > peak) peak = p.dn;
+    if(p.up > peak) peak = p.up;
+  }
+  const xStep = w / (RATE_HISTORY.length - 1);
+  const yOf = v => h - (v / peak) * (h - 24) - 6;
+  const dnPts = RATE_HISTORY.map((p,i)=>[i*xStep, yOf(p.dn)]);
+  const upPts = RATE_HISTORY.map((p,i)=>[i*xStep, yOf(p.up)]);
+  const mkPath = pts => pts.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+','+p[1].toFixed(1)).join(' ');
+  const dnLine = mkPath(dnPts), dnArea = dnLine + ` L${w},${h} L0,${h} Z`;
+  const upLine = mkPath(upPts);
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="gDn" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#38bdf8" stop-opacity=".32"/>
+        <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+      </linearGradient>
+    </defs>
+    <line x1="0" y1="18" x2="${w}" y2="18" stroke="#1e293b" stroke-dasharray="4 4"/>
+    <line x1="0" y1="${(h/2).toFixed(0)}" x2="${w}" y2="${(h/2).toFixed(0)}" stroke="#1e293b" stroke-dasharray="4 4"/>
+    <text x="6" y="14" fill="#64748b" font-size="11" font-family="monospace">Peak ${esc(fmtBytes(peak))}/s</text>
+    <path d="${dnArea}" fill="url(#gDn)"/>
+    <path d="${dnLine}" fill="none" stroke="#38bdf8" stroke-width="2.4"/>
+    <path d="${upLine}" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="5 3"/>
+  `;
 }
 
 // USERS
@@ -1185,9 +1322,8 @@ async function resetInboundTraffic(id){ await api(`/inbounds/${id}/reset`,{metho
 async function deleteInbound(id){ if(!confirm('Delete this inbound?')) return; await api('/inbounds/'+id,{method:'DELETE'}); toast('Inbound deleted'); loadInbounds(); loadStats(); }
 
 // LIVE CONNECTIONS & BLOCK EVENTS
-async function loadConnections(){
-  const [list, events] = await Promise.all([api('/connections'), api('/events')]);
-  document.getElementById('connsTbody').innerHTML = list.map(c=>`
+function renderConnections(list, events){
+  document.getElementById('connsTbody').innerHTML = (list||[]).map(c=>`
     <tr>
       <td><b>${esc(c.username)}</b></td>
       <td class="mono">${esc(c.client_ip)}</td>
@@ -1210,7 +1346,11 @@ async function loadConnections(){
     </tr>
   `).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px">No blocked connections recorded yet</td></tr>';
 }
-async function kickConn(id){ await api(`/connections/${id}/kick`,{method:'POST'}); toast('Connection kicked'); loadConnections(); }
+async function loadConnections(){
+  const [list, events] = await Promise.all([api('/connections'), api('/events')]);
+  renderConnections(list, events);
+}
+async function kickConn(id){ await api(`/connections/${id}/kick`,{method:'POST'}); toast('Connection kicked'); if(LIVE_WS && LIVE_WS.readyState===WebSocket.OPEN){ try{LIVE_WS.send('refresh');}catch{} } else loadConnections(); }
 
 // NODES & ADMINS
 async function loadNodesAndAdmins(){
@@ -1329,6 +1469,7 @@ async function loadSettings(){
   document.getElementById('setEnfNat').checked = d.settings.enforce_nat_devices;
   document.getElementById('setTsWin').value = d.settings.tsval_window_secs;
   document.getElementById('setIpTtl').value = d.settings.ip_ttl_secs;
+  document.getElementById('setClockSkew').value = d.settings.max_clock_skew_secs ?? 0;
   document.getElementById('setAdminUser').value = d.username;
   document.getElementById('setAdminPass').value = '';
   window._curSettings = d;
@@ -1377,6 +1518,7 @@ async function saveSettings(){
       enforce_nat_devices: document.getElementById('setEnfNat').checked,
       tsval_window_secs: Number(document.getElementById('setTsWin').value||180),
       ip_ttl_secs: Number(document.getElementById('setIpTtl').value||90),
+      max_clock_skew_secs: Number(document.getElementById('setClockSkew').value||0),
       log_level: 'info',
     },
     sub_settings: {

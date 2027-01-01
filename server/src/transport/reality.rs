@@ -21,12 +21,14 @@
 //!    to the configured masquerade `dest` (e.g. `www.microsoft.com:443`).
 
 use std::collections::VecDeque;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use anyhow::{anyhow, bail, Context, Result};
 use chacha20poly1305::ChaCha20Poly1305;
+use dashmap::DashMap;
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -418,12 +420,35 @@ pub struct RealityAuthMatch {
     pub client_x25519_pub: [u8; 32],
 }
 
+fn check_and_record_reality_sid(sid: &[u8]) -> bool {
+    if sid.len() != 32 {
+        return false;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(sid);
+    static CACHE: OnceLock<DashMap<[u8; 32], Instant>> = OnceLock::new();
+    let map = CACHE.get_or_init(DashMap::new);
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(600));
+    }
+    if let Some(prev) = map.get(&key) {
+        if now.duration_since(*prev) < Duration::from_secs(600) {
+            return false;
+        }
+    }
+    map.insert(key, now);
+    true
+}
+
 /// Attempt to authenticate a parsed ClientHello against a REALITY inbound config.
 /// Returns `Some(RealityAuthMatch)` if `SessionId` decrypts and passes `shortId`,
-/// timestamp, and `server_names` checks; `None` if it is a probe or belongs to another config.
+/// replay protection, optional timestamp check, and `server_names` checks; `None` if
+/// it is a probe or belongs to another config.
 pub fn try_authenticate_reality(
     ch: &ParsedClientHello,
     cfg: &RealitySettings,
+    global_max_clock_skew_secs: u64,
 ) -> Option<RealityAuthMatch> {
     if !ch.supports_tls13 || ch.session_id.len() != 32 {
         return None;
@@ -481,12 +506,18 @@ pub fn try_authenticate_reality(
 
         // Plaintext format: [ver(3), 0, unix_ts_u32_be(4), short_id(8)]
         let client_ts = u32::from_be_bytes([pt[4], pt[5], pt[6], pt[7]]) as i64;
-        if cfg.max_time_diff_ms > 0 {
+        // Enforce timestamp skew only when global_max_clock_skew_secs > 0 (3x-ui default is 0 =
+        // accept drifted client clocks while preventing replays via the SessionId replay cache).
+        if global_max_clock_skew_secs > 0 {
+            let max_diff_s = if cfg.max_time_diff_ms > 0 {
+                (cfg.max_time_diff_ms / 1000).max(30) as i64
+            } else {
+                global_max_clock_skew_secs.max(30) as i64
+            };
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let max_diff_s = (cfg.max_time_diff_ms / 1000).max(30) as i64;
             let diff = (now - client_ts).abs();
             if diff > max_diff_s {
                 eprintln!(
@@ -518,6 +549,10 @@ pub fn try_authenticate_reality(
         };
 
         if sid_ok {
+            if !check_and_record_reality_sid(&ch.session_id) {
+                eprintln!("[reality] auth rejected (replayed SessionId; falling back to cover site)");
+                continue;
+            }
             return Some(RealityAuthMatch {
                 auth_key,
                 client_x25519_pub: client_pub,

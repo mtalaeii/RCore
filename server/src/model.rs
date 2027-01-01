@@ -204,7 +204,7 @@ fn default_reality_snis() -> Vec<String> {
 }
 
 fn default_max_time_diff() -> u64 {
-    120_000
+    0
 }
 
 impl Default for RealitySettings {
@@ -534,6 +534,11 @@ pub struct GlobalSettings {
     pub ip_ttl_secs: u64,
     #[serde(default = "default_true")]
     pub enforce_nat_devices: bool,
+    /// Maximum allowed client clock skew in seconds for VMess / REALITY / SS-2022.
+    /// `0` (default, matching modern 3x-ui) disables clock rejection and relies on
+    /// cryptographic AuthID / Salt / SessionId replay caches instead.
+    #[serde(default)]
+    pub max_clock_skew_secs: u64,
     #[serde(default = "default_log_level")]
     pub log_level: String,
 }
@@ -545,6 +550,7 @@ impl Default for GlobalSettings {
             tsval_window_secs: default_tsval_window(),
             ip_ttl_secs: default_ip_ttl(),
             enforce_nat_devices: true,
+            max_clock_skew_secs: 0,
             log_level: default_log_level(),
         }
     }

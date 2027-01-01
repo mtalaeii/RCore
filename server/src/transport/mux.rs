@@ -293,8 +293,9 @@ async fn handle_shared_tcp_conn(
 
                 if let Ok(ch) = parse_client_hello(&hs_bytes) {
                     // 1. Check all REALITY inbounds on this port
+                    let max_clock_skew = ctx.store.read(|s| s.settings.max_clock_skew_secs);
                     for inb in ps.inbounds.iter().filter(|i| i.security == Security::Reality) {
-                        if let Some(auth) = try_authenticate_reality(&ch, &inb.reality) {
+                        if let Some(auth) = try_authenticate_reality(&ch, &inb.reality, max_clock_skew) {
                             let alpn_override = match inb.transport {
                                 Transport::Grpc => Some("h2"),
                                 Transport::Ws | Transport::HttpUpgrade => Some("http/1.1"),

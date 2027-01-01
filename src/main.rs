@@ -811,6 +811,10 @@ async fn run_main() -> Result<()> {
                 }
             }
 
+            // Auto-calibrate in-memory UTC clock offset (Linux & Windows, no root)
+            // before starting proxy/TUN so OS clock skew never breaks VMess/REALITY/SS-2022.
+            common::calibrate_clock_offset(None).await;
+
             inbound::run_core(core_cfg).await
         }
         Cmd::GenConfig => {
@@ -992,6 +996,7 @@ async fn run_main() -> Result<()> {
             Ok(())
         }
         cmd => {
+            common::calibrate_clock_offset(None).await;
             let link = load_proxy_link(cli.config, &sub_opts).await?;
             let ctx = Ctx::new(
                 link,

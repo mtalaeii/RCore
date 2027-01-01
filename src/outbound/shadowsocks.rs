@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt};
 use aes::{Aes128, Aes256};
@@ -290,10 +290,7 @@ fn inc_nonce_le(nonce: &mut [u8; 12]) {
 }
 
 fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::common::calibrated_unix_secs()
 }
 
 /// Skip a SOCKS5 address `[ATYP][ADDR][PORT BE]` at the start of `buf`, returning the remaining payload slice.

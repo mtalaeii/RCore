@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -63,12 +64,7 @@ struct AuthedAdmin {
     is_sudo: bool,
 }
 
-fn require_auth(state: &PanelState, headers: &HeaderMap) -> Result<AuthedAdmin, (StatusCode, Json<Value>)> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .unwrap_or("");
+fn verify_token_str(state: &PanelState, token: &str) -> Result<AuthedAdmin, (StatusCode, Json<Value>)> {
     if token.is_empty() {
         return Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))));
     }
@@ -98,6 +94,15 @@ fn require_auth(state: &PanelState, headers: &HeaderMap) -> Result<AuthedAdmin, 
         });
     }
     Err((StatusCode::UNAUTHORIZED, Json(json!({ "error": "admin removed" }))))
+}
+
+fn require_auth(state: &PanelState, headers: &HeaderMap) -> Result<AuthedAdmin, (StatusCode, Json<Value>)> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    verify_token_str(state, token)
 }
 
 fn require_sudo(admin: &AuthedAdmin) -> Result<(), (StatusCode, Json<Value>)> {
@@ -131,6 +136,7 @@ pub async fn run_panel_server(ctx: Arc<ServerContext>, engine: Arc<ServerEngine>
             .route("/login", post(api_login))
             .route("/me", get(api_me))
             .route("/stats", get(api_stats))
+            .route("/ws", get(api_ws))
             // Inbounds (3x-ui style with nested clients & traffic reset)
             .route("/inbounds", get(api_list_inbounds).post(api_create_inbound))
             .route(
@@ -248,12 +254,14 @@ pub async fn run_panel_server(ctx: Arc<ServerContext>, engine: Arc<ServerEngine>
                                 let io = TokioIo::new(tls_stream);
                                 let _ = hyper::server::conn::http1::Builder::new()
                                     .serve_connection(io, svc)
+                                    .with_upgrades()
                                     .await;
                             }
                         } else {
                             let io = TokioIo::new(tcp);
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .serve_connection(io, svc)
+                                .with_upgrades()
                                 .await;
                         }
                     });
@@ -459,13 +467,11 @@ fn read_linux_system_metrics() -> (f64, u64, u64) {
     (cpu_load_pct, mem_used_mb, mem_total_mb)
 }
 
-async fn api_stats(State(st): State<PanelState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&st, &headers) {
-        return e;
-    }
+fn build_stats_json(st: &PanelState) -> Value {
     let now = now_secs();
     let (cpu_pct, mem_used_mb, mem_total_mb) = read_linux_system_metrics();
     let (live_up, live_down) = st.ctx.limiter.total_bytes();
+    let (up_bps, down_bps, history) = st.ctx.limiter.throughput_snapshot();
     let online_users = st.ctx.limiter.online_user_count();
     let active_conns = st.ctx.limiter.active_connection_count();
     let uptime_secs = st.ctx.limiter.uptime_secs();
@@ -534,37 +540,166 @@ async fn api_stats(State(st): State<PanelState>, headers: HeaderMap) -> impl Int
         )
     });
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "uptime_secs": uptime_secs,
-            "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
-            "mem_used_mb": mem_used_mb,
-            "mem_total_mb": mem_total_mb,
-            "live_up_bytes": live_up,
-            "live_down_bytes": live_down,
-            "total_up_bytes": persisted_up,
-            "total_down_bytes": persisted_down,
-            "online_users": online_users,
-            "active_conns": active_conns,
-            "users": {
-                "total": total_users,
-                "active": active_users,
-                "on_hold": on_hold_users,
-                "limited": limited_users,
-                "expired": expired_users,
-                "disabled": disabled_users,
-            },
-            "inbounds_total": inbounds_total,
-            "inbounds_enabled": inbounds_enabled,
-            "shared_ports": shared_ports,
-            "nodes_count": nodes_count,
-            "nat_sniffer_active": nat_sniffer_active,
-            "nat_tracked_ips": nat_summary.len(),
-            "nat_tracked_devices": nat_summary.values().sum::<usize>(),
-        })),
-    )
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": uptime_secs,
+        "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
+        "mem_used_mb": mem_used_mb,
+        "mem_total_mb": mem_total_mb,
+        "up_bps": up_bps,
+        "down_bps": down_bps,
+        "history": history,
+        "live_up_bytes": live_up,
+        "live_down_bytes": live_down,
+        "total_up_bytes": persisted_up,
+        "total_down_bytes": persisted_down,
+        "online_users": online_users,
+        "active_conns": active_conns,
+        "users": {
+            "total": total_users,
+            "active": active_users,
+            "on_hold": on_hold_users,
+            "limited": limited_users,
+            "expired": expired_users,
+            "disabled": disabled_users,
+        },
+        "inbounds_total": inbounds_total,
+        "inbounds_enabled": inbounds_enabled,
+        "shared_ports": shared_ports,
+        "nodes_count": nodes_count,
+        "nat_sniffer_active": nat_sniffer_active,
+        "nat_tracked_ips": nat_summary.len(),
+        "nat_tracked_devices": nat_summary.values().sum::<usize>(),
+    })
+}
+
+async fn api_stats(State(st): State<PanelState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&st, &headers) {
+        return e;
+    }
+    (StatusCode::OK, Json(build_stats_json(&st)))
+}
+
+#[derive(Deserialize)]
+struct WsQuery {
+    #[serde(default)]
+    token: String,
+}
+
+fn build_ws_snapshot(st: &PanelState, admin: &AuthedAdmin) -> Value {
+    let now = now_secs();
+    let stats = build_stats_json(st);
+    let connections = st.ctx.limiter.list_connections();
+    let events = st.ctx.limiter.list_block_events();
+
+    let (user_live, inbound_live): (Vec<Value>, Vec<Value>) = st.ctx.store.read(|s| {
+        let u_live = s
+            .users
+            .iter()
+            .filter(|u| admin.is_sudo || u.admin_owner == admin.username)
+            .map(|u| {
+                let live = st.ctx.limiter.user_live_snapshot(&u.id);
+                json!({
+                    "id": u.id,
+                    "total_up_bytes": u.up_bytes.saturating_add(live.delta_up),
+                    "total_down_bytes": u.down_bytes.saturating_add(live.delta_down),
+                    "active_conns": live.active_conns,
+                    "active_ips": live.active_ips,
+                    "status": u.status(now, live.delta_up, live.delta_down),
+                })
+            })
+            .collect();
+        let i_live = s
+            .inbounds
+            .iter()
+            .map(|i| {
+                let (up, dn, conns) = st.ctx.limiter.inbound_stats(&i.tag);
+                json!({
+                    "id": i.id,
+                    "tag": i.tag,
+                    "live_up_bytes": up,
+                    "live_down_bytes": dn,
+                    "total_up_bytes": i.up_bytes.saturating_add(up),
+                    "total_down_bytes": i.down_bytes.saturating_add(dn),
+                    "active_conns": conns,
+                })
+            })
+            .collect();
+        (u_live, i_live)
+    });
+
+    json!({
+        "type": "snapshot",
+        "stats": stats,
+        "connections": connections,
+        "events": events,
+        "user_live": user_live,
+        "inbound_live": inbound_live,
+    })
+}
+
+async fn api_ws(
+    State(st): State<PanelState>,
+    Query(q): Query<WsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = if !q.token.is_empty() {
+        q.token.as_str()
+    } else {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("")
+    };
+    let admin = match verify_token_str(&st, token) {
+        Ok(a) => a,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_panel_ws(st, admin, socket))
+}
+
+async fn handle_panel_ws(st: PanelState, admin: AuthedAdmin, mut socket: WebSocket) {
+    // Push an immediate live snapshot upon WebSocket connect, then stream at 1 Hz.
+    let initial = build_ws_snapshot(&st, &admin).to_string();
+    if socket.send(Message::Text(initial)).await.is_err() {
+        return;
+    }
+
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await; // consume immediate first tick
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let payload = build_ws_snapshot(&st, &admin).to_string();
+                if socket.send(Message::Text(payload)).await.is_err() {
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(txt))) => {
+                        if txt.trim() == "refresh" || txt.trim() == "ping" {
+                            let payload = build_ws_snapshot(&st, &admin).to_string();
+                            if socket.send(Message::Text(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================

@@ -58,6 +58,13 @@ pub struct BlockEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ThroughputPoint {
+    pub ts: u64,
+    pub up_bps: u64,
+    pub down_bps: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UserLiveSnapshot {
     pub user_id: String,
     pub delta_up: u64,
@@ -294,6 +301,8 @@ pub struct RuntimeLimiter {
     user_speed: DashMap<String, SpeedLimiter>,
     inbound_speed: DashMap<String, SpeedLimiter>,
     block_events: Mutex<VecDeque<BlockEvent>>,
+    throughput_history: Mutex<VecDeque<ThroughputPoint>>,
+    last_tp_sample: Mutex<(u64, u64, Instant)>,
     total_up: AtomicU64,
     total_down: AtomicU64,
     started_at: Instant,
@@ -311,10 +320,46 @@ impl RuntimeLimiter {
             user_speed: DashMap::new(),
             inbound_speed: DashMap::new(),
             block_events: Mutex::new(VecDeque::with_capacity(100)),
+            throughput_history: Mutex::new(VecDeque::with_capacity(64)),
+            last_tp_sample: Mutex::new((0, 0, Instant::now())),
             total_up: AtomicU64::new(0),
             total_down: AtomicU64::new(0),
             started_at: Instant::now(),
         })
+    }
+
+    /// Sample exact per-second server-wide ↑ upload / ↓ download throughput into a 60s ring buffer.
+    pub fn sample_throughput(&self) {
+        let cur_up = self.total_up.load(Ordering::Relaxed);
+        let cur_dn = self.total_down.load(Ordering::Relaxed);
+        let now_inst = Instant::now();
+        let (up_bps, down_bps) = {
+            let mut last = self.last_tp_sample.lock().unwrap();
+            let dt = now_inst.duration_since(last.2).as_secs_f64().max(0.25);
+            let du = cur_up.saturating_sub(last.0);
+            let dd = cur_dn.saturating_sub(last.1);
+            *last = (cur_up, cur_dn, now_inst);
+            (((du as f64) / dt) as u64, ((dd as f64) / dt) as u64)
+        };
+        let mut hist = self.throughput_history.lock().unwrap();
+        if hist.len() >= 60 {
+            hist.pop_front();
+        }
+        hist.push_back(ThroughputPoint {
+            ts: now_secs(),
+            up_bps,
+            down_bps,
+        });
+    }
+
+    /// Return `(latest_up_bps, latest_down_bps, history)` for Dashboard & WebSocket push.
+    pub fn throughput_snapshot(&self) -> (u64, u64, Vec<ThroughputPoint>) {
+        let hist = self.throughput_history.lock().unwrap();
+        let (up, dn) = hist
+            .back()
+            .map(|p| (p.up_bps, p.down_bps))
+            .unwrap_or((0, 0));
+        (up, dn, hist.iter().cloned().collect())
     }
 
     pub fn uptime_secs(&self) -> u64 {
@@ -856,16 +901,16 @@ impl RuntimeLimiter {
     pub fn flush_to_store(&self, store: &Store) {
         let mut deltas: Vec<(String, u64, u64)> = Vec::new();
         for entry in self.user_counters.iter() {
-            let up = entry.delta_up.swap(0, Ordering::Relaxed);
-            let dn = entry.delta_down.swap(0, Ordering::Relaxed);
+            let up = entry.delta_up.load(Ordering::Relaxed);
+            let dn = entry.delta_down.load(Ordering::Relaxed);
             if up > 0 || dn > 0 {
                 deltas.push((entry.key().clone(), up, dn));
             }
         }
         let mut inb_deltas: Vec<(String, u64, u64)> = Vec::new();
         for entry in self.inbound_counters.iter() {
-            let up = entry.up_bytes.swap(0, Ordering::Relaxed);
-            let dn = entry.down_bytes.swap(0, Ordering::Relaxed);
+            let up = entry.up_bytes.load(Ordering::Relaxed);
+            let dn = entry.down_bytes.load(Ordering::Relaxed);
             if up > 0 || dn > 0 {
                 inb_deltas.push((entry.key().clone(), up, dn));
             }
@@ -873,20 +918,54 @@ impl RuntimeLimiter {
         if deltas.is_empty() && inb_deltas.is_empty() {
             return;
         }
-        let _ = store.mutate(|state| {
+        // Only subtract flushed deltas AFTER `store.mutate` succeeds so live reads never
+        // observe a momentary 0-byte drop and failed writes never lose traffic counters.
+        if store
+            .mutate(|state| {
+                for (uid, up, dn) in &deltas {
+                    if let Some(u) = state.users.iter_mut().find(|u| u.id == *uid) {
+                        u.up_bytes = u.up_bytes.saturating_add(*up);
+                        u.down_bytes = u.down_bytes.saturating_add(*dn);
+                    }
+                }
+                for (tag, up, dn) in &inb_deltas {
+                    if let Some(i) = state.inbounds.iter_mut().find(|i| i.tag == *tag) {
+                        i.up_bytes = i.up_bytes.saturating_add(*up);
+                        i.down_bytes = i.down_bytes.saturating_add(*dn);
+                    }
+                }
+            })
+            .is_ok()
+        {
             for (uid, up, dn) in deltas {
-                if let Some(u) = state.users.iter_mut().find(|u| u.id == uid) {
-                    u.up_bytes = u.up_bytes.saturating_add(up);
-                    u.down_bytes = u.down_bytes.saturating_add(dn);
+                if let Some(uc) = self.user_counters.get(&uid) {
+                    if up > 0 {
+                        let _ = uc.delta_up.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                            Some(c.saturating_sub(up))
+                        });
+                    }
+                    if dn > 0 {
+                        let _ = uc.delta_down.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                            Some(c.saturating_sub(dn))
+                        });
+                    }
                 }
             }
             for (tag, up, dn) in inb_deltas {
-                if let Some(i) = state.inbounds.iter_mut().find(|i| i.tag == tag) {
-                    i.up_bytes = i.up_bytes.saturating_add(up);
-                    i.down_bytes = i.down_bytes.saturating_add(dn);
+                if let Some(ic) = self.inbound_counters.get(&tag) {
+                    if up > 0 {
+                        let _ = ic.up_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                            Some(c.saturating_sub(up))
+                        });
+                    }
+                    if dn > 0 {
+                        let _ = ic.down_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                            Some(c.saturating_sub(dn))
+                        });
+                    }
                 }
             }
-        });
+        }
     }
 
     pub fn enforce_active_quotas(&self, store: &Store) {
