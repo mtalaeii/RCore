@@ -325,6 +325,7 @@ mod tests {
                     break;
                 }
             }
+            let _ = net_w.shutdown().await;
         });
         let t2 = tokio::spawn(async move {
             while let Ok(ct) = read_noise_msg(&mut net_r).await {
@@ -333,6 +334,7 @@ mod tests {
                     break;
                 }
             }
+            let _ = app_w.shutdown().await;
         });
         Ok(Box::new(ManagedStream::new(app, vec![t1, t2])))
     }
@@ -350,6 +352,12 @@ mod tests {
             assert_eq!(&b, b"hello dnstt");
             s.write_all(b"world!").await.unwrap();
             s.flush().await.unwrap();
+            // Keep the server `ManagedStream` alive until the client finishes reading
+            // and closes its half, so dropping `s` does not abort the pump task before
+            // it encrypts and forwards `b"world!"`.
+            let mut eof = [0u8; 1];
+            let n = s.read(&mut eof).await.unwrap();
+            assert_eq!(n, 0);
         });
 
         let mut c = connect_noise_nk(Box::new(c_raw), server_pub).await.unwrap();
@@ -358,6 +366,7 @@ mod tests {
         let mut resp = [0u8; 6];
         c.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"world!");
+        drop(c);
         srv.await.unwrap();
     }
 }
