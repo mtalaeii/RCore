@@ -23,7 +23,7 @@ use iced::font;
 use iced::keyboard;
 use iced::widget::{
     button, canvas, checkbox, column, container, mouse_area, opaque, operation, pick_list, row,
-    rule, scrollable, slider, space, stack, text, text_input, Id,
+    rule, scrollable, slider, space, stack, text, text_editor, text_input, Id,
 };
 use iced::{
     clipboard, mouse, time, window, Alignment, Color, Element, Font, Length, Padding, Pixels,
@@ -43,10 +43,10 @@ use icons::{connection_ring, filter_icon, nav_icon, pill_switch, NavGlyph};
 use profile::{
     contains_slipnet_enc_uri, decrypt_slipnet_bundle, find_geoshield_poll_choice,
     find_geoshield_preset_choice, find_slipnet_bundle_enc_uri, generate_runtime_config,
-    parse_bulk_profiles, AppTheme, CoreEngine, GeoShieldPollChoice, GeoShieldPresetChoice,
-    PersistedState, Profile, RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
-    DEFAULT_FONT_SIZE, GEOSHIELD_POLL_CHOICES, GEOSHIELD_PRESET_CHOICES, MAX_FONT_SIZE,
-    MIN_FONT_SIZE,
+    parse_bulk_profiles, parse_profile_input, AppTheme, CoreEngine, EditorProtocol,
+    GeoShieldPollChoice, GeoShieldPresetChoice, PersistedState, Profile, ProfileEditor,
+    RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode, DEFAULT_FONT_SIZE,
+    GEOSHIELD_POLL_CHOICES, GEOSHIELD_PRESET_CHOICES, MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use tray::{build_window_icon_rgba, TrayAction, TrayController, TrayState};
 
@@ -194,6 +194,56 @@ struct ConnectionEntry {
 enum Modal {
     FirstRunSetup,
     QrCode,
+    EditProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    Fields,
+    Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorField {
+    Name,
+    Group,
+    Address,
+    Port,
+    Uuid,
+    Password,
+    Username,
+    Flow,
+    Method,
+    AlterId,
+    Network,
+    Host,
+    Path,
+    Security,
+    Sni,
+    Alpn,
+    Fingerprint,
+    PublicKey,
+    ShortId,
+    PrivateKey,
+    PreSharedKey,
+    LocalAddress,
+    Reserved,
+    Mtu,
+    Keepalive,
+    ObfsPassword,
+    UpMbps,
+    DownMbps,
+    Resolvers,
+    Doh,
+    Dot,
+    ClientIdSize,
+    Backend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorBoolField {
+    AllowInsecure,
+    Noiz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +306,12 @@ struct App {
     enc_bundle_password_input: String,
     enc_bundle_busy: bool,
     enc_bundle_error: Option<String>,
+    /// NekoRay / Throne / SlipNet-style Config Editor modal state
+    profile_editor: Option<ProfileEditor>,
+    editor_tab: EditorTab,
+    editor_raw_content: text_editor::Content,
+    editor_tor_bridges_content: text_editor::Content,
+    editor_error: Option<String>,
     qr_modal_title: String,
     qr_modal_payload: String,
     qr_modal_matrix: Option<qr::QrMatrix>,
@@ -357,6 +413,15 @@ enum Message {
     EncBundleDecrypted(String, Result<String, String>),
     CancelEncBundlePrompt,
     CopyProfileLink(u64),
+    OpenEditProfile(u64),
+    EditProfileTab(EditorTab),
+    EditProfileField(EditorField, String),
+    EditProfileBool(EditorBoolField, bool),
+    EditProfileTorBridges(text_editor::Action),
+    EditProfileRawAction(text_editor::Action),
+    EditProfileSyncRaw,
+    EditProfileConvertJson,
+    SaveEditProfile(bool),
     BrowseImportFile,
     ImportFileLoaded(Option<(String, String)>),
     ShowProfileQr(u64),
@@ -457,6 +522,7 @@ enum GlobalKeyAction {
     Section(NavSection),
     SelectAll,
     CopySelected,
+    EditSelected,
     Paste,
     OpenFile,
     ToggleAdd,
@@ -589,6 +655,11 @@ impl App {
             enc_bundle_password_input: String::new(),
             enc_bundle_busy: false,
             enc_bundle_error: None,
+            profile_editor: None,
+            editor_tab: EditorTab::Fields,
+            editor_raw_content: text_editor::Content::new(),
+            editor_tor_bridges_content: text_editor::Content::new(),
+            editor_error: None,
             qr_modal_title: String::new(),
             qr_modal_payload: String::new(),
             qr_modal_matrix: None,
@@ -780,6 +851,7 @@ impl App {
                                 ))),
                                 "a" => Some(Message::GlobalShortcut(GlobalKeyAction::SelectAll)),
                                 "c" => Some(Message::GlobalShortcut(GlobalKeyAction::CopySelected)),
+                                "e" => Some(Message::GlobalShortcut(GlobalKeyAction::EditSelected)),
                                 "v" => Some(Message::GlobalShortcut(GlobalKeyAction::Paste)),
                                 "o" => Some(Message::GlobalShortcut(GlobalKeyAction::OpenFile)),
                                 "n" => Some(Message::GlobalShortcut(GlobalKeyAction::ToggleAdd)),
@@ -1677,6 +1749,8 @@ impl App {
                 self.qr_modal_payload.clear();
                 self.qr_modal_title.clear();
                 self.qr_modal_error = None;
+                self.profile_editor = None;
+                self.editor_error = None;
                 self.active_modal = None;
                 Task::none()
             }
@@ -1989,6 +2063,201 @@ impl App {
                     let raw = p.raw.clone();
                     self.status_note = format!("Copied '{}' to clipboard", p.name);
                     return clipboard::write(raw);
+                }
+                Task::none()
+            }
+            Message::OpenEditProfile(pid) => {
+                self.context_menu = None;
+                self.group_menu = None;
+                if let Some(p) = self.state.profiles.iter().find(|x| x.id == pid) {
+                    let ed = ProfileEditor::from_profile(p);
+                    let start_tab = if ed.protocol == EditorProtocol::CustomJson {
+                        EditorTab::Raw
+                    } else {
+                        EditorTab::Fields
+                    };
+                    self.editor_raw_content = text_editor::Content::with_text(&p.raw);
+                    self.editor_tor_bridges_content = text_editor::Content::with_text(&ed.tor_bridges);
+                    self.editor_tab = start_tab;
+                    self.editor_error = None;
+                    self.profile_editor = Some(ed);
+                    self.active_modal = Some(Modal::EditProfile);
+                }
+                Task::none()
+            }
+            Message::EditProfileTab(tab) => {
+                if tab == EditorTab::Raw && self.editor_tab == EditorTab::Fields {
+                    if let Some(ref mut ed) = self.profile_editor {
+                        if ed.protocol == EditorProtocol::Tor {
+                            ed.tor_bridges = self.editor_tor_bridges_content.text();
+                        }
+                        if let Ok((raw, _, _, _)) = ed.build_raw() {
+                            self.editor_raw_content = text_editor::Content::with_text(&raw);
+                        }
+                    }
+                }
+                self.editor_tab = tab;
+                self.editor_error = None;
+                Task::none()
+            }
+            Message::EditProfileField(field, val) => {
+                if let Some(ref mut ed) = self.profile_editor {
+                    match field {
+                        EditorField::Name => ed.name = val,
+                        EditorField::Group => ed.group = val,
+                        EditorField::Address => ed.address = val,
+                        EditorField::Port => ed.port = val,
+                        EditorField::Uuid => ed.uuid = val,
+                        EditorField::Password => ed.password = val,
+                        EditorField::Username => ed.username = val,
+                        EditorField::Flow => ed.flow = val,
+                        EditorField::Method => ed.method = val,
+                        EditorField::AlterId => ed.alter_id = val,
+                        EditorField::Network => ed.network = val,
+                        EditorField::Host => ed.host = val,
+                        EditorField::Path => ed.path = val,
+                        EditorField::Security => ed.security = val,
+                        EditorField::Sni => ed.sni = val,
+                        EditorField::Alpn => ed.alpn = val,
+                        EditorField::Fingerprint => ed.fingerprint = val,
+                        EditorField::PublicKey => ed.public_key = val,
+                        EditorField::ShortId => ed.short_id = val,
+                        EditorField::PrivateKey => ed.private_key = val,
+                        EditorField::PreSharedKey => ed.pre_shared_key = val,
+                        EditorField::LocalAddress => ed.local_address = val,
+                        EditorField::Reserved => ed.reserved = val,
+                        EditorField::Mtu => ed.mtu = val,
+                        EditorField::Keepalive => ed.keepalive = val,
+                        EditorField::ObfsPassword => ed.obfs_password = val,
+                        EditorField::UpMbps => ed.up_mbps = val,
+                        EditorField::DownMbps => ed.down_mbps = val,
+                        EditorField::Resolvers => ed.resolvers = val,
+                        EditorField::Doh => ed.doh = val,
+                        EditorField::Dot => ed.dot = val,
+                        EditorField::ClientIdSize => ed.client_id_size = val,
+                        EditorField::Backend => ed.backend = val,
+                    }
+                }
+                self.editor_error = None;
+                Task::none()
+            }
+            Message::EditProfileBool(field, val) => {
+                if let Some(ref mut ed) = self.profile_editor {
+                    match field {
+                        EditorBoolField::AllowInsecure => ed.allow_insecure = val,
+                        EditorBoolField::Noiz => ed.noiz = val,
+                    }
+                }
+                self.editor_error = None;
+                Task::none()
+            }
+            Message::EditProfileTorBridges(action) => {
+                self.editor_tor_bridges_content.perform(action);
+                if let Some(ref mut ed) = self.profile_editor {
+                    ed.tor_bridges = self.editor_tor_bridges_content.text();
+                }
+                self.editor_error = None;
+                Task::none()
+            }
+            Message::EditProfileRawAction(action) => {
+                self.editor_raw_content.perform(action);
+                self.editor_error = None;
+                Task::none()
+            }
+            Message::EditProfileSyncRaw => {
+                if let Some(ref mut ed) = self.profile_editor {
+                    if ed.protocol == EditorProtocol::Tor {
+                        ed.tor_bridges = self.editor_tor_bridges_content.text();
+                    }
+                    match ed.build_raw() {
+                        Ok((raw, _, _, _)) => {
+                            self.editor_raw_content = text_editor::Content::with_text(&raw);
+                            self.editor_error = None;
+                        }
+                        Err(e) => {
+                            self.editor_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::EditProfileConvertJson => {
+                if let Some(ref mut ed) = self.profile_editor {
+                    if ed.protocol == EditorProtocol::Tor {
+                        ed.tor_bridges = self.editor_tor_bridges_content.text();
+                    }
+                    match ed.to_singbox_json_pretty() {
+                        Ok(json_str) => {
+                            self.editor_raw_content = text_editor::Content::with_text(&json_str);
+                            self.editor_tab = EditorTab::Raw;
+                            self.editor_error = None;
+                        }
+                        Err(e) => {
+                            self.editor_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SaveEditProfile(reconnect) => {
+                let Some(mut ed) = self.profile_editor.clone() else {
+                    return Task::none();
+                };
+                if ed.protocol == EditorProtocol::Tor {
+                    ed.tor_bridges = self.editor_tor_bridges_content.text();
+                }
+                let pid = ed.profile_id;
+                let res: anyhow::Result<()> = if self.editor_tab == EditorTab::Raw {
+                    let raw_text = self.editor_raw_content.text();
+                    let grp = if ed.group.trim().is_empty() {
+                        self.selected_group.clone()
+                    } else {
+                        ed.group.trim().to_string()
+                    };
+                    match parse_profile_input(&raw_text, &grp, pid) {
+                        Ok(parsed) => {
+                            if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
+                                p.name = if ed.name.trim().is_empty() {
+                                    parsed.name
+                                } else {
+                                    ed.name.trim().to_string()
+                                };
+                                p.group = grp;
+                                p.protocol = parsed.protocol;
+                                p.address = parsed.address;
+                                p.port = parsed.port;
+                                p.raw = parsed.raw;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
+                    ed.apply_to_profile(p)
+                } else {
+                    Err(anyhow::anyhow!("profile no longer exists"))
+                };
+
+                match res {
+                    Ok(()) => {
+                        let new_group = ed.group.trim().to_string();
+                        if !new_group.is_empty() {
+                            self.selected_group = new_group;
+                        }
+                        self.profile_editor = None;
+                        self.editor_error = None;
+                        self.active_modal = None;
+                        self.status_note = format!("Saved profile '{}'", ed.name.trim());
+                        self.runtime
+                            .push_log(LogLevelTag::Info, format!("[gui] {}", self.status_note));
+                        self.save_state();
+                        if reconnect {
+                            return self.update(Message::ConnectProfile(pid));
+                        }
+                    }
+                    Err(e) => {
+                        self.editor_error = Some(format!("{e:#}"));
+                    }
                 }
                 Task::none()
             }
@@ -3342,7 +3611,20 @@ impl App {
                     }
                     Task::none()
                 }
-                GlobalKeyAction::Paste => self.update(Message::RequestClipboardPaste),
+                GlobalKeyAction::EditSelected => {
+                    if self.active_modal.is_none() {
+                        if let Some(pid) = self.state.selected_profile_id {
+                            return self.update(Message::OpenEditProfile(pid));
+                        }
+                    }
+                    Task::none()
+                }
+                GlobalKeyAction::Paste => {
+                    if self.active_modal == Some(Modal::EditProfile) {
+                        return Task::none();
+                    }
+                    self.update(Message::RequestClipboardPaste)
+                }
                 GlobalKeyAction::OpenFile => self.update(Message::BrowseImportFile),
                 GlobalKeyAction::ToggleAdd => self.update(Message::ToggleAddDrawer),
                 GlobalKeyAction::UpdateSub => self.update(Message::UpdateCurrentGroupSub),
@@ -4616,6 +4898,7 @@ impl App {
                 pill("Unlocks", Message::CheckExitAndUnlocks, false),
                 pill("Speed", Message::RunSpeedTest, false),
                 pill("Select All", Message::SelectAllProfiles, false),
+                pill("✎ Edit", Message::OpenEditProfile(pid), false),
                 pill("QR", Message::ShowProfileQr(pid), false),
                 pill("Copy", Message::CopyProfileLink(pid), false),
                 pill("More ▾", Message::OpenRowMenu(pid), false),
@@ -6157,7 +6440,7 @@ impl App {
     fn view_context_menu_overlay(&self, pid: u64, pos: Point) -> Element<'_, Message> {
         let menu_scale = self.font_scale().max(1.0);
         let menu_w = (252.0 * menu_scale).round();
-        let menu_h = (490.0 * menu_scale).round();
+        let menu_h = (520.0 * menu_scale).round();
         let left = pos
             .x
             .clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
@@ -6175,6 +6458,7 @@ impl App {
         let items = column![
             self.menu_row_btn("▶ Connect", "Enter", Message::ConnectProfile(pid), false),
             self.menu_row_btn("■ Disconnect", "", Message::StopCore, false),
+            self.menu_row_btn("✎ Edit Config", "Ctrl+E", Message::OpenEditProfile(pid), false),
             rule::horizontal(1),
             self.menu_row_btn("Select All", "Ctrl+A", Message::SelectAllProfiles, false),
             rule::horizontal(1),
@@ -6344,29 +6628,639 @@ impl App {
         let content: Element<'_, Message> = match modal {
             Modal::FirstRunSetup => self.view_first_run_modal(),
             Modal::QrCode => self.view_qr_modal(),
+            Modal::EditProfile => self.view_edit_profile_modal(),
         };
 
+        let max_w = if modal == Modal::EditProfile { 780.0 } else { 820.0 };
         let card = opaque(
             container(content)
                 .padding(20)
-                .max_width(820.0)
+                .max_width(max_w)
                 .width(Length::Fill)
                 .style(theme::modal_card),
         );
 
         let backdrop = container(card)
-            .padding(32)
+            .padding(28)
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .style(theme::modal_backdrop);
 
-        if modal == Modal::FirstRunSetup {
+        if modal == Modal::FirstRunSetup || modal == Modal::EditProfile {
             backdrop.into()
         } else {
             mouse_area(backdrop).on_press(Message::CloseModal).into()
         }
+    }
+
+    fn editor_field_box<'a>(
+        &self,
+        label: &'static str,
+        placeholder: &'static str,
+        val: &'a str,
+        field: EditorField,
+    ) -> Element<'a, Message> {
+        let light = self.is_light();
+        column![
+            text(label).size(self.fs(10.5)).color(theme::text_muted(light)),
+            text_input(placeholder, val)
+                .on_input(move |s| Message::EditProfileField(field, s))
+                .size(self.fs(11.5))
+                .padding([5, 9])
+                .width(Length::Fill),
+        ]
+        .spacing(3)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn view_edit_profile_modal(&self) -> Element<'_, Message> {
+        let light = self.is_light();
+        let Some(ref ed) = self.profile_editor else {
+            return text("No profile open for editing").into();
+        };
+        let is_running_this =
+            self.runtime.is_running() && self.running_profile_id == Some(ed.profile_id);
+        let is_fields_tab = self.editor_tab == EditorTab::Fields;
+        let is_raw_tab = self.editor_tab == EditorTab::Raw;
+
+        let header = row![
+            column![
+                text(format!("✎ Edit Config — {}", ed.protocol.label()))
+                    .size(self.fs(15.5))
+                    .color(theme::text_primary(light)),
+                text("Modify any protocol field below or switch to Raw Link / sing-box JSON.")
+                    .size(self.fs(10.5))
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text("Fields").size(self.fs(11.0)))
+                .padding([5, 12])
+                .style(move |t, s| theme::tab_button(t, s, is_fields_tab))
+                .on_press(Message::EditProfileTab(EditorTab::Fields)),
+            button(text("Raw Link / JSON").size(self.fs(11.0)))
+                .padding([5, 12])
+                .style(move |t, s| theme::tab_button(t, s, is_raw_tab))
+                .on_press(Message::EditProfileTab(EditorTab::Raw)),
+            button(text("×").size(self.fs(14.0)))
+                .padding([2, 8])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let body: Element<'_, Message> = if is_raw_tab {
+            let tools = row![
+                self.editor_field_box("Name", "Profile name", &ed.name, EditorField::Name),
+                self.editor_field_box("Group", "Group name", &ed.group, EditorField::Group),
+            ]
+            .spacing(10);
+
+            let raw_btns = row![
+                button(text("↻ Sync from Fields").size(self.fs(11.0)))
+                    .padding([5, 10])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::EditProfileSyncRaw),
+                button(text("{ } Convert to sing-box JSON").size(self.fs(11.0)))
+                    .padding([5, 10])
+                    .style(|t, s| theme::action_pill(t, s, false))
+                    .on_press(Message::EditProfileConvertJson),
+                space::horizontal(),
+                text("Supports share links or full sing-box JSON")
+                    .size(self.fs(10.5))
+                    .color(theme::text_muted(light)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            column![
+                tools,
+                raw_btns,
+                text_editor(&self.editor_raw_content)
+                    .on_action(Message::EditProfileRawAction)
+                    .height(Length::Fixed(310.0))
+                    .size(self.fs(11.5)),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            let mut form = column![
+                row![
+                    self.editor_field_box("Name / Remark", "Profile display name", &ed.name, EditorField::Name),
+                    self.editor_field_box("Group", "Default", &ed.group, EditorField::Group),
+                ]
+                .spacing(10),
+            ]
+            .spacing(9);
+
+            match ed.protocol {
+                EditorProtocol::Vless => {
+                    let net_opts = vec!["tcp", "ws", "grpc", "httpupgrade"];
+                    let cur_net = net_opts
+                        .iter()
+                        .copied()
+                        .find(|x| x.eq_ignore_ascii_case(&ed.network))
+                        .unwrap_or("tcp");
+                    let sec_opts = vec!["none", "tls", "reality"];
+                    let cur_sec = sec_opts
+                        .iter()
+                        .copied()
+                        .find(|x| x.eq_ignore_ascii_case(&ed.security))
+                        .unwrap_or("none");
+
+                    form = form
+                        .push(
+                            row![
+                                self.editor_field_box("Server Address", "proxy.example.com", &ed.address, EditorField::Address),
+                                container(self.editor_field_box("Port", "443", &ed.port, EditorField::Port))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("UUID", "00000000-0000-4000-8000-000000000001", &ed.uuid, EditorField::Uuid),
+                                self.editor_field_box("Flow (optional)", "xtls-rprx-vision", &ed.flow, EditorField::Flow),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                column![
+                                    text("Network / Transport").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(net_opts, Some(cur_net), |s| {
+                                        Message::EditProfileField(EditorField::Network, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fill),
+                                column![
+                                    text("Security").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(sec_opts, Some(cur_sec), |s| {
+                                        Message::EditProfileField(EditorField::Security, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("Host (WS / HTTPUpgrade)", "cdn.example.com", &ed.host, EditorField::Host),
+                                self.editor_field_box("Path / gRPC Service Name", "/ws", &ed.path, EditorField::Path),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("TLS / REALITY SNI", "www.example.com", &ed.sni, EditorField::Sni),
+                                self.editor_field_box("ALPN (comma-separated)", "h2,http/1.1", &ed.alpn, EditorField::Alpn),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("uTLS Fingerprint", "chrome / firefox", &ed.fingerprint, EditorField::Fingerprint),
+                                container(
+                                    checkbox(ed.allow_insecure)
+                                        .label("Allow Insecure TLS")
+                                        .on_toggle(|v| Message::EditProfileBool(EditorBoolField::AllowInsecure, v))
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        );
+                    if cur_sec == "reality" {
+                        form = form.push(
+                            row![
+                                self.editor_field_box("REALITY Public Key (pbk)", "Base64url X25519 pubkey", &ed.public_key, EditorField::PublicKey),
+                                self.editor_field_box("REALITY Short ID (sid)", "hex short id", &ed.short_id, EditorField::ShortId),
+                            ]
+                            .spacing(10),
+                        );
+                    }
+                }
+                EditorProtocol::Vmess => {
+                    let net_opts = vec!["tcp", "ws", "grpc", "httpupgrade"];
+                    let cur_net = net_opts
+                        .iter()
+                        .copied()
+                        .find(|x| x.eq_ignore_ascii_case(&ed.network))
+                        .unwrap_or("tcp");
+                    let sec_opts = vec!["none", "tls"];
+                    let cur_sec = if ed.security.eq_ignore_ascii_case("tls") { "tls" } else { "none" };
+                    form = form
+                        .push(
+                            row![
+                                self.editor_field_box("Server Address", "proxy.example.com", &ed.address, EditorField::Address),
+                                container(self.editor_field_box("Port", "443", &ed.port, EditorField::Port))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("UUID", "00000000-0000-4000-8000-000000000001", &ed.uuid, EditorField::Uuid),
+                                self.editor_field_box("Cipher / Security", "auto / aes-128-gcm", &ed.method, EditorField::Method),
+                                container(self.editor_field_box("Alter ID", "0", &ed.alter_id, EditorField::AlterId))
+                                    .width(Length::Fixed(85.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                column![
+                                    text("Network").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(net_opts, Some(cur_net), |s| {
+                                        Message::EditProfileField(EditorField::Network, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fill),
+                                column![
+                                    text("TLS").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(sec_opts, Some(cur_sec), |s| {
+                                        Message::EditProfileField(EditorField::Security, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("Host", "cdn.example.com", &ed.host, EditorField::Host),
+                                self.editor_field_box("Path", "/vmess", &ed.path, EditorField::Path),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("SNI", "cdn.example.com", &ed.sni, EditorField::Sni),
+                                self.editor_field_box("ALPN", "h2,http/1.1", &ed.alpn, EditorField::Alpn),
+                            ]
+                            .spacing(10),
+                        );
+                }
+                EditorProtocol::Trojan => {
+                    let net_opts = vec!["tcp", "ws", "grpc", "httpupgrade"];
+                    let cur_net = net_opts
+                        .iter()
+                        .copied()
+                        .find(|x| x.eq_ignore_ascii_case(&ed.network))
+                        .unwrap_or("tcp");
+                    let sec_opts = vec!["tls", "reality", "none"];
+                    let cur_sec = sec_opts
+                        .iter()
+                        .copied()
+                        .find(|x| x.eq_ignore_ascii_case(&ed.security))
+                        .unwrap_or("tls");
+                    form = form
+                        .push(
+                            row![
+                                self.editor_field_box("Server Address", "trojan.example.com", &ed.address, EditorField::Address),
+                                container(self.editor_field_box("Port", "443", &ed.port, EditorField::Port))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box("Password", "Trojan password", &ed.password, EditorField::Password))
+                        .push(
+                            row![
+                                column![
+                                    text("Network").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(net_opts, Some(cur_net), |s| {
+                                        Message::EditProfileField(EditorField::Network, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fill),
+                                column![
+                                    text("Security").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(sec_opts, Some(cur_sec), |s| {
+                                        Message::EditProfileField(EditorField::Security, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("Host", "cdn.example.com", &ed.host, EditorField::Host),
+                                self.editor_field_box("Path / Service Name", "/trojan", &ed.path, EditorField::Path),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("SNI", "trojan.example.com", &ed.sni, EditorField::Sni),
+                                self.editor_field_box("ALPN", "h2,http/1.1", &ed.alpn, EditorField::Alpn),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("uTLS Fingerprint", "chrome", &ed.fingerprint, EditorField::Fingerprint),
+                                container(
+                                    checkbox(ed.allow_insecure)
+                                        .label("Allow Insecure TLS")
+                                        .on_toggle(|v| Message::EditProfileBool(EditorBoolField::AllowInsecure, v))
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        );
+                    if cur_sec == "reality" {
+                        form = form.push(
+                            row![
+                                self.editor_field_box("REALITY Public Key", "pbk", &ed.public_key, EditorField::PublicKey),
+                                self.editor_field_box("REALITY Short ID", "sid", &ed.short_id, EditorField::ShortId),
+                            ]
+                            .spacing(10),
+                        );
+                    }
+                }
+                EditorProtocol::Shadowsocks => {
+                    form = form
+                        .push(
+                            row![
+                                self.editor_field_box("Server Address", "ss.example.com", &ed.address, EditorField::Address),
+                                container(self.editor_field_box("Port", "8388", &ed.port, EditorField::Port))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box(
+                            "Method / Cipher",
+                            "2022-blake3-aes-128-gcm / aes-256-gcm / chacha20-ietf-poly1305",
+                            &ed.method,
+                            EditorField::Method,
+                        ))
+                        .push(self.editor_field_box("Password / PSK", "password or base64 PSK", &ed.password, EditorField::Password));
+                }
+                EditorProtocol::WireGuard => {
+                    form = form
+                        .push(
+                            row![
+                                self.editor_field_box("Endpoint Address", "wg.example.com", &ed.address, EditorField::Address),
+                                container(self.editor_field_box("Port", "51820", &ed.port, EditorField::Port))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box("Private Key (Base64)", "WireGuard client private key", &ed.private_key, EditorField::PrivateKey))
+                        .push(self.editor_field_box("Peer Public Key (Base64)", "WireGuard server public key", &ed.public_key, EditorField::PublicKey))
+                        .push(self.editor_field_box("Pre-Shared Key (optional)", "Optional Base64 PSK", &ed.pre_shared_key, EditorField::PreSharedKey))
+                        .push(self.editor_field_box("Local Address(es) (comma-separated)", "172.16.0.2/32, fd01::2/128", &ed.local_address, EditorField::LocalAddress))
+                        .push(
+                            row![
+                                self.editor_field_box("Reserved (WARP 3 bytes)", "0,0,0", &ed.reserved, EditorField::Reserved),
+                                container(self.editor_field_box("MTU", "1408", &ed.mtu, EditorField::Mtu))
+                                    .width(Length::Fixed(100.0)),
+                                container(self.editor_field_box("Keepalive (s)", "25", &ed.keepalive, EditorField::Keepalive))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        );
+                }
+                EditorProtocol::Hysteria2 => {
+                    form = form
+                        .push(
+                            row![
+                                self.editor_field_box("Server Address", "hy2.example.com", &ed.address, EditorField::Address),
+                                container(self.editor_field_box("Port", "443", &ed.port, EditorField::Port))
+                                    .width(Length::Fixed(110.0)),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box("Password / Auth", "Hysteria2 auth password", &ed.password, EditorField::Password))
+                        .push(
+                            row![
+                                self.editor_field_box("TLS SNI", "hy2.example.com", &ed.sni, EditorField::Sni),
+                                container(
+                                    checkbox(ed.allow_insecure)
+                                        .label("Allow Insecure TLS")
+                                        .on_toggle(|v| Message::EditProfileBool(EditorBoolField::AllowInsecure, v))
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box("Obfs Salamander Password (optional)", "Leave empty for none", &ed.obfs_password, EditorField::ObfsPassword))
+                        .push(
+                            row![
+                                self.editor_field_box("Up Mbps (optional)", "0 = auto", &ed.up_mbps, EditorField::UpMbps),
+                                self.editor_field_box("Down Mbps (optional)", "0 = auto", &ed.down_mbps, EditorField::DownMbps),
+                            ]
+                            .spacing(10),
+                        );
+                }
+                EditorProtocol::Dnstt => {
+                    let bk_opts = vec!["socks", "raw"];
+                    let cur_bk = if ed.backend.eq_ignore_ascii_case("raw") { "raw" } else { "socks" };
+                    form = form
+                        .push(self.editor_field_box("Tunnel Domain", "t.example.com", &ed.address, EditorField::Address))
+                        .push(self.editor_field_box("Noise Public Key (64 hex chars)", "0123456789abcdef...", &ed.public_key, EditorField::PublicKey))
+                        .push(self.editor_field_box(
+                            "DNS Resolvers (comma-separated; prefix tcp:// for DNS-over-TCP)",
+                            "tcp://208.67.222.222:53, 9.9.9.10:53",
+                            &ed.resolvers,
+                            EditorField::Resolvers,
+                        ))
+                        .push(
+                            row![
+                                self.editor_field_box("DoH URL (optional)", "https://dns.google/dns-query", &ed.doh, EditorField::Doh),
+                                self.editor_field_box("DoT Server (optional)", "tls://1.1.1.1:853", &ed.dot, EditorField::Dot),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("SOCKS5 Username (optional)", "Remote tunnel SOCKS user", &ed.username, EditorField::Username),
+                                self.editor_field_box("SOCKS5 Password (optional)", "Remote tunnel SOCKS pass", &ed.password, EditorField::Password),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                column![
+                                    text("Backend").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(bk_opts, Some(cur_bk), |s| {
+                                        Message::EditProfileField(EditorField::Backend, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fixed(120.0)),
+                                container(self.editor_field_box("ClientID Size", "8 (or 2 for native VayDNS)", &ed.client_id_size, EditorField::ClientIdSize))
+                                    .width(Length::Fixed(130.0)),
+                                container(self.editor_field_box("MTU (optional)", "auto", &ed.mtu, EditorField::Mtu))
+                                    .width(Length::Fixed(110.0)),
+                                container(
+                                    checkbox(ed.noiz)
+                                        .label("NoizDNS Stealth")
+                                        .on_toggle(|v| Message::EditProfileBool(EditorBoolField::Noiz, v))
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        );
+                }
+                EditorProtocol::Slipstream => {
+                    let bk_opts = vec!["socks", "raw"];
+                    let cur_bk = if ed.backend.eq_ignore_ascii_case("raw") { "raw" } else { "socks" };
+                    form = form
+                        .push(self.editor_field_box("Tunnel Domain", "s.example.com", &ed.address, EditorField::Address))
+                        .push(self.editor_field_box(
+                            "DNS Resolvers (comma-separated; UDP or tcp://)",
+                            "208.67.222.222:53, 9.9.9.10:53",
+                            &ed.resolvers,
+                            EditorField::Resolvers,
+                        ))
+                        .push(
+                            row![
+                                self.editor_field_box("DoH URL (optional)", "https://dns.google/dns-query", &ed.doh, EditorField::Doh),
+                                self.editor_field_box("DoT Server (optional)", "tls://1.1.1.1:853", &ed.dot, EditorField::Dot),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("SOCKS5 Username (optional)", "Remote tunnel SOCKS user", &ed.username, EditorField::Username),
+                                self.editor_field_box("SOCKS5 Password (optional)", "Remote tunnel SOCKS pass", &ed.password, EditorField::Password),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(
+                            row![
+                                self.editor_field_box("TLS SNI (optional)", "s.example.com", &ed.sni, EditorField::Sni),
+                                column![
+                                    text("Backend").size(self.fs(10.5)).color(theme::text_muted(light)),
+                                    pick_list(bk_opts, Some(cur_bk), |s| {
+                                        Message::EditProfileField(EditorField::Backend, s.to_string())
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fixed(120.0)),
+                                container(
+                                    checkbox(ed.allow_insecure)
+                                        .label("Allow Insecure")
+                                        .on_toggle(|v| Message::EditProfileBool(EditorBoolField::AllowInsecure, v))
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fixed(150.0)),
+                            ]
+                            .spacing(10),
+                        );
+                }
+                EditorProtocol::Tor => {
+                    form = form
+                        .push(
+                            text("Tor Bridge Lines (one per line: `webtunnel [2001:db8:...]:443 <40-hex-fp> url=https://...` or direct `<ip>:<port> <fp>`; leave empty for direct Tor)")
+                                .size(self.fs(10.5))
+                                .color(theme::text_muted(light)),
+                        )
+                        .push(
+                            text_editor(&self.editor_tor_bridges_content)
+                                .on_action(Message::EditProfileTorBridges)
+                                .height(Length::Fixed(270.0))
+                                .size(self.fs(11.5)),
+                        );
+                }
+                EditorProtocol::CustomJson => {
+                    form = form.push(
+                        text("This profile uses a custom JSON structure — switch to the 'Raw Link / JSON' tab above to edit it directly.")
+                            .size(self.fs(11.5))
+                            .color(theme::text_muted(light)),
+                    );
+                }
+            }
+
+            scrollable(container(form).padding(Padding { top: 2.0, right: 8.0, bottom: 4.0, left: 0.0 }))
+                .height(Length::Fixed(395.0))
+                .into()
+        };
+
+        let mut modal_col = column![header, rule::horizontal(1), body].spacing(10);
+        if let Some(ref err) = self.editor_error {
+            modal_col = modal_col.push(
+                text(err.as_str())
+                    .size(self.fs(11.5))
+                    .color(theme::danger(light)),
+            );
+        }
+
+        let footer = row![
+            button(text("Cancel").size(self.fs(11.5)))
+                .padding([6, 14])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::CloseModal),
+            space::horizontal(),
+            button(text("Save").size(self.fs(11.5)))
+                .padding([6, 16])
+                .style(move |t, s| theme::action_pill(t, s, !is_running_this))
+                .on_press(Message::SaveEditProfile(false)),
+            button(
+                text(if is_running_this {
+                    "Save & Reconnect"
+                } else {
+                    "Save & Connect"
+                })
+                .size(self.fs(11.5)),
+            )
+            .padding([6, 16])
+            .style(move |t, s| theme::action_pill(t, s, is_running_this))
+            .on_press(Message::SaveEditProfile(true)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        modal_col.push(rule::horizontal(1)).push(footer).into()
     }
 
     fn view_first_run_modal(&self) -> Element<'_, Message> {

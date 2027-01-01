@@ -41,7 +41,21 @@ jobs:
           version: 0.14.0
       - name: Setup Zig aarch64-linux-musl C toolchain wrappers
         run: |
-          printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' | sudo tee /usr/local/bin/aarch64-musl-cc >/dev/null
+          cat <<'EOF' | sudo tee /usr/local/bin/aarch64-musl-cc >/dev/null
+          #!/bin/sh
+          n=$#
+          i=0
+          while [ "$i" -lt "$n" ]; do
+            a=$1
+            shift
+            i=$((i + 1))
+            case "$a" in
+              --target=*) ;;
+              *) set -- "$@" "$a" ;;
+            esac
+          done
+          exec zig cc -target aarch64-linux-musl "$@"
+          EOF
           printf '#!/bin/sh\nexec zig ar "$@"\n' | sudo tee /usr/local/bin/aarch64-musl-ar >/dev/null
           sudo chmod +x /usr/local/bin/aarch64-musl-cc /usr/local/bin/aarch64-musl-ar
       - name: Build static ARM64 musl binary

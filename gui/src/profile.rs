@@ -55,17 +55,17 @@ impl fmt::Display for CoreEngine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RoutingMode {
     #[default]
-    RuleBypassIran,
-    RuleBypassLan,
     Global,
+    RuleBypassLan,
+    RuleBypassIran,
     Direct,
 }
 
 impl RoutingMode {
     pub const ALL: [RoutingMode; 4] = [
-        RoutingMode::RuleBypassIran,
-        RoutingMode::RuleBypassLan,
         RoutingMode::Global,
+        RoutingMode::RuleBypassLan,
+        RoutingMode::RuleBypassIran,
         RoutingMode::Direct,
     ];
 }
@@ -473,7 +473,7 @@ impl Default for GuiSettings {
             system_tun: false,
             system_proxy: false,
             system_proxy_mode: SystemProxyMode::Both,
-            routing_mode: RoutingMode::RuleBypassIran,
+            routing_mode: RoutingMode::Global,
             custom_direct_domains: String::new(),
             custom_proxy_domains: String::new(),
             custom_block_domains: String::new(),
@@ -2186,6 +2186,10 @@ fn build_gui_singbox_inbounds(settings: &GuiSettings) -> Vec<Value> {
 }
 
 fn build_gui_singbox_route(settings: &GuiSettings) -> Value {
+    build_gui_singbox_route_for_tag(settings, "proxy")
+}
+
+fn build_gui_singbox_route_for_tag(settings: &GuiSettings, proxy_tag: &str) -> Value {
     let mut rules = vec![json!({ "action": "sniff" })];
     if settings.system_tun {
         rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
@@ -2211,7 +2215,7 @@ fn build_gui_singbox_route(settings: &GuiSettings) -> Value {
         rules.push(json!({
             "domain_suffix": proxy_domains,
             "action": "route",
-            "outbound": "proxy",
+            "outbound": proxy_tag,
         }));
     }
 
@@ -2233,16 +2237,16 @@ fn build_gui_singbox_route(settings: &GuiSettings) -> Value {
                 "tag": "geoip-ir",
                 "format": "binary",
                 "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geoip-ir.srs",
-                "download_detour": "proxy",
+                "download_detour": proxy_tag,
             }));
             rule_sets.push(json!({
                 "type": "remote",
                 "tag": "geosite-ir",
                 "format": "binary",
                 "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-ir.srs",
-                "download_detour": "proxy",
+                "download_detour": proxy_tag,
             }));
-            "proxy"
+            proxy_tag
         }
         RoutingMode::RuleBypassLan => {
             rules.push(json!({
@@ -2250,9 +2254,9 @@ fn build_gui_singbox_route(settings: &GuiSettings) -> Value {
                 "action": "route",
                 "outbound": "direct",
             }));
-            "proxy"
+            proxy_tag
         }
-        RoutingMode::Global => "proxy",
+        RoutingMode::Global => proxy_tag,
         RoutingMode::Direct => "direct",
     };
 
@@ -2296,30 +2300,54 @@ fn generate_singbox_runtime_config(profile: &Profile, settings: &GuiSettings) ->
                 );
             }
 
-            let has_custom_rules = obj
-                .get("route")
-                .and_then(|r| r.get("rules"))
-                .and_then(|r| r.as_array())
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
-            let has_proxy_tag = obj
+            // Always apply GUI routing mode (default: Global Proxy, so embedded IR-bypass
+            // or third-party sing-box route rules are disabled by default unless the user
+            // explicitly enables a bypass routing mode in Proxy -> Routing Rules).
+            let proxy_tag = obj
                 .get("outbounds")
                 .and_then(|o| o.as_array())
-                .map(|a| a.iter().any(|x| x.get("tag").and_then(|t| t.as_str()) == Some("proxy")))
-                .unwrap_or(false)
-                || obj
-                    .get("endpoints")
-                    .and_then(|e| e.as_array())
-                    .map(|a| a.iter().any(|x| x.get("tag").and_then(|t| t.as_str()) == Some("proxy")))
-                    .unwrap_or(false);
+                .and_then(|a| {
+                    a.iter().find_map(|x| {
+                        let ty = x.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if !ty.is_empty()
+                            && !matches!(ty, "direct" | "block" | "dns" | "selector" | "urltest")
+                        {
+                            x.get("tag").and_then(|t| t.as_str()).map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .or_else(|| {
+                    obj.get("endpoints")
+                        .and_then(|e| e.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.get("tag"))
+                        .and_then(|t| t.as_str())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "proxy".into());
 
-            if !has_custom_rules && has_proxy_tag {
-                obj.insert("route".into(), build_gui_singbox_route(settings));
-            } else if settings.system_tun {
-                if let Some(rt) = obj.get_mut("route").and_then(|r| r.as_object_mut()) {
-                    rt.insert("auto_detect_interface".into(), json!(true));
+            // Ensure a `direct` outbound exists if GUI routing rules reference it
+            if matches!(
+                settings.routing_mode,
+                RoutingMode::RuleBypassIran | RoutingMode::RuleBypassLan | RoutingMode::Direct
+            ) || !settings.custom_direct_domains.trim().is_empty()
+            {
+                if let Some(arr) = obj.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
+                    let has_direct = arr
+                        .iter()
+                        .any(|x| x.get("tag").and_then(|t| t.as_str()) == Some("direct"));
+                    if !has_direct {
+                        arr.push(json!({ "type": "direct", "tag": "direct" }));
+                    }
                 }
             }
+
+            obj.insert(
+                "route".into(),
+                build_gui_singbox_route_for_tag(settings, &proxy_tag),
+            );
         }
         return Ok(serde_json::to_string_pretty(&root)?);
     }
@@ -2561,8 +2589,14 @@ mod tests {
         let mut settings = GuiSettings::default();
         settings.core = CoreEngine::Rcore;
         settings.system_tun = true;
+        // Default routing mode is Global (no IR bypass rules by default)
+        let sb_default = generate_runtime_config(&prof, &settings).unwrap();
+        assert!(sb_default.contains("\"type\": \"tun\""));
+        assert!(!sb_default.contains("\"geoip-ir\""));
+
+        // Opt-in IR bypass emits geoip-ir / geosite-ir rules
+        settings.routing_mode = RoutingMode::RuleBypassIran;
         let sb_json = generate_runtime_config(&prof, &settings).unwrap();
-        assert!(sb_json.contains("\"type\": \"tun\""));
         assert!(sb_json.contains("\"geoip-ir\""));
 
         settings.core = CoreEngine::Xray;
@@ -2708,5 +2742,879 @@ mod tests {
         let dec = decrypt_slipnet_bundle(&enc_uri, "my-bundle-pw").unwrap();
         assert_eq!(dec, tor_link);
         assert!(decrypt_slipnet_bundle(&enc_uri, "wrong").is_err());
+    }
+
+    #[test]
+    fn profile_editor_roundtrips_vless_dnstt_slipstream_and_tor() {
+        let pk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // 1. VLESS REALITY edit
+        let vless = "vless://00000000-0000-4000-8000-000000000001@old.example.com:443?security=reality&sni=www.example.com&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=1234&flow=xtls-rprx-vision&fp=firefox#OldName";
+        let mut p1 = parse_profile_input(vless, "Local", 1).unwrap();
+        let mut ed1 = ProfileEditor::from_profile(&p1);
+        assert_eq!(ed1.protocol, EditorProtocol::Vless);
+        assert_eq!(ed1.address, "old.example.com");
+        assert_eq!(ed1.sni, "www.example.com");
+        ed1.name = "NewName".into();
+        ed1.address = "new.example.com".into();
+        ed1.port = "8443".into();
+        ed1.sni = "cdn.example.com".into();
+        ed1.apply_to_profile(&mut p1).unwrap();
+        assert_eq!(p1.name, "NewName");
+        assert_eq!(p1.address, "new.example.com");
+        assert_eq!(p1.port, 8443);
+        let cfg1 = generate_runtime_config(&p1, &GuiSettings::default()).unwrap();
+        assert!(cfg1.contains("\"server\": \"new.example.com\""));
+        assert!(cfg1.contains("\"server_port\": 8443"));
+        assert!(cfg1.contains("\"server_name\": \"cdn.example.com\""));
+
+        // 2. SlipNet v30 DNSTT (TCP DNS) edit
+        let dnstt_pipe = format!(
+            "30|dnstt|@Old|d.example.com|198.51.100.1:53:0|0|5000|bbr|1080|127.0.0.1|0|{pk}|alice|pw1|0|||22|0|127.0.0.1|0||tcp|password"
+        );
+        let mut p2 = parse_profile_input(&format!("slipnet://{}", STANDARD.encode(dnstt_pipe)), "Local", 2).unwrap();
+        let mut ed2 = ProfileEditor::from_profile(&p2);
+        assert_eq!(ed2.protocol, EditorProtocol::Dnstt);
+        assert_eq!(ed2.resolvers, "tcp://198.51.100.1:53");
+        assert_eq!(ed2.username, "alice");
+        ed2.resolvers = "tcp://198.51.100.9:53, tcp://198.51.100.10:53".into();
+        ed2.noiz = true;
+        ed2.apply_to_profile(&mut p2).unwrap();
+        assert_eq!(p2.protocol, "NoizDNS");
+        let cfg2 = generate_runtime_config(&p2, &GuiSettings::default()).unwrap();
+        assert!(cfg2.contains("tcp://198.51.100.9:53"));
+        assert!(cfg2.contains("\"noiz\": true"));
+
+        // 3. Tor / WebTunnel edit
+        let wt = "webtunnel [2001:db8:1::1]:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://b1.example.com/p1 ver=0.0.5";
+        let mut sf = vec![String::new(); 30];
+        sf[0] = "28".into();
+        sf[1] = "snowflake".into();
+        sf[2] = "@Tor".into();
+        sf[26] = STANDARD.encode(wt);
+        let mut p3 = parse_profile_input(&format!("slipnet://{}", STANDARD.encode(sf.join("|"))), "Local", 3).unwrap();
+        let mut ed3 = ProfileEditor::from_profile(&p3);
+        assert_eq!(ed3.protocol, EditorProtocol::Tor);
+        assert!(ed3.tor_bridges.contains("b1.example.com/p1"));
+        ed3.tor_bridges = "webtunnel [2001:db8:1::2]:443 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB url=https://b2.example.com/p2 ver=0.0.5".into();
+        ed3.apply_to_profile(&mut p3).unwrap();
+        assert_eq!(p3.address, "b2.example.com");
+        let cfg3 = generate_runtime_config(&p3, &GuiSettings::default()).unwrap();
+        assert!(cfg3.contains("b2.example.com/p2"));
+    }
+}
+
+// ============================================================================
+// NekoRay / Throne / SlipNet-style Structured Profile Editor
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorProtocol {
+    Vless,
+    Vmess,
+    Trojan,
+    Shadowsocks,
+    WireGuard,
+    Hysteria2,
+    Dnstt,
+    Slipstream,
+    Tor,
+    CustomJson,
+}
+
+impl EditorProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vless => "VLESS",
+            Self::Vmess => "VMess",
+            Self::Trojan => "Trojan",
+            Self::Shadowsocks => "Shadowsocks",
+            Self::WireGuard => "WireGuard",
+            Self::Hysteria2 => "Hysteria2",
+            Self::Dnstt => "DNSTT / NoizDNS / VayDNS",
+            Self::Slipstream => "Slipstream (QUIC-DNS)",
+            Self::Tor => "Tor / WebTunnel",
+            Self::CustomJson => "Custom JSON",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfileEditor {
+    pub profile_id: u64,
+    pub protocol: EditorProtocol,
+    pub name: String,
+    pub group: String,
+    pub address: String,
+    pub port: String,
+    pub uuid: String,
+    pub password: String,
+    pub username: String,
+    pub flow: String,
+    pub method: String,
+    pub alter_id: String,
+    pub network: String,
+    pub host: String,
+    pub path: String,
+    pub security: String,
+    pub sni: String,
+    pub alpn: String,
+    pub fingerprint: String,
+    pub public_key: String,
+    pub short_id: String,
+    pub allow_insecure: bool,
+    pub private_key: String,
+    pub pre_shared_key: String,
+    pub local_address: String,
+    pub reserved: String,
+    pub mtu: String,
+    pub keepalive: String,
+    pub obfs_password: String,
+    pub up_mbps: String,
+    pub down_mbps: String,
+    pub resolvers: String,
+    pub doh: String,
+    pub dot: String,
+    pub client_id_size: String,
+    pub noiz: bool,
+    pub is_vaydns: bool,
+    pub backend: String,
+    pub tor_bridges: String,
+    pub raw_fallback: String,
+}
+
+fn percent_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn percent_encode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b',') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn format_host_authority(host: &str) -> String {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if h.contains(':') {
+        format!("[{h}]")
+    } else {
+        h.to_string()
+    }
+}
+
+fn json_str_field(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn json_str_list(v: &Value, key: &str) -> Vec<String> {
+    match v.get(key) {
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl ProfileEditor {
+    pub fn from_profile(p: &Profile) -> Self {
+        let mut ed = Self {
+            profile_id: p.id,
+            protocol: EditorProtocol::CustomJson,
+            name: p.name.clone(),
+            group: p.group.clone(),
+            address: p.address.clone(),
+            port: if p.port > 0 { p.port.to_string() } else { String::new() },
+            uuid: String::new(),
+            password: String::new(),
+            username: String::new(),
+            flow: String::new(),
+            method: String::new(),
+            alter_id: "0".into(),
+            network: "tcp".into(),
+            host: String::new(),
+            path: String::new(),
+            security: "none".into(),
+            sni: String::new(),
+            alpn: String::new(),
+            fingerprint: String::new(),
+            public_key: String::new(),
+            short_id: String::new(),
+            allow_insecure: false,
+            private_key: String::new(),
+            pre_shared_key: String::new(),
+            local_address: "10.0.0.2/32".into(),
+            reserved: String::new(),
+            mtu: String::new(),
+            keepalive: String::new(),
+            obfs_password: String::new(),
+            up_mbps: String::new(),
+            down_mbps: String::new(),
+            resolvers: String::new(),
+            doh: String::new(),
+            dot: String::new(),
+            client_id_size: "8".into(),
+            noiz: p.protocol.eq_ignore_ascii_case("NoizDNS"),
+            is_vaydns: p.protocol.eq_ignore_ascii_case("VayDNS"),
+            backend: "socks".into(),
+            tor_bridges: String::new(),
+            raw_fallback: p.raw.clone(),
+        };
+
+        let raw_trimmed = p.raw.trim();
+        let ob_opt: Option<Value> = if raw_trimmed.starts_with('{') {
+            serde_json::from_str::<Value>(raw_trimmed)
+                .ok()
+                .and_then(|root| extract_all_proxy_outbounds(&root).into_iter().next().map(|(_, v)| v))
+        } else {
+            share_link_to_singbox_outbound(raw_trimmed).ok()
+        };
+
+        let Some(ob) = ob_opt else {
+            return ed;
+        };
+
+        let ty = json_str_field(&ob, "type").to_ascii_lowercase();
+        let fill_tls = |ed: &mut Self, ob: &Value| {
+            if let Some(tls) = ob.get("tls") {
+                if tls.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    ed.sni = json_str_field(tls, "server_name");
+                    ed.alpn = json_str_list(tls, "alpn").join(",");
+                    ed.allow_insecure = tls.get("insecure").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if let Some(utls) = tls.get("utls") {
+                        ed.fingerprint = json_str_field(utls, "fingerprint");
+                    }
+                    if let Some(reality) = tls.get("reality") {
+                        if reality.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
+                            ed.security = "reality".into();
+                            ed.public_key = json_str_field(reality, "public_key");
+                            ed.short_id = json_str_field(reality, "short_id");
+                            return;
+                        }
+                    }
+                    ed.security = "tls".into();
+                }
+            }
+        };
+        let fill_transport = |ed: &mut Self, ob: &Value| {
+            if let Some(tr) = ob.get("transport") {
+                let net = json_str_field(tr, "type").to_ascii_lowercase();
+                if !net.is_empty() {
+                    ed.network = net.clone();
+                }
+                match net.as_str() {
+                    "ws" | "websocket" => {
+                        ed.network = "ws".into();
+                        ed.path = json_str_field(tr, "path");
+                        if let Some(hdrs) = tr.get("headers") {
+                            ed.host = json_str_field(hdrs, "Host");
+                        }
+                    }
+                    "httpupgrade" => {
+                        ed.path = json_str_field(tr, "path");
+                        ed.host = json_str_field(tr, "host");
+                    }
+                    "grpc" => {
+                        ed.path = json_str_field(tr, "service_name");
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        match ty.as_str() {
+            "vless" => {
+                ed.protocol = EditorProtocol::Vless;
+                ed.address = json_str_field(&ob, "server");
+                ed.port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(443).to_string();
+                ed.uuid = json_str_field(&ob, "uuid");
+                ed.flow = json_str_field(&ob, "flow");
+                fill_tls(&mut ed, &ob);
+                fill_transport(&mut ed, &ob);
+            }
+            "vmess" => {
+                ed.protocol = EditorProtocol::Vmess;
+                ed.address = json_str_field(&ob, "server");
+                ed.port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(443).to_string();
+                ed.uuid = json_str_field(&ob, "uuid");
+                let sec = json_str_field(&ob, "security");
+                ed.method = if sec.is_empty() { "auto".into() } else { sec };
+                ed.alter_id = ob.get("alter_id").and_then(|x| x.as_u64()).unwrap_or(0).to_string();
+                fill_tls(&mut ed, &ob);
+                fill_transport(&mut ed, &ob);
+            }
+            "trojan" => {
+                ed.protocol = EditorProtocol::Trojan;
+                ed.address = json_str_field(&ob, "server");
+                ed.port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(443).to_string();
+                ed.password = json_str_field(&ob, "password");
+                ed.security = "tls".into();
+                fill_tls(&mut ed, &ob);
+                fill_transport(&mut ed, &ob);
+            }
+            "shadowsocks" => {
+                ed.protocol = EditorProtocol::Shadowsocks;
+                ed.address = json_str_field(&ob, "server");
+                ed.port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(8388).to_string();
+                ed.method = json_str_field(&ob, "method");
+                ed.password = json_str_field(&ob, "password");
+            }
+            "wireguard" => {
+                ed.protocol = EditorProtocol::WireGuard;
+                let (srv, pt, pubk, psk, res_val) = if let Some(peer) = ob
+                    .get("peers")
+                    .and_then(|x| x.as_array())
+                    .and_then(|a| a.first())
+                {
+                    (
+                        json_str_field(peer, "address"),
+                        peer.get("port").and_then(|x| x.as_u64()).unwrap_or(51820),
+                        json_str_field(peer, "public_key"),
+                        json_str_field(peer, "pre_shared_key"),
+                        peer.get("reserved").cloned(),
+                    )
+                } else {
+                    (
+                        json_str_field(&ob, "server"),
+                        ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(51820),
+                        json_str_field(&ob, "peer_public_key"),
+                        json_str_field(&ob, "pre_shared_key"),
+                        ob.get("reserved").cloned(),
+                    )
+                };
+                ed.address = srv;
+                ed.port = pt.to_string();
+                ed.private_key = json_str_field(&ob, "private_key");
+                ed.public_key = pubk;
+                ed.pre_shared_key = psk;
+                let addrs = {
+                    let a = json_str_list(&ob, "local_address");
+                    if a.is_empty() { json_str_list(&ob, "address") } else { a }
+                };
+                if !addrs.is_empty() {
+                    ed.local_address = addrs.join(", ");
+                }
+                if let Some(rv) = res_val {
+                    match rv {
+                        Value::String(s) => ed.reserved = s,
+                        Value::Array(arr) => {
+                            let parts: Vec<String> = arr
+                                .iter()
+                                .filter_map(|x| x.as_u64().map(|n| n.to_string()))
+                                .collect();
+                            ed.reserved = parts.join(",");
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(m) = ob.get("mtu").and_then(|x| x.as_u64()) {
+                    ed.mtu = m.to_string();
+                }
+                if let Some(ka) = ob.get("keepalive").and_then(|x| x.as_u64()) {
+                    ed.keepalive = ka.to_string();
+                }
+            }
+            "hysteria2" => {
+                ed.protocol = EditorProtocol::Hysteria2;
+                ed.address = json_str_field(&ob, "server");
+                ed.port = ob.get("server_port").and_then(|x| x.as_u64()).unwrap_or(443).to_string();
+                ed.password = json_str_field(&ob, "password");
+                ed.security = "tls".into();
+                fill_tls(&mut ed, &ob);
+                if let Some(obfs) = ob.get("obfs") {
+                    ed.obfs_password = json_str_field(obfs, "password");
+                }
+                if let Some(u) = ob.get("up_mbps").and_then(|x| x.as_u64()) {
+                    if u > 0 { ed.up_mbps = u.to_string(); }
+                }
+                if let Some(d) = ob.get("down_mbps").and_then(|x| x.as_u64()) {
+                    if d > 0 { ed.down_mbps = d.to_string(); }
+                }
+            }
+            "dnstt" | "noizdns" | "vaydns" => {
+                ed.protocol = EditorProtocol::Dnstt;
+                ed.address = {
+                    let d = json_str_field(&ob, "domain");
+                    if d.is_empty() { json_str_field(&ob, "server") } else { d }
+                };
+                ed.port = "53".into();
+                ed.public_key = {
+                    let k = json_str_field(&ob, "pubkey");
+                    if k.is_empty() { json_str_field(&ob, "public_key") } else { k }
+                };
+                let res = {
+                    let r = json_str_list(&ob, "resolvers");
+                    if r.is_empty() { json_str_list(&ob, "resolver") } else { r }
+                };
+                ed.resolvers = res.join(", ");
+                ed.doh = json_str_field(&ob, "doh");
+                ed.dot = json_str_field(&ob, "dot");
+                ed.username = json_str_field(&ob, "username");
+                ed.password = json_str_field(&ob, "password");
+                let bk = json_str_field(&ob, "backend");
+                ed.backend = if bk.is_empty() { "socks".into() } else { bk };
+                ed.noiz = ty == "noizdns"
+                    || ob.get("noiz").and_then(|x| x.as_bool()).unwrap_or(false)
+                    || p.protocol.eq_ignore_ascii_case("NoizDNS");
+                ed.is_vaydns = ty == "vaydns" || p.protocol.eq_ignore_ascii_case("VayDNS");
+                let cid = ob.get("client_id_size").and_then(|x| x.as_u64()).unwrap_or(8);
+                ed.client_id_size = cid.to_string();
+                if let Some(m) = ob.get("mtu").and_then(|x| x.as_u64()) {
+                    ed.mtu = m.to_string();
+                }
+            }
+            "slipstream" => {
+                ed.protocol = EditorProtocol::Slipstream;
+                ed.address = {
+                    let d = json_str_field(&ob, "domain");
+                    if d.is_empty() { json_str_field(&ob, "server") } else { d }
+                };
+                ed.port = "53".into();
+                let res = {
+                    let r = json_str_list(&ob, "resolvers");
+                    if r.is_empty() { json_str_list(&ob, "resolver") } else { r }
+                };
+                ed.resolvers = res.join(", ");
+                ed.doh = json_str_field(&ob, "doh");
+                ed.dot = json_str_field(&ob, "dot");
+                ed.sni = {
+                    let s = json_str_field(&ob, "sni");
+                    if s.is_empty() { json_str_field(&ob, "server_name") } else { s }
+                };
+                ed.allow_insecure = ob.get("insecure").and_then(|x| x.as_bool()).unwrap_or(true);
+                ed.username = json_str_field(&ob, "username");
+                ed.password = json_str_field(&ob, "password");
+                let bk = json_str_field(&ob, "backend");
+                ed.backend = if bk.is_empty() { "socks".into() } else { bk };
+            }
+            "tor" | "snowflake" => {
+                ed.protocol = EditorProtocol::Tor;
+                ed.port = "443".into();
+                let bridges = {
+                    let b = json_str_list(&ob, "bridges");
+                    if b.is_empty() { json_str_list(&ob, "bridge") } else { b }
+                };
+                ed.tor_bridges = bridges.join("\n");
+                ed.address = extract_tor_bridge_display_host(&bridges);
+            }
+            _ => {
+                ed.protocol = EditorProtocol::CustomJson;
+            }
+        }
+        ed
+    }
+
+    /// Build canonical share link or single-node sing-box JSON from the structured fields.
+    /// Returns `(raw, protocol_label, display_address, display_port)`.
+    pub fn build_raw(&self) -> Result<(String, String, String, u16)> {
+        let name = self.name.trim();
+        let frag = if name.is_empty() {
+            String::new()
+        } else {
+            format!("#{}", percent_encode_component(name))
+        };
+
+        match self.protocol {
+            EditorProtocol::Vless => {
+                let server = self.address.trim();
+                if server.is_empty() { bail!("Server address is required"); }
+                let port: u16 = self.port.trim().parse().context("Invalid port (1..65535)")?;
+                let uuid = self.uuid.trim();
+                if uuid.is_empty() { bail!("UUID is required"); }
+                let mut q: Vec<String> = vec!["encryption=none".into()];
+                let net = self.network.trim().to_ascii_lowercase();
+                if !net.is_empty() {
+                    q.push(format!("type={}", percent_encode_query_val(&net)));
+                }
+                if !self.flow.trim().is_empty() {
+                    q.push(format!("flow={}", percent_encode_query_val(self.flow.trim())));
+                }
+                let sec = self.security.trim().to_ascii_lowercase();
+                q.push(format!("security={}", if sec.is_empty() { "none" } else { sec.as_str() }));
+                if !self.sni.trim().is_empty() {
+                    q.push(format!("sni={}", percent_encode_query_val(self.sni.trim())));
+                }
+                if !self.alpn.trim().is_empty() {
+                    q.push(format!("alpn={}", percent_encode_query_val(self.alpn.trim())));
+                }
+                if !self.fingerprint.trim().is_empty() {
+                    q.push(format!("fp={}", percent_encode_query_val(self.fingerprint.trim())));
+                }
+                if sec == "reality" {
+                    if !self.public_key.trim().is_empty() {
+                        q.push(format!("pbk={}", percent_encode_query_val(self.public_key.trim())));
+                    }
+                    if !self.short_id.trim().is_empty() {
+                        q.push(format!("sid={}", percent_encode_query_val(self.short_id.trim())));
+                    }
+                }
+                if self.allow_insecure {
+                    q.push("allowInsecure=1".into());
+                }
+                if !self.host.trim().is_empty() {
+                    q.push(format!("host={}", percent_encode_query_val(self.host.trim())));
+                }
+                if !self.path.trim().is_empty() {
+                    if net == "grpc" {
+                        q.push(format!("serviceName={}", percent_encode_query_val(self.path.trim())));
+                    } else {
+                        q.push(format!("path={}", percent_encode_query_val(self.path.trim())));
+                    }
+                }
+                let raw = format!(
+                    "vless://{}@{}:{}?{}{}",
+                    percent_encode_component(uuid),
+                    format_host_authority(server),
+                    port,
+                    q.join("&"),
+                    frag
+                );
+                Ok((raw, "VLESS".into(), server.to_string(), port))
+            }
+            EditorProtocol::Vmess => {
+                let server = self.address.trim();
+                if server.is_empty() { bail!("Server address is required"); }
+                let port: u16 = self.port.trim().parse().context("Invalid port (1..65535)")?;
+                let uuid = self.uuid.trim();
+                if uuid.is_empty() { bail!("UUID is required"); }
+                let aid: u64 = self.alter_id.trim().parse().unwrap_or(0);
+                let scy = if self.method.trim().is_empty() { "auto" } else { self.method.trim() };
+                let net = if self.network.trim().is_empty() { "tcp" } else { self.network.trim() };
+                let tls_str = if self.security.trim().eq_ignore_ascii_case("tls") { "tls" } else { "" };
+                let v = json!({
+                    "v": "2",
+                    "ps": if name.is_empty() { format!("{server}:{port}") } else { name.to_string() },
+                    "add": server,
+                    "port": port,
+                    "id": uuid,
+                    "aid": aid,
+                    "scy": scy,
+                    "net": net,
+                    "type": "none",
+                    "host": self.host.trim(),
+                    "path": self.path.trim(),
+                    "tls": tls_str,
+                    "sni": self.sni.trim(),
+                    "alpn": self.alpn.trim(),
+                });
+                let raw = format!("vmess://{}", STANDARD.encode(serde_json::to_string(&v)?));
+                Ok((raw, "VMess".into(), server.to_string(), port))
+            }
+            EditorProtocol::Trojan => {
+                let server = self.address.trim();
+                if server.is_empty() { bail!("Server address is required"); }
+                let port: u16 = self.port.trim().parse().context("Invalid port (1..65535)")?;
+                let pw = self.password.trim();
+                if pw.is_empty() { bail!("Password is required"); }
+                let mut q: Vec<String> = Vec::new();
+                let net = self.network.trim().to_ascii_lowercase();
+                if !net.is_empty() && net != "tcp" {
+                    q.push(format!("type={}", percent_encode_query_val(&net)));
+                }
+                let sec = self.security.trim().to_ascii_lowercase();
+                if !sec.is_empty() {
+                    q.push(format!("security={}", percent_encode_query_val(&sec)));
+                }
+                if !self.sni.trim().is_empty() {
+                    q.push(format!("sni={}", percent_encode_query_val(self.sni.trim())));
+                }
+                if !self.alpn.trim().is_empty() {
+                    q.push(format!("alpn={}", percent_encode_query_val(self.alpn.trim())));
+                }
+                if !self.fingerprint.trim().is_empty() {
+                    q.push(format!("fp={}", percent_encode_query_val(self.fingerprint.trim())));
+                }
+                if sec == "reality" {
+                    if !self.public_key.trim().is_empty() {
+                        q.push(format!("pbk={}", percent_encode_query_val(self.public_key.trim())));
+                    }
+                    if !self.short_id.trim().is_empty() {
+                        q.push(format!("sid={}", percent_encode_query_val(self.short_id.trim())));
+                    }
+                }
+                if self.allow_insecure {
+                    q.push("allowInsecure=1".into());
+                }
+                if !self.host.trim().is_empty() {
+                    q.push(format!("host={}", percent_encode_query_val(self.host.trim())));
+                }
+                if !self.path.trim().is_empty() {
+                    if net == "grpc" {
+                        q.push(format!("serviceName={}", percent_encode_query_val(self.path.trim())));
+                    } else {
+                        q.push(format!("path={}", percent_encode_query_val(self.path.trim())));
+                    }
+                }
+                let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let raw = format!(
+                    "trojan://{}@{}:{}{}{}",
+                    percent_encode_component(pw),
+                    format_host_authority(server),
+                    port,
+                    qs,
+                    frag
+                );
+                Ok((raw, "Trojan".into(), server.to_string(), port))
+            }
+            EditorProtocol::Shadowsocks => {
+                let server = self.address.trim();
+                if server.is_empty() { bail!("Server address is required"); }
+                let port: u16 = self.port.trim().parse().context("Invalid port (1..65535)")?;
+                let method = self.method.trim();
+                if method.is_empty() { bail!("Cipher method is required"); }
+                let pw = self.password.trim();
+                if pw.is_empty() { bail!("Password / PSK is required"); }
+                let userinfo = URL_SAFE_NO_PAD.encode(format!("{method}:{pw}"));
+                let raw = format!("ss://{}@{}:{}{}", userinfo, format_host_authority(server), port, frag);
+                Ok((raw, "SS".into(), server.to_string(), port))
+            }
+            EditorProtocol::WireGuard => {
+                let server = self.address.trim();
+                if server.is_empty() { bail!("Server address is required"); }
+                let port: u16 = self.port.trim().parse().context("Invalid port (1..65535)")?;
+                let privk = self.private_key.trim();
+                if privk.is_empty() { bail!("Private Key is required"); }
+                let pubk = self.public_key.trim();
+                if pubk.is_empty() { bail!("Peer Public Key is required"); }
+                let mut q = vec![format!("publickey={}", percent_encode_component(pubk))];
+                if !self.local_address.trim().is_empty() {
+                    let clean_addrs: Vec<&str> = self
+                        .local_address
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !clean_addrs.is_empty() {
+                        q.push(format!("address={}", percent_encode_query_val(&clean_addrs.join(","))));
+                    }
+                }
+                if !self.pre_shared_key.trim().is_empty() {
+                    q.push(format!("presharedkey={}", percent_encode_component(self.pre_shared_key.trim())));
+                }
+                if !self.reserved.trim().is_empty() {
+                    q.push(format!("reserved={}", percent_encode_query_val(self.reserved.trim())));
+                }
+                if !self.mtu.trim().is_empty() {
+                    q.push(format!("mtu={}", percent_encode_query_val(self.mtu.trim())));
+                }
+                if !self.keepalive.trim().is_empty() {
+                    q.push(format!("keepalive={}", percent_encode_query_val(self.keepalive.trim())));
+                }
+                let raw = format!(
+                    "wg://{}@{}:{}?{}{}",
+                    percent_encode_component(privk),
+                    format_host_authority(server),
+                    port,
+                    q.join("&"),
+                    frag
+                );
+                Ok((raw, "WireGuard".into(), server.to_string(), port))
+            }
+            EditorProtocol::Hysteria2 => {
+                let server = self.address.trim();
+                if server.is_empty() { bail!("Server address is required"); }
+                let port: u16 = self.port.trim().parse().context("Invalid port (1..65535)")?;
+                let pw = self.password.trim();
+                if pw.is_empty() { bail!("Password is required"); }
+                let mut q: Vec<String> = Vec::new();
+                if !self.sni.trim().is_empty() {
+                    q.push(format!("sni={}", percent_encode_query_val(self.sni.trim())));
+                }
+                if self.allow_insecure {
+                    q.push("insecure=1".into());
+                }
+                if !self.obfs_password.trim().is_empty() {
+                    q.push("obfs=salamander".into());
+                    q.push(format!("obfs-password={}", percent_encode_component(self.obfs_password.trim())));
+                }
+                let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
+                let raw = format!(
+                    "hy2://{}@{}:{}{}{}",
+                    percent_encode_component(pw),
+                    format_host_authority(server),
+                    port,
+                    qs,
+                    frag
+                );
+                Ok((raw, "Hysteria2".into(), server.to_string(), port))
+            }
+            EditorProtocol::Dnstt => {
+                let domain = self.address.trim().trim_matches('.');
+                if domain.is_empty() { bail!("Tunnel domain is required"); }
+                let pk = self.public_key.trim();
+                if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!("Public Key must be 64 hex characters (32 bytes)");
+                }
+                let mut q = vec![format!("pubkey={pk}")];
+                let res_clean: Vec<&str> = self
+                    .resolvers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !res_clean.is_empty() {
+                    q.push(format!("resolver={}", percent_encode_query_val(&res_clean.join(","))));
+                }
+                if !self.doh.trim().is_empty() {
+                    q.push(format!("doh={}", percent_encode_component(self.doh.trim())));
+                }
+                if !self.dot.trim().is_empty() {
+                    q.push(format!("dot={}", percent_encode_query_val(self.dot.trim())));
+                }
+                if !self.username.trim().is_empty() {
+                    q.push(format!("user={}", percent_encode_component(self.username.trim())));
+                }
+                if !self.password.trim().is_empty() {
+                    q.push(format!("password={}", percent_encode_component(self.password.trim())));
+                }
+                if self.noiz {
+                    q.push("noiz=1".into());
+                }
+                if let Ok(cid) = self.client_id_size.trim().parse::<usize>() {
+                    if cid != 8 && cid > 0 {
+                        q.push(format!("clientid-size={cid}"));
+                    }
+                }
+                if let Ok(m) = self.mtu.trim().parse::<usize>() {
+                    if m >= 48 {
+                        q.push(format!("mtu={m}"));
+                    }
+                }
+                let bk = self.backend.trim().to_ascii_lowercase();
+                if !bk.is_empty() && bk != "socks" {
+                    q.push(format!("backend={}", percent_encode_query_val(&bk)));
+                }
+                let proto_label = if self.is_vaydns {
+                    "VayDNS"
+                } else if self.noiz {
+                    "NoizDNS"
+                } else {
+                    "DNSTT"
+                };
+                let raw = format!("dnstt://{domain}?{}{}", q.join("&"), frag);
+                Ok((raw, proto_label.into(), domain.to_string(), 53))
+            }
+            EditorProtocol::Slipstream => {
+                let domain = self.address.trim().trim_matches('.');
+                if domain.is_empty() { bail!("Tunnel domain is required"); }
+                let mut q: Vec<String> = Vec::new();
+                let res_clean: Vec<&str> = self
+                    .resolvers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !res_clean.is_empty() {
+                    q.push(format!("resolver={}", percent_encode_query_val(&res_clean.join(","))));
+                }
+                if !self.doh.trim().is_empty() {
+                    q.push(format!("doh={}", percent_encode_component(self.doh.trim())));
+                }
+                if !self.dot.trim().is_empty() {
+                    q.push(format!("dot={}", percent_encode_query_val(self.dot.trim())));
+                }
+                if !self.sni.trim().is_empty() {
+                    q.push(format!("sni={}", percent_encode_query_val(self.sni.trim())));
+                }
+                q.push(format!("insecure={}", if self.allow_insecure { "1" } else { "0" }));
+                if !self.username.trim().is_empty() {
+                    q.push(format!("user={}", percent_encode_component(self.username.trim())));
+                }
+                if !self.password.trim().is_empty() {
+                    q.push(format!("password={}", percent_encode_component(self.password.trim())));
+                }
+                let bk = self.backend.trim().to_ascii_lowercase();
+                if !bk.is_empty() && bk != "socks" {
+                    q.push(format!("backend={}", percent_encode_query_val(&bk)));
+                }
+                let raw = format!("slipstream://{domain}?{}{}", q.join("&"), frag);
+                Ok((raw, "Slipstream".into(), domain.to_string(), 53))
+            }
+            EditorProtocol::Tor => {
+                let bridges: Vec<String> = self
+                    .tor_bridges
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(String::from)
+                    .collect();
+                let display_host = extract_tor_bridge_display_host(&bridges);
+                let mut ob = Map::new();
+                ob.insert("type".into(), json!("tor"));
+                ob.insert("tag".into(), json!("proxy"));
+                if !bridges.is_empty() {
+                    ob.insert("bridges".into(), json!(bridges));
+                }
+                let cfg = json!({
+                    "outbounds": [Value::Object(ob), { "type": "direct", "tag": "direct" }],
+                    "route": { "final": "proxy" }
+                });
+                let raw = serde_json::to_string_pretty(&cfg)?;
+                Ok((raw, "Tor".into(), display_host, 443))
+            }
+            EditorProtocol::CustomJson => {
+                let parsed = parse_profile_input(&self.raw_fallback, &self.group, self.profile_id)?;
+                Ok((parsed.raw, parsed.protocol, parsed.address, parsed.port))
+            }
+        }
+    }
+
+    pub fn to_singbox_json_pretty(&self) -> Result<String> {
+        let (raw, _, _, _) = self.build_raw()?;
+        if raw.trim_start().starts_with('{') {
+            return Ok(raw);
+        }
+        let ob = share_link_to_singbox_outbound(&raw)?;
+        let cfg = json!({
+            "outbounds": [ob, { "type": "direct", "tag": "direct" }],
+            "route": { "final": "proxy" }
+        });
+        Ok(serde_json::to_string_pretty(&cfg)?)
+    }
+
+    pub fn apply_to_profile(&self, profile: &mut Profile) -> Result<()> {
+        let (raw, proto, addr, port) = self.build_raw()?;
+        let new_name = self.name.trim();
+        profile.name = if new_name.is_empty() {
+            format!("{addr}:{port}")
+        } else {
+            new_name.to_string()
+        };
+        let new_group = self.group.trim();
+        if !new_group.is_empty() {
+            profile.group = new_group.to_string();
+        }
+        profile.protocol = proto;
+        profile.address = addr;
+        profile.port = port;
+        profile.raw = raw;
+        Ok(())
     }
 }
