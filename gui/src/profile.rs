@@ -252,6 +252,8 @@ pub struct GuiSettings {
     pub diag_timeout: u32,
     #[serde(default)]
     pub theme: AppTheme,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f32,
     #[serde(default = "default_true")]
@@ -431,6 +433,13 @@ fn default_diag_count() -> u32 {
 fn default_diag_timeout() -> u32 {
     6
 }
+pub const DEFAULT_FONT_SIZE: f32 = 12.0;
+pub const MIN_FONT_SIZE: f32 = 9.0;
+pub const MAX_FONT_SIZE: f32 = 20.0;
+
+fn default_font_size() -> f32 {
+    DEFAULT_FONT_SIZE
+}
 fn default_window_opacity() -> f32 {
     0.84
 }
@@ -470,6 +479,7 @@ impl Default for GuiSettings {
             diag_count: default_diag_count(),
             diag_timeout: default_diag_timeout(),
             theme: AppTheme::TokyoNight,
+            font_size: default_font_size(),
             window_opacity: default_window_opacity(),
             window_blur: true,
             geoshield_enabled: false,
@@ -561,6 +571,14 @@ impl PersistedState {
         let mut state: Self = serde_json::from_str(&text).unwrap_or_default();
         if state.settings.ws_url.trim() == "wss://echo.websocket.events" {
             state.settings.ws_url = default_ws_url();
+        }
+        if !state.settings.font_size.is_finite() {
+            state.settings.font_size = default_font_size();
+        } else {
+            state.settings.font_size = state
+                .settings
+                .font_size
+                .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         }
         if !state.settings.window_opacity.is_finite() {
             state.settings.window_opacity = default_window_opacity();

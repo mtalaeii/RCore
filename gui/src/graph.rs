@@ -328,6 +328,7 @@ pub struct SpeedGraph<'a> {
     pub window: GraphWindow,
     pub is_light: bool,
     pub opacity: f32,
+    pub font_scale: f32,
 }
 
 impl<'a, Message> Program<Message> for SpeedGraph<'a> {
@@ -356,7 +357,8 @@ impl<'a, Message> Program<Message> for SpeedGraph<'a> {
         };
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), bg);
 
-        let pad_top = 20.0f32;
+        let fs = self.font_scale.clamp(0.75, 1.75);
+        let pad_top = (20.0 * fs.max(1.0)).round();
         let pad_bottom = 12.0f32;
         let pad_left = 8.0f32;
         let pad_right = 12.0f32;
@@ -394,7 +396,7 @@ impl<'a, Message> Program<Message> for SpeedGraph<'a> {
             content: format_axis_speed(peak),
             position: Point::new(pad_left, 2.0),
             color: label_col,
-            size: Pixels(11.0),
+            size: Pixels(11.0 * fs),
             ..canvas::Text::default()
         });
         frame.stroke(
@@ -431,12 +433,12 @@ impl<'a, Message> Program<Message> for SpeedGraph<'a> {
 
         if !any_running {
             let msg = "Disconnected — connect a profile to view live throughput";
-            let approx_w = (msg.len() as f32) * 5.8;
+            let approx_w = (msg.len() as f32) * 5.8 * fs;
             frame.fill_text(canvas::Text {
                 content: msg.into(),
                 position: Point::new((w - approx_w).max(pad_left) * 0.5, pad_top + plot_h * 0.45),
                 color: label_col,
-                size: Pixels(11.5),
+                size: Pixels(11.5 * fs),
                 ..canvas::Text::default()
             });
             return vec![frame.into_geometry()];

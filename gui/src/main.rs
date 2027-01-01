@@ -44,7 +44,8 @@ use profile::{
     find_geoshield_poll_choice, find_geoshield_preset_choice, generate_runtime_config,
     parse_bulk_profiles, AppTheme, CoreEngine, GeoShieldPollChoice, GeoShieldPresetChoice,
     PersistedState, Profile, RoutingMode, SubscriptionInfo, SubscriptionItem, SystemProxyMode,
-    GEOSHIELD_POLL_CHOICES, GEOSHIELD_PRESET_CHOICES,
+    DEFAULT_FONT_SIZE, GEOSHIELD_POLL_CHOICES, GEOSHIELD_PRESET_CHOICES, MAX_FONT_SIZE,
+    MIN_FONT_SIZE,
 };
 use tray::{build_window_icon_rgba, TrayAction, TrayController, TrayState};
 
@@ -66,7 +67,9 @@ const SCROLL_LOGS_ID: &str = "logs_scroll";
 const SCROLL_CONNS_ID: &str = "conns_scroll";
 const SCROLL_DIAG_ID: &str = "diag_scroll";
 const SCROLL_STATS_ID: &str = "stats_scroll";
+const SCROLL_SETTINGS_GENERAL_ID: &str = "settings_general_scroll";
 const SCROLL_SETTINGS_CORE_ID: &str = "settings_core_scroll";
+const SCROLL_PROXY_ID: &str = "proxy_scroll";
 const SCROLL_CORES_MODAL_ID: &str = "cores_modal_scroll";
 
 /// Hysteresis-based virtual viewport windowing: slides `win_start` only when scroll offset nears
@@ -420,6 +423,7 @@ enum Message {
     CustomProxyChanged(String),
     CustomBlockChanged(String),
     ThemeSelected(AppTheme),
+    FontSizeChanged(f32),
     WindowOpacityChanged(f32),
     ToggleWindowBlur(bool),
     LogFilterChanged(LogFilter),
@@ -483,7 +487,7 @@ impl App {
         runtime.push_log(
             LogLevelTag::Debug,
             format!(
-                "[DEBUG] [gui] initialized: os={} core={} log_level={} tun={} sysproxy={} blur={} opacity={:.0}%",
+                "[DEBUG] [gui] initialized: os={} core={} log_level={} tun={} sysproxy={} blur={} opacity={:.0}% font={:.1}px",
                 std::env::consts::OS,
                 state.settings.core.binary_name(),
                 state.settings.log_level,
@@ -491,6 +495,7 @@ impl App {
                 state.settings.system_proxy,
                 state.settings.window_blur,
                 (state.settings.window_opacity * 100.0).round(),
+                state.settings.font_size,
             ),
         );
 
@@ -657,6 +662,27 @@ impl App {
 
     fn is_light(&self) -> bool {
         self.state.settings.theme == AppTheme::Light
+    }
+
+    fn font_scale(&self) -> f32 {
+        (self.state.settings.font_size / DEFAULT_FONT_SIZE).clamp(0.75, 1.75)
+    }
+
+    /// Scale a base font size (authored for the default 12 px base) according to Settings -> Font Size.
+    fn fs(&self, base: f32) -> f32 {
+        ((base * self.font_scale()) * 2.0).round() * 0.5
+    }
+
+    fn profile_row_h(&self) -> f32 {
+        (PROFILE_ROW_H * self.font_scale().max(1.0)).round()
+    }
+
+    fn log_line_h(&self) -> f32 {
+        (LOG_LINE_H * self.font_scale().max(0.85)).round()
+    }
+
+    fn conn_row_h(&self) -> f32 {
+        (CONN_ROW_H * self.font_scale().max(1.0)).round()
     }
 
     fn apply_fx_task(&self, id: window::Id) -> Task<Message> {
@@ -1476,10 +1502,11 @@ impl App {
                 if h > 60.0 {
                     self.profiles_view_h = h;
                 }
+                let row_h = self.profile_row_h();
                 update_virtual_window(
                     self.profiles_scroll_y,
                     self.profiles_view_h,
-                    PROFILE_ROW_H,
+                    row_h,
                     &mut self.profiles_win_start,
                 );
                 Task::none()
@@ -1489,10 +1516,11 @@ impl App {
                 if h > 60.0 {
                     self.conns_view_h = h;
                 }
+                let row_h = self.conn_row_h();
                 update_virtual_window(
                     self.conns_scroll_y,
                     self.conns_view_h,
-                    CONN_ROW_H,
+                    row_h,
                     &mut self.conns_win_start,
                 );
                 Task::none()
@@ -1502,10 +1530,11 @@ impl App {
                 if h > 60.0 {
                     self.logs_view_h = h;
                 }
+                let line_h = self.log_line_h();
                 update_virtual_window(
                     self.logs_scroll_y,
                     self.logs_view_h,
-                    LOG_LINE_H,
+                    line_h,
                     &mut self.logs_win_start,
                 );
                 Task::none()
@@ -1524,14 +1553,14 @@ impl App {
                 match self.active_section {
                     NavSection::Profiles => {
                         let total = self.visible_profiles().len();
-                        let max_y =
-                            (total as f32 * PROFILE_ROW_H - self.profiles_view_h).max(0.0);
+                        let row_h = self.profile_row_h();
+                        let max_y = (total as f32 * row_h - self.profiles_view_h).max(0.0);
                         self.profiles_scroll_y =
                             (self.profiles_scroll_y + extra_dy).clamp(0.0, max_y);
                         update_virtual_window(
                             self.profiles_scroll_y,
                             self.profiles_view_h,
-                            PROFILE_ROW_H,
+                            row_h,
                             &mut self.profiles_win_start,
                         );
                         operation::scroll_by(
@@ -1542,14 +1571,14 @@ impl App {
                     NavSection::Activity => match self.activity_tab {
                         ActivityTab::Logs => {
                             let total = self.filtered_log_lines.len();
-                            let max_y =
-                                (total as f32 * LOG_LINE_H - self.logs_view_h).max(0.0);
+                            let line_h = self.log_line_h();
+                            let max_y = (total as f32 * line_h - self.logs_view_h).max(0.0);
                             self.logs_scroll_y =
                                 (self.logs_scroll_y + extra_dy).clamp(0.0, max_y);
                             update_virtual_window(
                                 self.logs_scroll_y,
                                 self.logs_view_h,
-                                LOG_LINE_H,
+                                line_h,
                                 &mut self.logs_win_start,
                             );
                             operation::scroll_by(
@@ -1559,14 +1588,14 @@ impl App {
                         }
                         ActivityTab::Connections => {
                             let total = self.connections.len();
-                            let max_y =
-                                (total as f32 * CONN_ROW_H - self.conns_view_h).max(0.0);
+                            let row_h = self.conn_row_h();
+                            let max_y = (total as f32 * row_h - self.conns_view_h).max(0.0);
                             self.conns_scroll_y =
                                 (self.conns_scroll_y + extra_dy).clamp(0.0, max_y);
                             update_virtual_window(
                                 self.conns_scroll_y,
                                 self.conns_view_h,
-                                CONN_ROW_H,
+                                row_h,
                                 &mut self.conns_win_start,
                             );
                             operation::scroll_by(
@@ -1583,9 +1612,17 @@ impl App {
                             operation::AbsoluteOffset { x: 0.0, y: extra_dy },
                         ),
                     },
-                    NavSection::Settings if self.settings_tab == SettingsTab::CoreEngine => {
+                    NavSection::Proxy => operation::scroll_by(
+                        Id::new(SCROLL_PROXY_ID),
+                        operation::AbsoluteOffset { x: 0.0, y: extra_dy },
+                    ),
+                    NavSection::Settings => {
+                        let scroll_id = match self.settings_tab {
+                            SettingsTab::General => SCROLL_SETTINGS_GENERAL_ID,
+                            SettingsTab::CoreEngine => SCROLL_SETTINGS_CORE_ID,
+                        };
                         operation::scroll_by(
-                            Id::new(SCROLL_SETTINGS_CORE_ID),
+                            Id::new(scroll_id),
                             operation::AbsoluteOffset { x: 0.0, y: extra_dy },
                         )
                     }
@@ -2909,6 +2946,33 @@ impl App {
                 }
                 Task::none()
             }
+            Message::FontSizeChanged(val) => {
+                let snapped = ((val * 2.0).round() * 0.5).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                self.state.settings.font_size = snapped;
+                self.save_state();
+                let profile_h = self.profile_row_h();
+                let log_h = self.log_line_h();
+                let conn_h = self.conn_row_h();
+                update_virtual_window(
+                    self.profiles_scroll_y,
+                    self.profiles_view_h,
+                    profile_h,
+                    &mut self.profiles_win_start,
+                );
+                update_virtual_window(
+                    self.logs_scroll_y,
+                    self.logs_view_h,
+                    log_h,
+                    &mut self.logs_win_start,
+                );
+                update_virtual_window(
+                    self.conns_scroll_y,
+                    self.conns_view_h,
+                    conn_h,
+                    &mut self.conns_win_start,
+                );
+                Task::none()
+            }
             Message::WindowOpacityChanged(val) => {
                 let clamped = val.clamp(0.45, 1.0);
                 self.state.settings.window_opacity = clamped;
@@ -3290,7 +3354,7 @@ impl App {
                 row![
                     nav_icon(NavGlyph::Brand, theme::accent(light), 22.0),
                     text("●")
-                        .size(9)
+                        .size(self.fs(9.0))
                         .color(if running {
                             theme::success(light)
                         } else {
@@ -3300,7 +3364,7 @@ impl App {
                 .spacing(4)
                 .align_y(Alignment::Center),
                 text("rcore")
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(theme::text_primary(light)),
             ]
             .spacing(3)
@@ -3325,7 +3389,7 @@ impl App {
             button(
                 column![
                     nav_icon(glyph, icon_col, 19.0),
-                    text(label).size(11),
+                    text(label).size(self.fs(11.0)),
                 ]
                 .spacing(4)
                 .width(Length::Fill)
@@ -3339,7 +3403,7 @@ impl App {
 
         let footer_actions = column![
             button(
-                container(text("Tray").size(10.5).color(theme::text_muted(light)))
+                container(text("Tray").size(self.fs(10.5)).color(theme::text_muted(light)))
                     .width(Length::Fill)
                     .center_x(Length::Fill),
             )
@@ -3348,7 +3412,7 @@ impl App {
             .style(|t, s| theme::menu_item(t, s, false))
             .on_press(Message::HideToTray),
             button(
-                container(text("Exit").size(10.5).color(theme::danger(light)))
+                container(text("Exit").size(self.fs(10.5)).color(theme::danger(light)))
                     .width(Length::Fill)
                     .center_x(Length::Fill),
             )
@@ -3374,7 +3438,7 @@ impl App {
             .spacing(6)
             .align_x(Alignment::Center),
         )
-        .width(Length::Fixed(84.0))
+        .width(Length::Fixed((84.0 * self.font_scale().max(1.0)).round()))
         .height(Length::Fill)
         .padding([6, 8])
         .style(move |t| theme::rail_surface(t, opacity))
@@ -3452,15 +3516,15 @@ impl App {
             theme::text_muted(light)
         };
 
-        let ring_btn = button(connection_ring(running, light))
+        let ring_btn = button(connection_ring(running, light, self.font_scale()))
             .padding(0)
             .style(theme::transparent_button)
             .on_press(Message::ToggleConnect);
 
         let metric_col = |label: &'static str, value: String| {
             column![
-                text(label).size(11).color(theme::text_muted(light)),
-                text(value).size(14).color(theme::text_primary(light)),
+                text(label).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text(value).size(self.fs(14.0)).color(theme::text_primary(light)),
             ]
             .spacing(2)
             .width(Length::FillPortion(1))
@@ -3491,30 +3555,30 @@ impl App {
         let hero_info = column![
             row![
                 text(format!("{group_label}  •  {}", truncate_middle(profile_name, 34)))
-                    .size(12)
+                    .size(self.fs(12.0))
                     .color(theme::text_muted(light)),
                 space::horizontal(),
-                button(text("Switch >").size(11.5))
+                button(text("Switch >").size(self.fs(11.5)))
                     .padding([2, 8])
                     .style(theme::link_button)
                     .on_press(Message::SelectSection(NavSection::Profiles)),
             ]
             .align_y(Alignment::Center),
             row![
-                text("●").size(12).color(status_color),
+                text("●").size(self.fs(12.0)).color(status_color),
                 text(if running { "Connected" } else { "Disconnected" })
-                    .size(24)
+                    .size(self.fs(24.0))
                     .color(theme::text_primary(light)),
             ]
             .spacing(9)
             .align_y(Alignment::Center),
             row![
                 text(truncate_middle(&location_label, 30))
-                    .size(13.5)
+                    .size(self.fs(13.5))
                     .color(theme::text_primary(light)),
                 container(
                     text(s.core.binary_name().to_uppercase())
-                        .size(10)
+                        .size(self.fs(10.0))
                         .color(core_chip_col),
                 )
                 .padding([2, 8])
@@ -3534,7 +3598,7 @@ impl App {
             row![
                 nav_icon(NavGlyph::Profiles, theme::text_muted(light), 13.0),
                 text(latency_speed_line)
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(theme::text_muted(light)),
             ]
             .spacing(6)
@@ -3542,11 +3606,11 @@ impl App {
             row![
                 nav_icon(NavGlyph::Shield, gs_col, 13.0),
                 text("GeoShield")
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(theme::text_muted(light)),
-                text(gs_status).size(11.5).color(gs_col),
+                text(gs_status).size(self.fs(11.5)).color(gs_col),
                 if s.geoshield_enabled && s.geoshield_kill_switch {
-                    Element::from(text("  •  Kill Switch").size(11).color(gs_col))
+                    Element::from(text("  •  Kill Switch").size(self.fs(11.0)).color(gs_col))
                 } else {
                     Element::from(space::horizontal().width(Length::Fixed(1.0)))
                 },
@@ -3561,7 +3625,7 @@ impl App {
             row![
                 nav_icon(NavGlyph::Details, theme::text_muted(light), 14.0),
                 text("Connection details & diagnostics")
-                    .size(12)
+                    .size(self.fs(12.0))
                     .color(theme::text_primary(light)),
                 space::horizontal(),
                 text(if self.active_vpn_apps.is_empty() {
@@ -3569,7 +3633,7 @@ impl App {
                 } else {
                     format!("{} app(s) active >", self.active_vpn_apps.len())
                 })
-                .size(11.5)
+                .size(self.fs(11.5))
                 .color(theme::text_muted(light)),
             ]
             .spacing(9)
@@ -3623,8 +3687,8 @@ impl App {
                     .center_y(Length::Fixed(26.0))
                     .style(move |t| theme::icon_badge(t, enabled)),
                 column![
-                    text(title).size(13).color(theme::text_primary(light)),
-                    text(subtitle).size(11).color(theme::text_muted(light)),
+                    text(title).size(self.fs(13.0)).color(theme::text_primary(light)),
+                    text(subtitle).size(self.fs(11.0)).color(theme::text_muted(light)),
                 ]
                 .spacing(1)
                 .width(Length::Fill),
@@ -3641,10 +3705,10 @@ impl App {
         let mut local_proxies = column![
             row![
                 text("Local proxies")
-                    .size(13)
+                    .size(self.fs(13.0))
                     .color(theme::text_primary(light)),
                 space::horizontal(),
-                button(text("Manage proxies >").size(11.5))
+                button(text("Manage proxies >").size(self.fs(11.5)))
                     .padding([2, 6])
                     .style(theme::link_button)
                     .on_press(Message::SelectSection(NavSection::Settings)),
@@ -3653,11 +3717,11 @@ impl App {
             row![
                 text("HTTP")
                     .width(Length::Fixed(62.0))
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(theme::text_muted(light)),
                 text(format!("{host}:{}", s.http_port))
                     .font(Font::MONOSPACE)
-                    .size(12)
+                    .size(self.fs(12.0))
                     .color(theme::text_primary(light)),
             ]
             .spacing(8)
@@ -3665,11 +3729,11 @@ impl App {
             row![
                 text("SOCKS5")
                     .width(Length::Fixed(62.0))
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(theme::text_muted(light)),
                 text(format!("{host}:{}", s.socks_port))
                     .font(Font::MONOSPACE)
-                    .size(12)
+                    .size(self.fs(12.0))
                     .color(theme::text_primary(light)),
             ]
             .spacing(8)
@@ -3682,11 +3746,11 @@ impl App {
                 row![
                     text("BRIDGE")
                         .width(Length::Fixed(62.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text(format!("127.0.0.1:{}", s.geoshield_bridge_port))
                         .font(Font::MONOSPACE)
-                        .size(12)
+                        .size(self.fs(12.0))
                         .color(theme::text_primary(light)),
                 ]
                 .spacing(8)
@@ -3713,14 +3777,14 @@ impl App {
                 row![
                     space::horizontal().width(Length::Fixed(36.0)),
                     text("Mode:")
-                        .size(11)
+                        .size(self.fs(11.0))
                         .color(theme::text_muted(light)),
                     pick_list(
                         &SystemProxyMode::ALL[..],
                         Some(s.system_proxy_mode),
                         Message::SystemProxyModeSelected,
                     )
-                    .text_size(11)
+                    .text_size(self.fs(11.0))
                     .padding([2, 8]),
                 ]
                 .spacing(8)
@@ -3753,7 +3817,7 @@ impl App {
         for w in GraphWindow::ALL {
             let active = self.graph_window == w;
             range_pills = range_pills.push(
-                button(text(w.label()).size(11))
+                button(text(w.label()).size(self.fs(11.0)))
                     .padding([3, 8])
                     .style(move |t, st| theme::range_button(t, st, active))
                     .on_press(Message::SetGraphWindow(w)),
@@ -3774,11 +3838,11 @@ impl App {
         let traffic_header = row![
             column![
                 text("Traffic")
-                    .size(15)
+                    .size(self.fs(15.0))
                     .color(theme::text_primary(light)),
                 row![
                     text(self.graph_window.subtitle())
-                        .size(11)
+                        .size(self.fs(11.0))
                         .color(theme::text_muted(light)),
                     space::horizontal().width(Length::Fixed(10.0)),
                     range_pills,
@@ -3789,13 +3853,13 @@ impl App {
             space::horizontal(),
             column![
                 text("↓ Download")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::inbound(light)),
                 text(down_now)
-                    .size(20)
+                    .size(self.fs(20.0))
                     .color(theme::text_primary(light)),
                 text(format!("Total {}", format_total_bytes(self.traffic.total_down)))
-                    .size(10.5)
+                    .size(self.fs(10.5))
                     .color(theme::text_muted(light)),
             ]
             .spacing(2)
@@ -3803,13 +3867,13 @@ impl App {
             space::horizontal().width(Length::Fixed(24.0)),
             column![
                 text("↑ Upload")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::outbound(light)),
                 text(up_now)
-                    .size(20)
+                    .size(self.fs(20.0))
                     .color(theme::text_primary(light)),
                 text(format!("Total {}", format_total_bytes(self.traffic.total_up)))
-                    .size(10.5)
+                    .size(self.fs(10.5))
                     .color(theme::text_muted(light)),
             ]
             .spacing(2)
@@ -3825,6 +3889,7 @@ impl App {
                     window: self.graph_window,
                     is_light: light,
                     opacity,
+                    font_scale: self.font_scale(),
                 })
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -3864,26 +3929,26 @@ impl App {
 
         let header = row![
             column![
-                text("Profiles").size(20).color(theme::text_primary(light)),
+                text("Profiles").size(self.fs(20.0)).color(theme::text_primary(light)),
                 text("Ctrl+V pastes configs/subs (import_sub) • Ctrl+Click / Ctrl+A select • Ctrl+C copies selected")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             ]
             .spacing(2),
             space::horizontal(),
-            button(text(if show_add { "× Close Add" } else { "+ Add Config / Sub" }).size(11.5))
+            button(text(if show_add { "× Close Add" } else { "+ Add Config / Sub" }).size(self.fs(11.5)))
                 .padding([6, 12])
                 .style(move |t, s| theme::action_pill(t, s, !show_add))
                 .on_press(Message::ToggleAddDrawer),
-            button(text("Paste").size(11.5))
+            button(text("Paste").size(self.fs(11.5)))
                 .padding([6, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::RequestClipboardPaste),
-            button(text("File").size(11.5))
+            button(text("File").size(self.fs(11.5)))
                 .padding([6, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::BrowseImportFile),
-            button(text("Scan QR").size(11.5))
+            button(text("Scan QR").size(self.fs(11.5)))
                 .padding([6, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::ScanScreenQr),
@@ -3898,7 +3963,7 @@ impl App {
             let label = if active { format!("{g} ▾") } else { g.clone() };
             let g_left = g.clone();
             let g_right = g;
-            let tab_btn = button(text(label).size(11.5))
+            let tab_btn = button(text(label).size(self.fs(11.5)))
                 .padding([5, 12])
                 .style(move |t, s| theme::tab_button(t, s, active))
                 .on_press(Message::GroupTabLeftClick(g_left));
@@ -3907,7 +3972,7 @@ impl App {
             );
         }
         tabs = tabs.push(
-            button(text("+").size(12))
+            button(text("+").size(self.fs(12.0)))
                 .padding([5, 10])
                 .style(|t, s| theme::tab_button(t, s, false))
                 .on_press(Message::ToggleAddDrawer),
@@ -3921,12 +3986,12 @@ impl App {
                 text_input("Filter address / name / protocol...", &self.search_query)
                     .on_input(Message::SearchChanged)
                     .width(Length::Fixed(210.0))
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .padding([4, 10]),
             );
         }
         group_bar = group_bar.push(
-            button(text("Test Group").size(11))
+            button(text("Test Group").size(self.fs(11.0)))
                 .padding([5, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::TestGroup(DiagnosticKind::RealDelay)),
@@ -3953,9 +4018,9 @@ impl App {
                         .on_input(Message::UnifiedAddInputChanged)
                         .on_submit(Message::SubmitUnifiedAdd)
                         .width(Length::Fill)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([6, 10]),
-                        button(text("+ Add").size(11.5))
+                        button(text("+ Add").size(self.fs(11.5)))
                             .padding([6, 14])
                             .style(|t, s| theme::action_pill(t, s, true))
                             .on_press(Message::SubmitUnifiedAdd),
@@ -3963,7 +4028,7 @@ impl App {
                     .spacing(6)
                     .align_y(Alignment::Center),
                     row![
-                        text("Group:").size(11).color(theme::text_muted(light)),
+                        text("Group:").size(self.fs(11.0)).color(theme::text_muted(light)),
                         text_input(
                             &format!("{} (or import_sub for URL)", self.selected_group),
                             &self.unified_group_input
@@ -3971,20 +4036,20 @@ impl App {
                         .on_input(Message::UnifiedGroupInputChanged)
                         .on_submit(Message::SubmitUnifiedAdd)
                         .width(Length::Fixed(220.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([4, 8]),
-                        text("Sub Header:").size(11).color(theme::text_muted(light)),
+                        text("Sub Header:").size(self.fs(11.0)).color(theme::text_muted(light)),
                         text_input("xray / sing-box", &self.sub_header_input)
                             .on_input(Message::SubHeaderChanged)
                             .width(Length::Fixed(110.0))
-                            .size(11.5)
+                            .size(self.fs(11.5))
                             .padding([4, 8]),
                         space::horizontal(),
-                        button(text("QR Image").size(11))
+                        button(text("QR Image").size(self.fs(11.0)))
                             .padding([4, 9])
                             .style(|t, s| theme::action_pill(t, s, false))
                             .on_press(Message::ImportQrImage),
-                        button(text("Update All Subs").size(11))
+                        button(text("Update All Subs").size(self.fs(11.0)))
                             .padding([4, 9])
                             .style(|t, s| theme::action_pill(t, s, false))
                             .on_press(Message::UpdateAllSubscriptions),
@@ -4004,22 +4069,22 @@ impl App {
         if let Some(idx) = self.editing_sub_idx {
             let has_http_url = is_http_subscription_url(&self.edit_sub_url);
             let mut edit_top = row![
-                text("Group Name:").size(11.5).color(theme::accent(light)),
+                text("Group Name:").size(self.fs(11.5)).color(theme::accent(light)),
                 text_input("import_sub", &self.edit_sub_name)
                     .on_input(Message::EditSubNameChanged)
                     .on_submit(Message::SaveEditSubscription(false))
                     .width(Length::Fixed(165.0))
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .padding([4, 8]),
-                text("Header:").size(11).color(theme::text_muted(light)),
+                text("Header:").size(self.fs(11.0)).color(theme::text_muted(light)),
                 text_input("xray / sing-box", &self.edit_sub_header)
                     .on_input(Message::EditSubHeaderChanged)
                     .on_submit(Message::SaveEditSubscription(false))
                     .width(Length::Fixed(105.0))
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .padding([4, 8]),
                 space::horizontal(),
-                button(text("Save").size(11))
+                button(text("Save").size(self.fs(11.0)))
                     .padding([4, 10])
                     .style(|t, s| theme::action_pill(t, s, true))
                     .on_press(Message::SaveEditSubscription(false)),
@@ -4029,7 +4094,7 @@ impl App {
 
             if has_http_url {
                 edit_top = edit_top.push(
-                    button(text("Save & Update").size(11))
+                    button(text("Save & Update").size(self.fs(11.0)))
                         .padding([4, 10])
                         .style(|t, s| theme::range_button(t, s, true))
                         .on_press(Message::SaveEditSubscription(true)),
@@ -4037,25 +4102,25 @@ impl App {
             }
             edit_top = edit_top
                 .push(
-                    button(text("Delete").size(11))
+                    button(text("Delete").size(self.fs(11.0)))
                         .padding([4, 9])
                         .style(|t, s| theme::menu_item(t, s, true))
                         .on_press(Message::DeleteSubscription(idx)),
                 )
                 .push(
-                    button(text("Done").size(11))
+                    button(text("Done").size(self.fs(11.0)))
                         .padding([4, 9])
                         .style(|t, s| theme::action_pill(t, s, false))
                         .on_press(Message::CancelEditSubscription),
                 );
 
             let edit_url_row = row![
-                text("Sub URL:").size(11).color(theme::text_muted(light)).width(Length::Fixed(62.0)),
+                text("Sub URL:").size(self.fs(11.0)).color(theme::text_muted(light)).width(Length::Fixed(62.0)),
                 text_input("Optional subscription URL (https://...)", &self.edit_sub_url)
                     .on_input(Message::EditSubUrlChanged)
                     .on_submit(Message::SaveEditSubscription(false))
                     .width(Length::Fill)
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .padding([4, 8]),
             ]
             .spacing(6)
@@ -4075,14 +4140,14 @@ impl App {
         // Server Table
         let table_header = container(
             row![
-                text("#").width(Length::Fixed(30.0)).size(11).color(theme::text_muted(light)),
-                text("Type").width(Length::Fixed(68.0)).size(11).color(theme::text_muted(light)),
-                text("Address").width(Length::FillPortion(2)).size(11).color(theme::text_muted(light)),
-                text("Name").width(Length::FillPortion(3)).size(11).color(theme::text_muted(light)),
-                text("Latency").width(Length::Fixed(96.0)).size(11).color(theme::text_muted(light)),
-                text("Exit / Unlocks").width(Length::Fixed(182.0)).size(11).color(theme::text_muted(light)),
-                text("Speed").width(Length::Fixed(78.0)).size(11).color(theme::text_muted(light)),
-                text("Traffic").width(Length::Fixed(112.0)).size(11).color(theme::text_muted(light)),
+                text("#").width(Length::Fixed(30.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Type").width(Length::Fixed(68.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Address").width(Length::FillPortion(2)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Name").width(Length::FillPortion(3)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Latency").width(Length::Fixed(96.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Exit / Unlocks").width(Length::Fixed(182.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Speed").width(Length::Fixed(78.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Traffic").width(Length::Fixed(112.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -4100,10 +4165,10 @@ impl App {
                 container(
                     column![
                         text("No profiles in this group yet.")
-                            .size(13.5)
+                            .size(self.fs(13.5))
                             .color(theme::text_primary(light)),
                         text("Press Ctrl+V to paste share links, sing-box JSON, or a subscription URL (creates import_sub) — or click + Add Config / Sub.")
-                            .size(11.5)
+                            .size(self.fs(11.5))
                             .color(theme::text_muted(light)),
                     ]
                     .spacing(6),
@@ -4115,14 +4180,15 @@ impl App {
             // Hysteresis-windowed fixed-height viewport: renders only visible rows + generous
             // overscan with stable child slots & strict single-line cells (zero jitter or jump).
             let total = visible.len();
+            let row_h = self.profile_row_h();
             let vis_count =
-                ((self.profiles_view_h / PROFILE_ROW_H).ceil().max(12.0) as usize)
+                ((self.profiles_view_h / row_h).ceil().max(12.0) as usize)
                     + VIRTUAL_OVERSCAN * 2;
             let start_idx = self.profiles_win_start.min(total.saturating_sub(vis_count));
             let end_idx = (start_idx + vis_count).min(total);
 
             rows = rows.push(
-                space::vertical().height(Length::Fixed(start_idx as f32 * PROFILE_ROW_H)),
+                space::vertical().height(Length::Fixed(start_idx as f32 * row_h)),
             );
 
             for (idx, p) in visible[start_idx..end_idx].iter().enumerate() {
@@ -4169,7 +4235,7 @@ impl App {
 
                 let exit_cell: Element<'_, Message> = if is_checking_exit {
                     text("Checking...")
-                        .size(11)
+                        .size(self.fs(11.0))
                         .wrapping(text::Wrapping::None)
                         .color(theme::inbound(light))
                         .width(Length::Fixed(182.0))
@@ -4182,7 +4248,7 @@ impl App {
                         badges = badges.push(
                             container(
                                 text(tag.as_str())
-                                    .size(9.5)
+                                    .size(self.fs(9.5))
                                     .wrapping(text::Wrapping::None)
                                     .color(col_b),
                             )
@@ -4193,7 +4259,7 @@ impl App {
                     if p.unlocks.len() > max_show {
                         badges = badges.push(
                             text(format!("+{}", p.unlocks.len() - max_show))
-                                .size(9.5)
+                                .size(self.fs(9.5))
                                 .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                         );
@@ -4201,14 +4267,14 @@ impl App {
                     container(badges).width(Length::Fixed(182.0)).into()
                 } else if let Some(ref loc) = p.exit_location {
                     text(truncate_middle(loc, 24))
-                        .size(11)
+                        .size(self.fs(11.0))
                         .wrapping(text::Wrapping::None)
                         .color(theme::text_primary(light))
                         .width(Length::Fixed(182.0))
                         .into()
                 } else if let Some(ref ip) = p.exit_ip {
                     text(ip.as_str())
-                        .size(11)
+                        .size(self.fs(11.0))
                         .wrapping(text::Wrapping::None)
                         .color(theme::text_primary(light))
                         .width(Length::Fixed(182.0))
@@ -4216,7 +4282,7 @@ impl App {
                 } else {
                     text("")
                         .width(Length::Fixed(182.0))
-                        .size(11)
+                        .size(self.fs(11.0))
                         .wrapping(text::Wrapping::None)
                         .into()
                 };
@@ -4259,7 +4325,7 @@ impl App {
                     row![
                         text(idx_str)
                             .width(Length::Fixed(30.0))
-                            .size(11.5)
+                            .size(self.fs(11.5))
                             .wrapping(text::Wrapping::None)
                             .color(if running_this {
                                 theme::success(light)
@@ -4268,33 +4334,33 @@ impl App {
                             }),
                         text(&p.protocol)
                             .width(Length::Fixed(68.0))
-                            .size(11)
+                            .size(self.fs(11.0))
                             .wrapping(text::Wrapping::None)
                             .color(theme::accent(light)),
                         text(addr_display)
                             .width(Length::FillPortion(2))
-                            .size(11)
+                            .size(self.fs(11.0))
                             .wrapping(text::Wrapping::None)
                             .color(theme::text_muted(light)),
                         text(name_display)
                             .width(Length::FillPortion(3))
-                            .size(11.5)
+                            .size(self.fs(11.5))
                             .wrapping(text::Wrapping::None)
                             .color(theme::text_primary(light)),
                         text(test_text)
                             .width(Length::Fixed(96.0))
-                            .size(11)
+                            .size(self.fs(11.0))
                             .wrapping(text::Wrapping::None)
                             .color(test_color),
                         exit_cell,
                         text(speed_str)
                             .width(Length::Fixed(78.0))
-                            .size(11)
+                            .size(self.fs(11.0))
                             .wrapping(text::Wrapping::None)
                             .color(speed_col),
                         text(traffic_str)
                             .width(Length::Fixed(112.0))
-                            .size(10.5)
+                            .size(self.fs(10.5))
                             .wrapping(text::Wrapping::None)
                             .color(theme::text_muted(light)),
                     ]
@@ -4302,7 +4368,7 @@ impl App {
                     .align_y(Alignment::Center),
                 )
                 .padding([0, 12])
-                .center_y(Length::Fixed(PROFILE_ROW_H))
+                .center_y(Length::Fixed(row_h))
                 .width(Length::Fill)
                 .style(move |t| theme::table_row(t, abs_idx, selected, running_this, opacity));
 
@@ -4317,7 +4383,7 @@ impl App {
 
             rows = rows.push(
                 space::vertical()
-                    .height(Length::Fixed((total - end_idx) as f32 * PROFILE_ROW_H)),
+                    .height(Length::Fixed((total - end_idx) as f32 * row_h)),
             );
         }
 
@@ -4360,7 +4426,7 @@ impl App {
         let Some(sel) = self.selected_profile() else {
             return container(
                 text("Tip: Press Ctrl+V anywhere to paste share links, sing-box JSON, or a subscription URL.")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             )
             .padding([6, 12])
@@ -4379,7 +4445,7 @@ impl App {
         };
 
         let pill = |label: &'static str, msg: Message, accent_on: bool| {
-            button(text(label).size(10.5))
+            button(text(label).size(self.fs(10.5)))
                 .padding([4, 8])
                 .style(move |t, s| theme::action_pill(t, s, accent_on))
                 .on_press(msg)
@@ -4388,7 +4454,7 @@ impl App {
         container(
             row![
                 text(sel_label)
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_primary(light)),
                 space::horizontal(),
                 if is_running_this {
@@ -4430,7 +4496,7 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or(&sub.name);
 
-        let sub_name_btn = button(text(format!("{title} ▾")).size(12))
+        let sub_name_btn = button(text(format!("{title} ▾")).size(self.fs(12.0)))
             .padding([3, 8])
             .style(|t, s| theme::menu_item(t, s, false))
             .on_press(Message::OpenGroupMenu(sub.name.clone()));
@@ -4472,28 +4538,28 @@ impl App {
                         format_total_bytes(used),
                         format_total_bytes(total)
                     ))
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
                 );
             } else {
                 bar = bar.push(
                     text(format!("{} / ∞", format_total_bytes(used)))
-                        .size(11)
+                        .size(self.fs(11.0))
                         .color(theme::text_muted(light)),
                 );
             }
         } else if info.upload.is_some() || info.download.is_some() {
             bar = bar.push(
                 text(format!("Used: {}", format_total_bytes(used)))
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             );
         }
 
         if let Some(exp) = info.expire {
             let (exp_label, exp_color) = format_sub_expiry(exp);
-            bar = bar.push(text("•").size(11).color(theme::text_muted(light)));
-            bar = bar.push(text(exp_label).size(11).color(exp_color));
+            bar = bar.push(text("•").size(self.fs(11.0)).color(theme::text_muted(light)));
+            bar = bar.push(text(exp_label).size(self.fs(11.0)).color(exp_color));
         }
 
         bar = bar.push(space::horizontal());
@@ -4501,7 +4567,7 @@ impl App {
         if let Some(ref portal) = info.web_page_url {
             let url = portal.clone();
             bar = bar.push(
-                button(text("↗ Portal").size(11))
+                button(text("↗ Portal").size(self.fs(11.0)))
                     .padding([3, 8])
                     .style(|t, s| theme::menu_item(t, s, false))
                     .on_press(Message::OpenExternalUrl(url)),
@@ -4510,7 +4576,7 @@ impl App {
         if let Some(ref support) = info.support_url {
             let url = support.clone();
             bar = bar.push(
-                button(text("✉ Support").size(11))
+                button(text("✉ Support").size(self.fs(11.0)))
                     .padding([3, 8])
                     .style(|t, s| theme::menu_item(t, s, false))
                     .on_press(Message::OpenExternalUrl(url)),
@@ -4519,7 +4585,7 @@ impl App {
 
         let updating = self.updating_subs.contains(&sub_idx);
         bar = bar.push(
-            button(text(if updating { "..." } else { "↻ Update" }).size(11))
+            button(text(if updating { "..." } else { "↻ Update" }).size(self.fs(11.0)))
                 .padding([3, 8])
                 .style(|t, s| theme::menu_item(t, s, false))
                 .on_press(Message::UpdateSubscription(sub_idx)),
@@ -4543,7 +4609,7 @@ impl App {
 
         let seg_btn = |label: &'static str, tab: ActivityTab| {
             let active = self.activity_tab == tab;
-            button(text(label).size(12))
+            button(text(label).size(self.fs(12.0)))
                 .padding([6, 14])
                 .style(move |t, s| theme::tab_button(t, s, active))
                 .on_press(Message::SwitchActivityTab(tab))
@@ -4552,10 +4618,10 @@ impl App {
         let header = row![
             column![
                 text("Activity & Diagnostics")
-                    .size(20)
+                    .size(self.fs(20.0))
                     .color(theme::text_primary(light)),
                 text("Live connections, fast logs, custom URL/WS diagnostics, and runtime stats")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             ]
             .spacing(2),
@@ -4593,7 +4659,7 @@ impl App {
         let opacity = self.state.settings.window_opacity;
         let fbtn = |label: &'static str, f: LogFilter| {
             let active = self.log_filter == f;
-            button(text(label).size(11))
+            button(text(label).size(self.fs(11.0)))
                 .padding([4, 10])
                 .style(move |t, s| theme::range_button(t, s, active))
                 .on_press(Message::LogFilterChanged(f))
@@ -4606,7 +4672,7 @@ impl App {
             fbtn("Error", LogFilter::Error),
             fbtn("Debug", LogFilter::Debug),
             space::horizontal().width(Length::Fixed(10.0)),
-            text("Level:").size(11).color(theme::text_muted(light)),
+            text("Level:").size(self.fs(11.0)).color(theme::text_muted(light)),
             pick_list(
                 &LOG_LEVELS[..],
                 LOG_LEVELS
@@ -4615,14 +4681,14 @@ impl App {
                     .find(|l| *l == self.state.settings.log_level),
                 |s: &str| Message::LogLevelSelected(s.to_string()),
             )
-            .text_size(11)
+            .text_size(self.fs(11.0))
             .padding([3, 8]),
             space::horizontal(),
-            button(text("Copy").size(11))
+            button(text("Copy").size(self.fs(11.0)))
                 .padding([4, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::CopyLogs),
-            button(text("Clear").size(11))
+            button(text("Clear").size(self.fs(11.0)))
                 .padding([4, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::ClearLogs),
@@ -4633,7 +4699,8 @@ impl App {
         // Hysteresis-windowed single-text viewport with exact absolute line height and no line
         // wrapping: total content height is mathematically invariant so scrolling never jumps!
         let total = self.filtered_log_lines.len();
-        let vis_count = ((self.logs_view_h / LOG_LINE_H).ceil().max(18.0) as usize)
+        let line_h = self.log_line_h();
+        let vis_count = ((self.logs_view_h / line_h).ceil().max(18.0) as usize)
             + VIRTUAL_OVERSCAN * 2;
         let start_idx = self.logs_win_start.min(total.saturating_sub(vis_count));
         let end_idx = (start_idx + vis_count).min(total);
@@ -4645,14 +4712,14 @@ impl App {
         };
 
         let log_col = column![
-            space::vertical().height(Length::Fixed(start_idx as f32 * LOG_LINE_H)),
+            space::vertical().height(Length::Fixed(start_idx as f32 * line_h)),
             text(visible_chunk)
                 .font(Font::MONOSPACE)
-                .size(11.5)
-                .line_height(text::LineHeight::Absolute(Pixels(LOG_LINE_H)))
+                .size(self.fs(11.5))
+                .line_height(text::LineHeight::Absolute(Pixels(line_h)))
                 .wrapping(text::Wrapping::None)
                 .color(theme::text_primary(light)),
-            space::vertical().height(Length::Fixed((total - end_idx) as f32 * LOG_LINE_H)),
+            space::vertical().height(Length::Fixed((total - end_idx) as f32 * line_h)),
         ]
         .spacing(0)
         .padding(8);
@@ -4698,13 +4765,13 @@ impl App {
             text_input("Filter app / destination / outbound / protocol...", &self.conn_filter)
                 .on_input(Message::ConnFilterChanged)
                 .width(Length::Fixed(320.0))
-                .size(11.5)
+                .size(self.fs(11.5))
                 .padding([5, 10]),
             text(format!("{} tracked", filtered.len()))
-                .size(11)
+                .size(self.fs(11.0))
                 .color(theme::text_muted(light)),
             space::horizontal(),
-            button(text("Clear").size(11))
+            button(text("Clear").size(self.fs(11.0)))
                 .padding([4, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::ClearConnections),
@@ -4714,7 +4781,7 @@ impl App {
 
         let mut apps_strip = row![
             text("Apps using VPN:")
-                .size(11)
+                .size(self.fs(11.0))
                 .color(theme::text_muted(light)),
         ]
         .spacing(6)
@@ -4727,7 +4794,7 @@ impl App {
                 } else {
                     "Disconnected"
                 })
-                .size(11)
+                .size(self.fs(11.0))
                 .color(theme::text_muted(light)),
             );
         } else {
@@ -4735,7 +4802,7 @@ impl App {
                 let active_filter = self.conn_filter.eq_ignore_ascii_case(&usage.app_name);
                 let app_for_msg = usage.app_name.clone();
                 apps_strip = apps_strip.push(
-                    button(text(format!("{} ({})", usage.app_name, usage.connections)).size(10.5))
+                    button(text(format!("{} ({})", usage.app_name, usage.connections)).size(self.fs(10.5)))
                         .padding([3, 9])
                         .style(move |t, s| theme::range_button(t, s, active_filter))
                         .on_press(Message::FilterByApp(app_for_msg)),
@@ -4745,12 +4812,12 @@ impl App {
 
         let header = container(
             row![
-                text("Time").width(Length::Fixed(72.0)).size(11).color(theme::text_muted(light)),
-                text("App").width(Length::Fixed(126.0)).size(11).color(theme::text_muted(light)),
-                text("Proto").width(Length::Fixed(76.0)).size(11).color(theme::text_muted(light)),
-                text("Destination").width(Length::Fill).size(11).color(theme::text_muted(light)),
-                text("Outbound").width(Length::Fixed(98.0)).size(11).color(theme::text_muted(light)),
-                text("Hits").width(Length::Fixed(48.0)).size(11).color(theme::text_muted(light)),
+                text("Time").width(Length::Fixed(72.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("App").width(Length::Fixed(126.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Proto").width(Length::Fixed(76.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Destination").width(Length::Fill).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Outbound").width(Length::Fixed(98.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
+                text("Hits").width(Length::Fixed(48.0)).size(self.fs(11.0)).color(theme::text_muted(light)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -4764,20 +4831,21 @@ impl App {
             list = list.push(
                 container(
                     text("No connections captured yet. Connect a profile and browse to inspect live apps and routes.")
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                 )
                 .padding(18),
             );
         } else {
             let total = filtered.len();
-            let vis_count = ((self.conns_view_h / CONN_ROW_H).ceil().max(12.0) as usize)
+            let row_h = self.conn_row_h();
+            let vis_count = ((self.conns_view_h / row_h).ceil().max(12.0) as usize)
                 + VIRTUAL_OVERSCAN * 2;
             let start_idx = self.conns_win_start.min(total.saturating_sub(vis_count));
             let end_idx = (start_idx + vis_count).min(total);
 
             list = list.push(
-                space::vertical().height(Length::Fixed(start_idx as f32 * CONN_ROW_H)),
+                space::vertical().height(Length::Fixed(start_idx as f32 * row_h)),
             );
             for (idx, c) in filtered[start_idx..end_idx].iter().enumerate() {
                 let abs_idx = start_idx + idx;
@@ -4813,32 +4881,32 @@ impl App {
                         row![
                             text(c.last_seen.as_str())
                                 .width(Length::Fixed(72.0))
-                                .size(11)
+                                .size(self.fs(11.0))
                                 .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                             text(app_text)
                                 .width(Length::Fixed(126.0))
-                                .size(11)
+                                .size(self.fs(11.0))
                                 .wrapping(text::Wrapping::None)
                                 .color(app_col),
                             text(c.protocol.as_str())
                                 .width(Length::Fixed(76.0))
-                                .size(11)
+                                .size(self.fs(11.0))
                                 .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                             text(dest_text)
                                 .width(Length::Fill)
-                                .size(11.5)
+                                .size(self.fs(11.5))
                                 .wrapping(text::Wrapping::None)
                                 .color(theme::text_primary(light)),
                             text(ob_label)
                                 .width(Length::Fixed(98.0))
-                                .size(11)
+                                .size(self.fs(11.0))
                                 .wrapping(text::Wrapping::None)
                                 .color(ob_col),
                             text(c.hits.to_string())
                                 .width(Length::Fixed(48.0))
-                                .size(11)
+                                .size(self.fs(11.0))
                                 .wrapping(text::Wrapping::None)
                                 .color(theme::text_muted(light)),
                         ]
@@ -4846,13 +4914,13 @@ impl App {
                         .align_y(Alignment::Center),
                     )
                     .padding([0, 10])
-                    .center_y(Length::Fixed(CONN_ROW_H))
+                    .center_y(Length::Fixed(row_h))
                     .width(Length::Fill)
                     .style(move |t| theme::table_row(t, abs_idx, false, false, opacity)),
                 );
             }
             list = list.push(
-                space::vertical().height(Length::Fixed((total - end_idx) as f32 * CONN_ROW_H)),
+                space::vertical().height(Length::Fixed((total - end_idx) as f32 * row_h)),
             );
         }
 
@@ -4884,7 +4952,7 @@ impl App {
         let light = self.is_light();
         let opacity = self.state.settings.window_opacity;
         let dbtn = |label: &'static str, kind: DiagnosticKind| {
-            button(text(label).size(11))
+            button(text(label).size(self.fs(11.0)))
                 .padding([5, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::RunDiagnosticInActivity(kind))
@@ -4897,37 +4965,37 @@ impl App {
 
         let target_row = row![
             text(target_label)
-                .size(11.5)
+                .size(self.fs(11.5))
                 .color(theme::accent(light)),
             space::horizontal(),
-            text("Probes (-n):").size(11).color(theme::text_muted(light)),
+            text("Probes (-n):").size(self.fs(11.0)).color(theme::text_muted(light)),
             text_input("3", &self.diag_count_input)
                 .on_input(Message::DiagCountChanged)
                 .width(Length::Fixed(48.0))
-                .size(11)
+                .size(self.fs(11.0))
                 .padding([3, 6]),
-            text("Timeout s (-t):").size(11).color(theme::text_muted(light)),
+            text("Timeout s (-t):").size(self.fs(11.0)).color(theme::text_muted(light)),
             text_input("6", &self.diag_timeout_input)
                 .on_input(Message::DiagTimeoutChanged)
                 .width(Length::Fixed(48.0))
-                .size(11)
+                .size(self.fs(11.0))
                 .padding([3, 6]),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         let url_row = row![
-            text("HTTP URL:").size(11).color(theme::text_muted(light)),
+            text("HTTP URL:").size(self.fs(11.0)).color(theme::text_muted(light)),
             text_input("https://www.gstatic.com/generate_204", &self.state.settings.diag_url)
                 .on_input(Message::DiagUrlChanged)
                 .width(Length::FillPortion(1))
-                .size(11)
+                .size(self.fs(11.0))
                 .padding([4, 8]),
-            text("WS URL:").size(11).color(theme::text_muted(light)),
+            text("WS URL:").size(self.fs(11.0)).color(theme::text_muted(light)),
             text_input("wss://echo.websocket.org/", &self.state.settings.ws_url)
                 .on_input(Message::WsUrlChanged)
                 .width(Length::FillPortion(1))
-                .size(11)
+                .size(self.fs(11.0))
                 .padding([4, 8]),
         ]
         .spacing(8)
@@ -4944,13 +5012,13 @@ impl App {
             dbtn("GeoShield Audit", DiagnosticKind::GeoShieldCheck),
             space::horizontal(),
             text(if self.diag_busy { "Running..." } else { "" })
-                .size(11)
+                .size(self.fs(11.0))
                 .color(theme::inbound(light)),
-            button(text("Copy").size(11))
+            button(text("Copy").size(self.fs(11.0)))
                 .padding([5, 9])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::CopyDiag),
-            button(text("Clear").size(11))
+            button(text("Clear").size(self.fs(11.0)))
                 .padding([5, 9])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::ClearDiag),
@@ -4963,7 +5031,7 @@ impl App {
                 container(
                     text(&self.diag_output)
                         .font(Font::MONOSPACE)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .line_height(1.45)
                         .color(theme::text_primary(light)),
                 )
@@ -5013,10 +5081,10 @@ impl App {
             row![
                 text(k)
                     .width(Length::Fixed(132.0))
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(theme::text_muted(light)),
                 text(v)
-                    .size(11.5)
+                    .size(self.fs(11.5))
                     .color(val_col.unwrap_or_else(|| theme::text_primary(light))),
             ]
             .spacing(8)
@@ -5026,7 +5094,7 @@ impl App {
         let left_card = container(
             column![
                 text("Core & Inbound Runtime")
-                    .size(13.5)
+                    .size(self.fs(13.5))
                     .color(theme::text_primary(light)),
                 rule::horizontal(1),
                 kv("Core Engine", self.state.settings.core.short_label().into(), None),
@@ -5102,7 +5170,7 @@ impl App {
         let mut unlock_row = row![
             text("Service Unlocks")
                 .width(Length::Fixed(132.0))
-                .size(11.5)
+                .size(self.fs(11.5))
                 .color(theme::text_muted(light)),
         ]
         .spacing(4)
@@ -5112,14 +5180,14 @@ impl App {
         if unlocks.is_empty() {
             unlock_row = unlock_row.push(
                 text("Not checked")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             );
         } else {
             for tag in unlocks {
                 let col = unlock_badge_color(tag);
                 unlock_row = unlock_row.push(
-                    container(text(tag.as_str()).size(10).color(col))
+                    container(text(tag.as_str()).size(self.fs(10.0)).color(col))
                         .padding([2, 6])
                         .style(move |_| theme::unlock_badge(col)),
                 );
@@ -5130,14 +5198,14 @@ impl App {
             column![
                 row![
                     text("Exit IP, Unlocks & Throughput")
-                        .size(13.5)
+                        .size(self.fs(13.5))
                         .color(theme::text_primary(light)),
                     space::horizontal(),
-                    button(text("Check Exit & Unlocks").size(11))
+                    button(text("Check Exit & Unlocks").size(self.fs(11.0)))
                         .padding([4, 9])
                         .style(|t, s| theme::action_pill(t, s, false))
                         .on_press(Message::CheckExitAndUnlocks),
-                    button(text("Speed Test").size(11))
+                    button(text("Speed Test").size(self.fs(11.0)))
                         .padding([4, 9])
                         .style(|t, s| theme::action_pill(t, s, false))
                         .on_press(Message::RunSpeedTest),
@@ -5210,7 +5278,7 @@ impl App {
 
         let ptab = |label: &'static str, tab: ProxyTab| {
             let active = self.proxy_tab == tab;
-            button(text(label).size(12))
+            button(text(label).size(self.fs(12.0)))
                 .padding([6, 14])
                 .style(move |t, st| theme::tab_button(t, st, active))
                 .on_press(Message::SwitchProxyTab(tab))
@@ -5219,10 +5287,10 @@ impl App {
         let header = row![
             column![
                 text("Proxy, Routing & GeoShield")
-                    .size(20)
+                    .size(self.fs(20.0))
                     .color(theme::text_primary(light)),
                 text("Split-routing modes, custom domain overrides, and built-in pure-Rust GeoShield privacy protection")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             ]
             .spacing(2),
@@ -5243,7 +5311,7 @@ impl App {
                 RoutingMode::Direct => "Direct All",
             };
             mode_row = mode_row.push(
-                button(text(short).size(11.5))
+                button(text(short).size(self.fs(11.5)))
                     .padding([6, 13])
                     .style(move |t, st| theme::tab_button(t, st, active))
                     .on_press(Message::RoutingModeSelected(mode)),
@@ -5253,17 +5321,17 @@ impl App {
         let routing_card = container(
             column![
                 text("Routing & Bypass Rules")
-                    .size(14.5)
+                    .size(self.fs(14.5))
                     .color(theme::text_primary(light)),
                 mode_row,
                 row![
                     text("Direct Domains:")
                         .width(Length::Fixed(122.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("e.g. .ir, local.lan (comma-separated)", &s.custom_direct_domains)
                         .on_input(Message::CustomDirectChanged)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 10]),
                 ]
                 .spacing(10)
@@ -5271,11 +5339,11 @@ impl App {
                 row![
                     text("Proxy Domains:")
                         .width(Length::Fixed(122.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("e.g. github.com, openai.com", &s.custom_proxy_domains)
                         .on_input(Message::CustomProxyChanged)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 10]),
                 ]
                 .spacing(10)
@@ -5283,11 +5351,11 @@ impl App {
                 row![
                     text("Block Domains:")
                         .width(Length::Fixed(122.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("e.g. ads.example.com", &s.custom_block_domains)
                         .on_input(Message::CustomBlockChanged)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 10]),
                 ]
                 .spacing(10)
@@ -5326,48 +5394,48 @@ impl App {
 
         let left_toggles = column![
             text("Location & OS Alignment")
-                .size(12)
+                .size(self.fs(12.0))
                 .color(theme::accent(light)),
             checkbox(s.geoshield_sync_tz)
                 .label("Timezone Sync (600 CLDR zones)")
                 .on_toggle(Message::ToggleGeoShieldTz)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
             checkbox(s.geoshield_sync_locale)
                 .label("Region & Locale Sync (249 GeoIDs)")
                 .on_toggle(Message::ToggleGeoShieldLocale)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
             checkbox(s.geoshield_spoof_location)
                 .label("OS Location Sensor Lockdown")
                 .on_toggle(Message::ToggleGeoShieldLocation)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
             checkbox(s.geoshield_kill_switch)
                 .label("Fail-Closed VPN Kill Switch")
                 .on_toggle(Message::ToggleGeoShieldKillSwitch)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
         ]
         .spacing(7)
         .width(Length::FillPortion(1));
 
         let right_toggles = column![
             text("Network & Browser Leak Shield")
-                .size(12)
+                .size(self.fs(12.0))
                 .color(theme::accent(light)),
             checkbox(s.geoshield_webrtc)
                 .label("WebRTC Policy + STUN Port Block")
                 .on_toggle(Message::ToggleGeoShieldWebRtc)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
             checkbox(s.geoshield_webrtc_strict)
                 .label("WebRTC Strict (disable_non_proxied_udp)")
                 .on_toggle(Message::ToggleGeoShieldWebRtcStrict)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
             checkbox(s.geoshield_doh)
                 .label("Zero-ECS Browser DoH (1.1.1.1 / 1.0.0.1)")
                 .on_toggle(Message::ToggleGeoShieldDoh)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
             checkbox(s.geoshield_block_ipv6)
                 .label("Block IPv6 Leaks on IPv4-Only Exits")
                 .on_toggle(Message::ToggleGeoShieldIpv6)
-                .text_size(11.5),
+                .text_size(self.fs(11.5)),
         ]
         .spacing(7)
         .width(Length::FillPortion(1));
@@ -5379,11 +5447,11 @@ impl App {
         };
 
         let mut gs_actions = row![
-            button(text("Run Leak Audit").size(11.5))
+            button(text("Run Leak Audit").size(self.fs(11.5)))
                 .padding([6, 12])
                 .style(|t, st| theme::action_pill(t, st, false))
                 .on_press(Message::RunDiagnosticInActivity(DiagnosticKind::GeoShieldCheck)),
-            button(text("Restore OS Defaults").size(11.5))
+            button(text("Restore OS Defaults").size(self.fs(11.5)))
                 .padding([6, 12])
                 .style(|t, st| theme::action_pill(t, st, false))
                 .on_press(Message::RestoreGeoShieldOsDefaults),
@@ -5394,7 +5462,7 @@ impl App {
 
         if running {
             gs_actions = gs_actions.push(
-                button(text("Apply & Restart Core").size(11.5))
+                button(text("Apply & Restart Core").size(self.fs(11.5)))
                     .padding([6, 14])
                     .style(|t, st| theme::action_pill(t, st, true))
                     .on_press(Message::ApplyGeoShieldAndRestart),
@@ -5419,9 +5487,9 @@ impl App {
                     .style(move |t| theme::icon_badge(t, gs_enabled)),
                     column![
                         text("GeoShield Privacy Shield")
-                            .size(14.5)
+                            .size(self.fs(14.5))
                             .color(theme::text_primary(light)),
-                        text(gs_status_text).size(11).color(gs_status_col),
+                        text(gs_status_text).size(self.fs(11.0)).color(gs_status_col),
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -5435,34 +5503,34 @@ impl App {
                 rule::horizontal(1),
                 row![
                     text("Quick Profile:")
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
-                    button(text("Max Privacy").size(11))
+                    button(text("Max Privacy").size(self.fs(11.0)))
                         .padding([4, 10])
                         .style(|t, st| theme::range_button(t, st, false))
                         .on_press(Message::ApplyGeoShieldProfile(
                             GeoShieldQuickProfile::MaxPrivacy
                         )),
-                    button(text("Balanced").size(11))
+                    button(text("Balanced").size(self.fs(11.0)))
                         .padding([4, 10])
                         .style(|t, st| theme::range_button(t, st, false))
                         .on_press(Message::ApplyGeoShieldProfile(
                             GeoShieldQuickProfile::Balanced
                         )),
-                    button(text("Minimal").size(11))
+                    button(text("Minimal").size(self.fs(11.0)))
                         .padding([4, 10])
                         .style(|t, st| theme::range_button(t, st, false))
                         .on_press(Message::ApplyGeoShieldProfile(
                             GeoShieldQuickProfile::Minimal
                         )),
                     space::horizontal(),
-                    text("Poll:").size(11).color(theme::text_muted(light)),
+                    text("Poll:").size(self.fs(11.0)).color(theme::text_muted(light)),
                     pick_list(
                         GEOSHIELD_POLL_CHOICES,
                         Some(active_poll),
                         Message::GeoShieldPollPicked,
                     )
-                    .text_size(11)
+                    .text_size(self.fs(11.0))
                     .padding([4, 8]),
                 ]
                 .spacing(8)
@@ -5470,7 +5538,7 @@ impl App {
                 row![
                     text("Target Location:")
                         .width(Length::Fixed(122.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     pick_list(
                         GEOSHIELD_PRESET_CHOICES,
@@ -5478,7 +5546,7 @@ impl App {
                         Message::GeoShieldPresetPicked,
                     )
                     .width(Length::Fill)
-                    .text_size(11.5),
+                    .text_size(self.fs(11.5)),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -5490,14 +5558,14 @@ impl App {
                     checkbox(s.geoshield_bridge_enabled)
                         .label("Browser Companion Bridge")
                         .on_toggle(Message::ToggleGeoShieldBridge)
-                        .text_size(11.5),
-                    text("Port:").size(11).color(theme::text_muted(light)),
+                        .text_size(self.fs(11.5)),
+                    text("Port:").size(self.fs(11.0)).color(theme::text_muted(light)),
                     text_input("47821", &self.geoshield_port_input)
                         .on_input(Message::GeoShieldPortChanged)
                         .width(Length::Fixed(72.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([4, 8]),
-                    text(bridge_hint).size(11).color(theme::text_muted(light)),
+                    text(bridge_hint).size(self.fs(11.0)).color(theme::text_muted(light)),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -5511,8 +5579,14 @@ impl App {
         .style(move |t| theme::card(t, opacity));
 
         let body: Element<'_, Message> = match self.proxy_tab {
-            ProxyTab::GeoShield => geoshield_card.into(),
-            ProxyTab::Routing => routing_card.into(),
+            ProxyTab::GeoShield => scrollable(geoshield_card)
+                .id(Id::new(SCROLL_PROXY_ID))
+                .height(Length::Fill)
+                .into(),
+            ProxyTab::Routing => scrollable(routing_card)
+                .id(Id::new(SCROLL_PROXY_ID))
+                .height(Length::Fill)
+                .into(),
         };
 
         column![header, body]
@@ -5533,7 +5607,7 @@ impl App {
 
         let stab = |label: &'static str, tab: SettingsTab| {
             let active = self.settings_tab == tab;
-            button(text(label).size(12))
+            button(text(label).size(self.fs(12.0)))
                 .padding([6, 14])
                 .style(move |t, st| theme::tab_button(t, st, active))
                 .on_press(Message::SwitchSettingsTab(tab))
@@ -5541,16 +5615,16 @@ impl App {
 
         let header = row![
             column![
-                text("Settings").size(20).color(theme::text_primary(light)),
+                text("Settings").size(self.fs(20.0)).color(theme::text_primary(light)),
                 text("Appearance, frosted glass transparency, local proxy ports, and proxy core binaries")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
             ]
             .spacing(2),
             space::horizontal(),
             stab("General & Appearance", SettingsTab::General),
             stab("Core Engine", SettingsTab::CoreEngine),
-            button(text("Restart Core").size(11.5))
+            button(text("Restart Core").size(self.fs(11.5)))
                 .padding([6, 12])
                 .style(|t, st| theme::action_pill(t, st, false))
                 .on_press(Message::RestartCore),
@@ -5558,29 +5632,71 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let label_w = (136.0 * self.font_scale().max(1.0)).round();
+        let font_size_label = if (s.font_size - s.font_size.round()).abs() < 0.05 {
+            format!("{:.0} px", s.font_size)
+        } else {
+            format!("{:.1} px", s.font_size)
+        };
+        let mut font_presets = row![].spacing(4).align_y(Alignment::Center);
+        for (label, preset_px) in [
+            ("Small", 10.5f32),
+            ("Default", DEFAULT_FONT_SIZE),
+            ("Large", 14.0f32),
+            ("XL", 16.0f32),
+        ] {
+            let active = (s.font_size - preset_px).abs() < 0.1;
+            font_presets = font_presets.push(
+                button(text(label).size(self.fs(11.0)))
+                    .padding([3, 8])
+                    .style(move |t, st| theme::range_button(t, st, active))
+                    .on_press(Message::FontSizeChanged(preset_px)),
+            );
+        }
+
         let appearance_card = container(
             column![
                 text("Appearance & Frosted Glass")
-                    .size(14.5)
+                    .size(self.fs(14.5))
                     .color(theme::text_primary(light)),
                 row![
                     text("Theme")
-                        .width(Length::Fixed(136.0))
-                        .size(12)
+                        .width(Length::Fixed(label_w))
+                        .size(self.fs(12.0))
                         .color(theme::text_muted(light)),
                     pick_list(
                         &AppTheme::ALL[..],
                         Some(s.theme),
                         Message::ThemeSelected,
                     )
-                    .text_size(11.5),
+                    .text_size(self.fs(11.5)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Font Size")
+                        .width(Length::Fixed(label_w))
+                        .size(self.fs(12.0))
+                        .color(theme::text_muted(light)),
+                    slider(
+                        MIN_FONT_SIZE..=MAX_FONT_SIZE,
+                        s.font_size,
+                        Message::FontSizeChanged,
+                    )
+                    .step(0.5f32)
+                    .width(Length::Fixed(220.0)),
+                    text(font_size_label)
+                        .size(self.fs(12.0))
+                        .color(theme::text_primary(light))
+                        .width(Length::Fixed((56.0 * self.font_scale().max(1.0)).round())),
+                    font_presets,
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
                 row![
                     text("Window Opacity")
-                        .width(Length::Fixed(136.0))
-                        .size(12)
+                        .width(Length::Fixed(label_w))
+                        .size(self.fs(12.0))
                         .color(theme::text_muted(light)),
                     slider(
                         0.45f32..=1.0f32,
@@ -5590,11 +5706,11 @@ impl App {
                     .step(0.01f32)
                     .width(Length::Fixed(220.0)),
                     text(format!("{:.0}%", (s.window_opacity * 100.0).round()))
-                        .size(12)
+                        .size(self.fs(12.0))
                         .color(theme::text_primary(light))
-                        .width(Length::Fixed(46.0)),
+                        .width(Length::Fixed((56.0 * self.font_scale().max(1.0)).round())),
                     text("Native Wayland / X11 / Windows transparency")
-                        .size(11)
+                        .size(self.fs(11.0))
                         .color(theme::text_muted(light)),
                 ]
                 .spacing(10)
@@ -5602,10 +5718,10 @@ impl App {
                 row![
                     column![
                         text("Background Blur (Frosted Glass)")
-                            .size(12.5)
+                            .size(self.fs(12.5))
                             .color(theme::text_primary(light)),
                         text("Native compositor blur behind transparent windows (KDE KWin Wayland, X11, Windows DWM)")
-                            .size(11)
+                            .size(self.fs(11.0))
                             .color(theme::text_muted(light)),
                     ]
                     .spacing(2)
@@ -5624,34 +5740,36 @@ impl App {
         .width(Length::Fill)
         .style(move |t| theme::card(t, opacity));
 
+        let net_label_w = (112.0 * self.font_scale().max(1.0)).round();
+        let net_label_w2 = (104.0 * self.font_scale().max(1.0)).round();
         let network_card = container(
             column![
                 text("Local Inbounds & Logging")
-                    .size(14.5)
+                    .size(self.fs(14.5))
                     .color(theme::text_primary(light)),
                 row![
                     text("SOCKS5 Port")
-                        .width(Length::Fixed(112.0))
-                        .size(11.5)
+                        .width(Length::Fixed(net_label_w))
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("1080", &self.socks_port_input)
                         .on_input(Message::SocksPortChanged)
                         .width(Length::Fixed(96.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 8]),
                     space::horizontal().width(Length::Fixed(14.0)),
                     text("HTTP / Mixed")
-                        .width(Length::Fixed(104.0))
-                        .size(11.5)
+                        .width(Length::Fixed(net_label_w2))
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("8080", &self.http_port_input)
                         .on_input(Message::HttpPortChanged)
                         .width(Length::Fixed(96.0))
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 8]),
                     space::horizontal().width(Length::Fixed(14.0)),
                     text("Log Level")
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     pick_list(
                         &LOG_LEVELS[..],
@@ -5661,17 +5779,17 @@ impl App {
                             .find(|l| *l == s.log_level),
                         |v: &str| Message::LogLevelSelected(v.to_string()),
                     )
-                    .text_size(11.5),
+                    .text_size(self.fs(11.5)),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 row![
                     column![
                         text("Allow LAN Connections (0.0.0.0)")
-                            .size(12.5)
+                            .size(self.fs(12.5))
                             .color(theme::text_primary(light)),
                         text("Share local SOCKS5/HTTP proxy ports with other devices on your network")
-                            .size(11)
+                            .size(self.fs(11.0))
                             .color(theme::text_muted(light)),
                     ]
                     .spacing(2)
@@ -5685,24 +5803,24 @@ impl App {
                 .align_y(Alignment::Center),
                 row![
                     text("Real-Delay URL")
-                        .width(Length::Fixed(112.0))
-                        .size(11.5)
+                        .width(Length::Fixed(net_label_w))
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("https://www.gstatic.com/generate_204", &s.diag_url)
                         .on_input(Message::DiagUrlChanged)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 8]),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 row![
                     text("WS Echo URL")
-                        .width(Length::Fixed(112.0))
-                        .size(11.5)
+                        .width(Length::Fixed(net_label_w))
+                        .size(self.fs(11.5))
                         .color(theme::text_muted(light)),
                     text_input("wss://echo.websocket.org/", &s.ws_url)
                         .on_input(Message::WsUrlChanged)
-                        .size(11.5)
+                        .size(self.fs(11.5))
                         .padding([5, 8]),
                 ]
                 .spacing(8)
@@ -5717,10 +5835,10 @@ impl App {
         let core_card = container(
             column![
                 text("Proxy Core Engine")
-                    .size(14.5)
+                    .size(self.fs(14.5))
                     .color(theme::text_primary(light)),
                 text("Select, download from GitHub Releases, or browse for your proxy core binary. Pure-Rust rcore is recommended.")
-                    .size(11)
+                    .size(self.fs(11.0))
                     .color(theme::text_muted(light)),
                 self.view_core_cards(),
             ]
@@ -5731,10 +5849,14 @@ impl App {
         .style(move |t| theme::card(t, opacity));
 
         let body: Element<'_, Message> = match self.settings_tab {
-            SettingsTab::General => column![appearance_card, network_card]
-                .spacing(12)
-                .width(Length::Fill)
-                .into(),
+            SettingsTab::General => scrollable(
+                column![appearance_card, network_card]
+                    .spacing(12)
+                    .width(Length::Fill),
+            )
+            .id(Id::new(SCROLL_SETTINGS_GENERAL_ID))
+            .height(Length::Fill)
+            .into(),
             SettingsTab::CoreEngine => scrollable(core_card)
                 .id(Id::new(SCROLL_SETTINGS_CORE_ID))
                 .height(Length::Fill)
@@ -5785,17 +5907,17 @@ impl App {
                 column![
                     row![
                         text(engine.short_label())
-                            .size(13.5)
+                            .size(self.fs(13.5))
                             .color(theme::text_primary(light)),
                         text(format!(" • {badge}"))
-                            .size(11)
+                            .size(self.fs(11.0))
                             .color(if engine == CoreEngine::Rcore {
                                 theme::success(light)
                             } else {
                                 theme::text_muted(light)
                             }),
                         space::horizontal(),
-                        text(ver_str).size(11).color(if downloading {
+                        text(ver_str).size(self.fs(11.0)).color(if downloading {
                             theme::inbound(light)
                         } else if missing {
                             theme::danger(light)
@@ -5808,32 +5930,32 @@ impl App {
                             } else {
                                 "⬇ Download"
                             })
-                            .size(11),
+                            .size(self.fs(11.0)),
                         )
                         .padding([4, 10])
                         .style(|t, s| theme::range_button(t, s, true))
                         .on_press(Message::DownloadCore(engine)),
-                        button(text(if selected { "Active ✓" } else { "Use Core" }).size(11))
+                        button(text(if selected { "Active ✓" } else { "Use Core" }).size(self.fs(11.0)))
                             .padding([4, 10])
                             .style(move |t, s| theme::action_pill(t, s, selected))
                             .on_press(Message::CoreSelected(engine)),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    text(desc).size(11).color(theme::text_muted(light)),
+                    text(desc).size(self.fs(11.0)).color(theme::text_muted(light)),
                     row![
                         text("Binary:")
-                            .size(11)
+                            .size(self.fs(11.0))
                             .color(theme::text_muted(light)),
                         text_input(placeholder, path_val)
                             .on_input(move |v| Message::CorePathChanged(engine, v))
-                            .size(11)
+                            .size(self.fs(11.0))
                             .padding([4, 8]),
-                        button(text("Browse...").size(11))
+                        button(text("Browse...").size(self.fs(11.0)))
                             .padding([4, 10])
                             .style(|t, s| theme::action_pill(t, s, false))
                             .on_press(Message::BrowseCoreBinary(engine)),
-                        button(text("Check").size(11))
+                        button(text("Check").size(self.fs(11.0)))
                             .padding([4, 10])
                             .style(|t, s| theme::action_pill(t, s, false))
                             .on_press(Message::CheckCoreVersion(engine)),
@@ -5862,6 +5984,7 @@ impl App {
     // =========================================================================
 
     fn menu_row_btn<'a>(
+        &self,
         label: &'a str,
         shortcut: &'a str,
         msg: Message,
@@ -5869,10 +5992,10 @@ impl App {
     ) -> Element<'a, Message> {
         button(
             row![
-                text(label).size(11.5),
+                text(label).size(self.fs(11.5)),
                 space::horizontal(),
                 text(shortcut)
-                    .size(10)
+                    .size(self.fs(10.0))
                     .color(Color::from_rgb(0.55, 0.54, 0.52)),
             ]
             .spacing(16)
@@ -5886,8 +6009,9 @@ impl App {
     }
 
     fn view_context_menu_overlay(&self, pid: u64, pos: Point) -> Element<'_, Message> {
-        let menu_w = 252.0f32;
-        let menu_h = 490.0f32;
+        let menu_scale = self.font_scale().max(1.0);
+        let menu_w = (252.0 * menu_scale).round();
+        let menu_h = (490.0 * menu_scale).round();
         let left = pos
             .x
             .clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
@@ -5903,25 +6027,25 @@ impl App {
         };
 
         let items = column![
-            Self::menu_row_btn("▶ Connect", "Enter", Message::ConnectProfile(pid), false),
-            Self::menu_row_btn("■ Disconnect", "", Message::StopCore, false),
+            self.menu_row_btn("▶ Connect", "Enter", Message::ConnectProfile(pid), false),
+            self.menu_row_btn("■ Disconnect", "", Message::StopCore, false),
             rule::horizontal(1),
-            Self::menu_row_btn("Select All", "Ctrl+A", Message::SelectAllProfiles, false),
+            self.menu_row_btn("Select All", "Ctrl+A", Message::SelectAllProfiles, false),
             rule::horizontal(1),
-            Self::menu_row_btn("Real-Delay Test", "F5", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::RealDelay), false),
-            Self::menu_row_btn("WebSocket (WS) Test", "F6", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Ws), false),
-            Self::menu_row_btn("TCPing Test", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Tcping), false),
-            Self::menu_row_btn("ICMP Ping Test", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Ping), false),
-            Self::menu_row_btn("Packet Loss Test", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Loss), false),
-            Self::menu_row_btn("Full Diagnostics (All)", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::All), false),
-            Self::menu_row_btn("Inspect Info", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Info), false),
+            self.menu_row_btn("Real-Delay Test", "F5", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::RealDelay), false),
+            self.menu_row_btn("WebSocket (WS) Test", "F6", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Ws), false),
+            self.menu_row_btn("TCPing Test", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Tcping), false),
+            self.menu_row_btn("ICMP Ping Test", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Ping), false),
+            self.menu_row_btn("Packet Loss Test", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Loss), false),
+            self.menu_row_btn("Full Diagnostics (All)", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::All), false),
+            self.menu_row_btn("Inspect Info", "", Message::RunDiagnosticOnProfile(pid, DiagnosticKind::Info), false),
             rule::horizontal(1),
-            Self::menu_row_btn("Check Exit IP & Unlocks", "", Message::CheckExitAndUnlocks, false),
-            Self::menu_row_btn("Run Speed Test", "", Message::RunSpeedTest, false),
+            self.menu_row_btn("Check Exit IP & Unlocks", "", Message::CheckExitAndUnlocks, false),
+            self.menu_row_btn("Run Speed Test", "", Message::RunSpeedTest, false),
             rule::horizontal(1),
-            Self::menu_row_btn("Show / Export QR Code", "", Message::ShowProfileQr(pid), false),
-            Self::menu_row_btn("Copy Share Link(s)", "Ctrl+C", Message::CopyProfileLink(pid), false),
-            Self::menu_row_btn(del_label, "Del", Message::DeleteProfile(pid), true),
+            self.menu_row_btn("Show / Export QR Code", "", Message::ShowProfileQr(pid), false),
+            self.menu_row_btn("Copy Share Link(s)", "Ctrl+C", Message::CopyProfileLink(pid), false),
+            self.menu_row_btn(del_label, "Del", Message::DeleteProfile(pid), true),
         ]
         .spacing(1);
 
@@ -5948,8 +6072,9 @@ impl App {
     }
 
     fn view_group_menu_overlay<'a>(&'a self, group_name: &'a str, pos: Point) -> Element<'a, Message> {
-        let menu_w = 248.0f32;
-        let menu_h = 360.0f32;
+        let menu_scale = self.font_scale().max(1.0);
+        let menu_w = (248.0 * menu_scale).round();
+        let menu_h = (360.0 * menu_scale).round();
         let left = pos
             .x
             .clamp(8.0, (self.window_size.width - menu_w - 12.0).max(8.0));
@@ -5968,27 +6093,27 @@ impl App {
         if let Some((idx, sub)) = sub_entry {
             let has_url = is_http_subscription_url(&sub.url);
             if has_url {
-                items = items.push(Self::menu_row_btn(
+                items = items.push(self.menu_row_btn(
                     "↻ Update Subscription",
                     "Ctrl+U",
                     Message::UpdateSubscription(idx),
                     false,
                 ));
             }
-            items = items.push(Self::menu_row_btn(
+            items = items.push(self.menu_row_btn(
                 "✎ Rename / Edit Group",
                 "",
                 Message::EditGroupFromMenu(idx),
                 false,
             ));
             if has_url {
-                items = items.push(Self::menu_row_btn(
+                items = items.push(self.menu_row_btn(
                     "Show Subscription QR",
                     "",
                     Message::ShowSubscriptionQr(idx),
                     false,
                 ));
-                items = items.push(Self::menu_row_btn(
+                items = items.push(self.menu_row_btn(
                     "Copy Subscription URL",
                     "",
                     Message::CopySubscriptionUrl(idx),
@@ -5999,44 +6124,44 @@ impl App {
         }
 
         items = items
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 "Real-Delay Test Group",
                 "Ctrl+Shift+G",
                 Message::TestGroup(DiagnosticKind::RealDelay),
                 false,
             ))
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 "WebSocket (WS) Test Group",
                 "",
                 Message::TestGroup(DiagnosticKind::Ws),
                 false,
             ))
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 "TCPing Test Group",
                 "",
                 Message::TestGroup(DiagnosticKind::Tcping),
                 false,
             ))
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 "Packet Loss Test Group",
                 "",
                 Message::TestGroup(DiagnosticKind::Loss),
                 false,
             ))
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 "Clear Group Test Results",
                 "Ctrl+Shift+C",
                 Message::ClearGroupTestResults,
                 false,
             ))
             .push(rule::horizontal(1))
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 "+ Add Config / Subscription",
                 "Ctrl+N",
                 Message::ToggleAddDrawer,
                 false,
             ))
-            .push(Self::menu_row_btn(
+            .push(self.menu_row_btn(
                 if group_name == "Default" {
                     "Clear Default Group"
                 } else {
@@ -6102,10 +6227,10 @@ impl App {
         let light = self.is_light();
         column![
             text("Welcome to rcore — Select Your Proxy Core")
-                .size(17)
+                .size(self.fs(17.0))
                 .color(theme::text_primary(light)),
             text("Download the latest binary directly from GitHub Releases, or click Browse... to select a local executable. We recommend pure-Rust rcore.")
-                .size(11.5)
+                .size(self.fs(11.5))
                 .color(theme::text_muted(light)),
             rule::horizontal(1),
             scrollable(self.view_core_cards())
@@ -6118,7 +6243,7 @@ impl App {
                         "Continue with {} →",
                         self.state.settings.core.short_label()
                     ))
-                    .size(12.5),
+                    .size(self.fs(12.5)),
                 )
                 .padding([8, 18])
                 .style(|t, s| theme::action_pill(t, s, true))
@@ -6158,14 +6283,14 @@ impl App {
                 .qr_modal_error
                 .as_deref()
                 .unwrap_or("Unable to generate QR code for this entry.");
-            container(text(err).size(12).color(theme::danger(light)))
+            container(text(err).size(self.fs(12.0)).color(theme::danger(light)))
                 .padding(20)
                 .center_x(Length::Fill)
                 .into()
         };
 
         let mut footer = row![
-            button(text("Copy Share Link").size(11.5))
+            button(text("Copy Share Link").size(self.fs(11.5)))
                 .padding([6, 12])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::CopyQrPayload),
@@ -6176,14 +6301,14 @@ impl App {
 
         if self.qr_modal_matrix.is_some() {
             footer = footer.push(
-                button(text("Export PNG...").size(11.5))
+                button(text("Export PNG...").size(self.fs(11.5)))
                     .padding([6, 14])
                     .style(|t, s| theme::action_pill(t, s, true))
                     .on_press(Message::ExportQrPng),
             );
         }
         footer = footer.push(
-            button(text("Close").size(11.5))
+            button(text("Close").size(self.fs(11.5)))
                 .padding([6, 14])
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::CloseModal),
@@ -6192,10 +6317,10 @@ impl App {
         column![
             row![
                 text(format!("QR Code — {}", self.qr_modal_title))
-                    .size(15.5)
+                    .size(self.fs(15.5))
                     .color(theme::text_primary(light)),
                 space::horizontal(),
-                button(text("×").size(14))
+                button(text("×").size(self.fs(14.0)))
                     .padding([2, 8])
                     .style(|t, s| theme::action_pill(t, s, false))
                     .on_press(Message::CloseModal),
@@ -6204,7 +6329,7 @@ impl App {
             rule::horizontal(1),
             body,
             text(truncate_middle(&self.qr_modal_payload, 86))
-                .size(11)
+                .size(self.fs(11.0))
                 .color(theme::text_muted(light)),
             footer,
         ]

@@ -316,6 +316,7 @@ pub fn pill_switch<'a, Message: 'a>(enabled: bool, is_light: bool) -> Element<'a
 struct ConnectionRingCanvas {
     connected: bool,
     is_light: bool,
+    font_scale: f32,
 }
 
 impl<Message> Program<Message> for ConnectionRingCanvas {
@@ -472,12 +473,13 @@ impl<Message> Program<Message> for ConnectionRingCanvas {
 
         // Action label below glyph inside center disc
         let label = if self.connected { "Disconnect" } else { "Connect" };
-        let approx_w = (label.len() as f32) * 6.5;
+        let label_scale = self.font_scale.clamp(0.85, 1.25);
+        let approx_w = (label.len() as f32) * 6.5 * label_scale;
         frame.fill_text(canvas::Text {
             content: label.to_string(),
             position: Point::new(cx - approx_w * 0.5, cy + 8.5),
             color: theme::text_primary(self.is_light),
-            size: Pixels(12.5),
+            size: Pixels(12.5 * label_scale),
             ..canvas::Text::default()
         });
 
@@ -485,10 +487,15 @@ impl<Message> Program<Message> for ConnectionRingCanvas {
     }
 }
 
-pub fn connection_ring<'a, Message: 'a>(connected: bool, is_light: bool) -> Element<'a, Message> {
+pub fn connection_ring<'a, Message: 'a>(
+    connected: bool,
+    is_light: bool,
+    font_scale: f32,
+) -> Element<'a, Message> {
     iced::widget::canvas(ConnectionRingCanvas {
         connected,
         is_light,
+        font_scale,
     })
     .width(Length::Fixed(208.0))
     .height(Length::Fixed(208.0))
