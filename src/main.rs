@@ -28,7 +28,7 @@ use probes::{icmp, real_delay, tcping, websocket, Stats};
 #[command(
     name = "rcore",
     version,
-    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, SlipNet DNSTT/NoizDNS/Slipstream DNS tunnels, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
+    about = "Pure-Rust proxy core (VLESS+REALITY+Vision, VMess, Trojan, Shadowsocks AEAD/2022, WireGuard, Hysteria2, DNC, SlipNet DNSTT/NoizDNS/Slipstream DNS tunnels, WS/gRPC/HTTPUpgrade, SOCKS5, HTTP, Mixed, Linux/Windows TUN, sing-box JSON, .srs rule-sets, subscriptions) and diagnostics",
     after_help = "\
 Examples:
   # Run SOCKS5 (:1080) + HTTP (:8080), Mixed port, or full system TUN

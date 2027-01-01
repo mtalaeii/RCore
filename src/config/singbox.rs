@@ -483,6 +483,27 @@ const ALLOWED_SLIPSTREAM_OUTBOUND_KEYS: &[&str] = &[
     "bind_interface",
 ];
 
+const ALLOWED_DNC_OUTBOUND_KEYS: &[&str] = &[
+    "type",
+    "tag",
+    "domains",
+    "domain",
+    "server",
+    "pubkey",
+    "public_key",
+    "resolvers",
+    "resolver",
+    "direct",
+    "tcp_resolver",
+    "tcp-resolver",
+    "psk",
+    "carrier",
+    "stealth",
+    "full_tag",
+    "full-tag",
+    "bind_interface",
+];
+
 const ALLOWED_TOR_OUTBOUND_KEYS: &[&str] = &[
     "type",
     "tag",
@@ -1656,6 +1677,82 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     password,
                 });
             }
+            "dnc" => {
+                reject_unknown_keys(
+                    ob,
+                    ALLOWED_DNC_OUTBOUND_KEYS,
+                    &format!("dnc outbound '{tag}'"),
+                )?;
+                let mut domains = str_or_vec(ob.get("domains"));
+                if domains.is_empty() {
+                    domains = str_or_vec(ob.get("domain"));
+                }
+                if domains.is_empty() {
+                    domains = str_or_vec(ob.get("server"));
+                }
+                if domains.is_empty() {
+                    bail!("dnc outbound '{tag}' missing 'domains' or 'domain'");
+                }
+                let pubkey = ob
+                    .get("pubkey")
+                    .or_else(|| ob.get("public_key"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("dnc outbound '{tag}' missing string 'pubkey'"))?
+                    .to_string();
+                let mut resolvers = str_or_vec(ob.get("resolvers"));
+                if resolvers.is_empty() {
+                    resolvers = str_or_vec(ob.get("resolver"));
+                }
+                let direct = ob
+                    .get("direct")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let tcp_resolver = ob
+                    .get("tcp_resolver")
+                    .or_else(|| ob.get("tcp-resolver"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() {
+                    resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+                }
+                let psk = ob
+                    .get("psk")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let carrier = ob
+                    .get("carrier")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("txt")
+                    .to_string();
+                let stealth = ob
+                    .get("stealth")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let full_tag = ob
+                    .get("full_tag")
+                    .or_else(|| ob.get("full-tag"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                outbounds.push(OutboundConfig::Dnc {
+                    tag,
+                    domains,
+                    pubkey,
+                    resolvers,
+                    direct,
+                    tcp_resolver,
+                    psk,
+                    carrier,
+                    stealth,
+                    full_tag,
+                });
+            }
             "tor" | "snowflake" => {
                 reject_unknown_keys(
                     ob,
@@ -2287,6 +2384,7 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
             | OutboundConfig::Hysteria2 { tag, .. }
             | OutboundConfig::Dnstt { tag, .. }
             | OutboundConfig::Slipstream { tag, .. }
+            | OutboundConfig::Dnc { tag, .. }
             | OutboundConfig::Tor { tag, .. } => Some(tag.as_str()),
             _ => None,
         })
@@ -2695,6 +2793,46 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 }
                 if let Some(p) = password {
                     obj.insert("password".into(), Value::String(p.clone()));
+                }
+                outbounds_out.push(Value::Object(obj));
+            }
+            OutboundConfig::Dnc {
+                tag,
+                domains,
+                pubkey,
+                resolvers,
+                direct,
+                tcp_resolver,
+                psk,
+                carrier,
+                stealth,
+                full_tag,
+            } => {
+                let mut obj = Map::new();
+                obj.insert("type".into(), Value::String("dnc".into()));
+                obj.insert("tag".into(), Value::String(tag.clone()));
+                obj.insert("domains".into(), json!(domains));
+                obj.insert("pubkey".into(), Value::String(pubkey.clone()));
+                if !resolvers.is_empty() {
+                    obj.insert("resolvers".into(), json!(resolvers));
+                }
+                if let Some(d) = direct {
+                    obj.insert("direct".into(), Value::String(d.clone()));
+                }
+                if let Some(t) = tcp_resolver {
+                    obj.insert("tcp_resolver".into(), Value::String(t.clone()));
+                }
+                if let Some(p) = psk {
+                    obj.insert("psk".into(), Value::String(p.clone()));
+                }
+                if !carrier.is_empty() && carrier != "txt" {
+                    obj.insert("carrier".into(), Value::String(carrier.clone()));
+                }
+                if *stealth {
+                    obj.insert("stealth".into(), Value::Bool(true));
+                }
+                if *full_tag {
+                    obj.insert("full_tag".into(), Value::Bool(true));
                 }
                 outbounds_out.push(Value::Object(obj));
             }

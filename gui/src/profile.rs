@@ -1284,6 +1284,72 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
         });
     }
 
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "dnc://") {
+        let (no_frag, frag) = match rest.split_once('#') {
+            Some((a, b)) => (a, Some(percent_decode(b))),
+            None => (rest, None),
+        };
+        let (authority, query_opt) = match no_frag.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (no_frag, None),
+        };
+        let authority = authority.trim().trim_end_matches('/');
+        let host_part = match authority.split_once('@') {
+            Some((_, h)) => h,
+            None => authority,
+        };
+        let mut first_dom = host_part
+            .split(',')
+            .map(|d| {
+                let d = percent_decode(d);
+                let d = d.trim().trim_end_matches('/');
+                d.strip_suffix(":53").unwrap_or(d).trim_matches('.').to_string()
+            })
+            .find(|d| !d.is_empty())
+            .unwrap_or_default();
+        if first_dom.is_empty() {
+            if let Some(q) = query_opt {
+                for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                    if k.eq_ignore_ascii_case("domains") || k.eq_ignore_ascii_case("domain") {
+                        if let Some(d) = v
+                            .split(',')
+                            .map(|x| x.trim().trim_matches('.'))
+                            .find(|x| !x.is_empty())
+                        {
+                            first_dom = d.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if first_dom.is_empty() {
+            bail!("dnc:// URI missing delegated domain");
+        }
+        // Validate full link via outbound conversion so malformed keys fail early
+        let _ = dnc_link_to_outbound(trimmed)?;
+        let name = frag
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| first_dom.clone());
+        return Ok(Profile {
+            id,
+            name,
+            group: group.into(),
+            protocol: "DNC".into(),
+            address: first_dom,
+            port: 53,
+            raw: trimmed.to_string(),
+            latency_ms: None,
+            test_result: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            exit_ip: None,
+            exit_location: None,
+            unlocks: Vec::new(),
+            speed_mbps: None,
+        });
+    }
+
     if trimmed.starts_with("dnst://") {
         let u = Url::parse(trimmed).context("invalid dnst:// URI")?;
         let dom = u
@@ -1346,7 +1412,7 @@ pub fn parse_profile_input(raw: &str, group: &str, id: u64) -> Result<Profile> {
     } else if trimmed.starts_with("slipstream://") {
         ("Slipstream", trimmed.to_string(), 53u16)
     } else {
-        bail!("unsupported link format (supported: vless://, vmess://, trojan://, ss://, wg://, hy2://, dnstt://, noizdns://, slipstream://, dnst://, slipnet://, or sing-box JSON)");
+        bail!("unsupported link format (supported: vless://, vmess://, trojan://, ss://, wg://, hy2://, dnstt://, noizdns://, slipstream://, dnc://, dnst://, slipnet://, or sing-box JSON)");
     };
 
     let u = Url::parse(&norm_url).with_context(|| format!("invalid {proto_label} URI"))?;
@@ -1413,9 +1479,15 @@ fn extract_first_outbound_meta(v: &Value) -> Option<(String, String, u16, String
             .get("server")
             .or_else(|| ob.get("domain"))
             .and_then(|x| x.as_str())
+            .or_else(|| {
+                ob.get("domains")
+                    .and_then(|x| x.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+            })
             .unwrap_or("custom")
             .to_string();
-        let default_port = if matches!(ty, "dnstt" | "noizdns" | "vaydns" | "slipstream") {
+        let default_port = if matches!(ty, "dnstt" | "noizdns" | "vaydns" | "slipstream" | "dnc") {
             53
         } else if matches!(ty, "tor" | "snowflake") {
             443
@@ -1448,6 +1520,12 @@ pub fn parse_bulk_profiles(text: &str, group: &str, next_id: &mut u64) -> Vec<Pr
                         .get("server")
                         .or_else(|| ob.get("domain"))
                         .and_then(|x| x.as_str())
+                        .or_else(|| {
+                            ob.get("domains")
+                                .and_then(|x| x.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|x| x.as_str())
+                        })
                         .or_else(|| {
                             ob.get("peers")
                                 .and_then(|p| p.as_array())
@@ -1569,6 +1647,7 @@ fn looks_like_share_link_token(s: &str) -> bool {
         || s.starts_with("dnstt://")
         || s.starts_with("noizdns://")
         || s.starts_with("slipstream://")
+        || strip_prefix_ascii_ci(s, "dnc://").is_some()
         || s.starts_with("dnst://")
         || strip_prefix_ascii_ci(s, "slipnet://").is_some()
 }
@@ -1852,6 +1931,10 @@ pub fn share_link_to_singbox_outbound(raw: &str) -> Result<Value> {
         return Ok(Value::Object(obj));
     }
 
+    if strip_prefix_ascii_ci(t, "dnc://").is_some() {
+        return dnc_link_to_outbound(t);
+    }
+
     if t.starts_with("dnstt://")
         || t.starts_with("noizdns://")
         || t.starts_with("slipstream://")
@@ -1862,6 +1945,137 @@ pub fn share_link_to_singbox_outbound(raw: &str) -> Result<Value> {
     }
 
     bail!("unsupported share link for sing-box/rcore config generation")
+}
+
+fn dnc_link_to_outbound(raw: &str) -> Result<Value> {
+    let rest = strip_prefix_ascii_ci(raw.trim(), "dnc://")
+        .ok_or_else(|| anyhow!("expected dnc:// link"))?;
+    let no_frag = rest.split_once('#').map(|(a, _)| a).unwrap_or(rest);
+    let (authority, query_opt) = match no_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (no_frag, None),
+    };
+    let authority = authority.trim().trim_end_matches('/');
+    let (userinfo_pk, host_part) = match authority.split_once('@') {
+        Some((u, h)) => (percent_decode(u).trim().to_string(), h),
+        None => (String::new(), authority),
+    };
+
+    let mut params: HashMap<String, String> = HashMap::new();
+    if let Some(q) = query_opt {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            params.insert(k.to_ascii_lowercase(), v.into_owned());
+        }
+    }
+    let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+    let get_bool = |keys: &[&str]| -> bool {
+        keys.iter().any(|k| {
+            matches!(
+                params.get(*k).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                Some("1" | "true" | "yes" | "on")
+            )
+        })
+    };
+
+    let mut domains: Vec<String> = host_part
+        .split(',')
+        .map(|d| {
+            let d = percent_decode(d);
+            let d = d.trim().trim_end_matches('/');
+            d.strip_suffix(":53").unwrap_or(d).trim_matches('.').to_string()
+        })
+        .filter(|d| !d.is_empty())
+        .collect();
+    for extra in [get("domains"), get("domain")] {
+        for d in extra.split(',') {
+            let clean = d.trim().trim_matches('.').to_string();
+            if !clean.is_empty() && !domains.contains(&clean) {
+                domains.push(clean);
+            }
+        }
+    }
+    if domains.is_empty() {
+        bail!("dnc:// link missing delegated domain(s)");
+    }
+
+    let pubkey = if !userinfo_pk.is_empty() {
+        userinfo_pk
+    } else {
+        let p1 = get("pubkey");
+        if !p1.is_empty() {
+            p1
+        } else {
+            let p2 = get("pk");
+            if !p2.is_empty() { p2 } else { get("public_key") }
+        }
+    };
+    if pubkey.len() != 64 || !pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("DNC Server Public Key must be 64 hex characters (32 bytes)");
+    }
+
+    let psk = get("psk").trim().to_string();
+    if !psk.is_empty() && (psk.len() != 64 || !psk.bytes().all(|b| b.is_ascii_hexdigit())) {
+        bail!("DNC PSK must be 64 hex characters (32 bytes)");
+    }
+
+    let direct = get("direct").trim().to_string();
+    let tcp_resolver = {
+        let t1 = get("tcp_resolver");
+        let t2 = if !t1.is_empty() { t1 } else { get("tcp-resolver") };
+        let t3 = if !t2.is_empty() { t2 } else { get("tcp") };
+        t3.trim().to_string()
+    };
+    let res_raw = {
+        let r = get("resolvers");
+        if !r.is_empty() { r } else { get("resolver") }
+    };
+    let mut resolvers: Vec<String> = res_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if resolvers.is_empty() && direct.is_empty() && tcp_resolver.is_empty() {
+        resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+    }
+
+    let carrier = match get("carrier").trim().to_ascii_lowercase().as_str() {
+        "" | "txt" | "txt-bin" | "txt_bin" => "txt",
+        "txt-ascii" | "txt_ascii" | "ascii" => "txt-ascii",
+        "aaaa" => "aaaa",
+        "a" => "a",
+        other => bail!("unsupported DNC carrier '{other}' (expected txt, txt-ascii, aaaa, or a)"),
+    };
+    let stealth = get_bool(&["stealth"]);
+    let full_tag = get_bool(&["full_tag", "full-tag", "fulltag"]);
+
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("dnc"));
+    obj.insert("tag".into(), json!("proxy"));
+    obj.insert("domains".into(), json!(domains));
+    obj.insert("pubkey".into(), json!(pubkey));
+    if !resolvers.is_empty() {
+        obj.insert("resolvers".into(), json!(resolvers));
+    }
+    if !direct.is_empty() {
+        obj.insert("direct".into(), json!(direct));
+    }
+    if !tcp_resolver.is_empty() {
+        obj.insert("tcp_resolver".into(), json!(tcp_resolver));
+    }
+    if !psk.is_empty() {
+        obj.insert("psk".into(), json!(psk));
+    }
+    if carrier != "txt" {
+        obj.insert("carrier".into(), json!(carrier));
+    }
+    if stealth {
+        obj.insert("stealth".into(), json!(true));
+    }
+    if full_tag {
+        obj.insert("full_tag".into(), json!(true));
+    }
+    Ok(Value::Object(obj))
 }
 
 fn dns_tunnel_link_to_outbound(raw: &str) -> Result<Value> {
@@ -2801,6 +3015,36 @@ mod tests {
         assert_eq!(p3.address, "b2.example.com");
         let cfg3 = generate_runtime_config(&p3, &GuiSettings::default()).unwrap();
         assert!(cfg3.contains("b2.example.com/p2"));
+
+        // 4. DNC create + edit + runtime config generation roundtrip
+        let mut ed4 = ProfileEditor::new_dnc("DNS");
+        ed4.name = "My DNC".into();
+        ed4.address = "t1.example.com, t2.example.com".into();
+        ed4.public_key = pk.into();
+        ed4.resolvers = "8.8.8.8:53, 1.1.1.1:53".into();
+        ed4.dnc_direct = "198.51.100.10:53".into();
+        ed4.dnc_tcp_resolver = "1.1.1.1:53".into();
+        ed4.dnc_carrier = "aaaa".into();
+        ed4.dnc_stealth = true;
+        ed4.dnc_full_tag = true;
+        let (raw4, proto4, addr4, port4) = ed4.build_raw().unwrap();
+        assert_eq!(proto4, "DNC");
+        assert_eq!(addr4, "t1.example.com");
+        assert_eq!(port4, 53);
+        let p4 = parse_profile_input(&raw4, "DNS", 4).unwrap();
+        assert_eq!(p4.protocol, "DNC");
+        assert_eq!(p4.name, "My DNC");
+        let ed4_back = ProfileEditor::from_profile(&p4);
+        assert_eq!(ed4_back.protocol, EditorProtocol::Dnc);
+        assert_eq!(ed4_back.dnc_carrier, "aaaa");
+        assert!(ed4_back.dnc_stealth);
+        assert!(ed4_back.dnc_full_tag);
+        let cfg4 = generate_runtime_config(&p4, &GuiSettings::default()).unwrap();
+        assert!(cfg4.contains("\"type\": \"dnc\""));
+        assert!(cfg4.contains("\"direct\": \"198.51.100.10:53\""));
+        assert!(cfg4.contains("\"carrier\": \"aaaa\""));
+        assert!(cfg4.contains("\"stealth\": true"));
+        assert!(cfg4.contains("\"full_tag\": true"));
     }
 }
 
@@ -2818,6 +3062,7 @@ pub enum EditorProtocol {
     Hysteria2,
     Dnstt,
     Slipstream,
+    Dnc,
     Tor,
     CustomJson,
 }
@@ -2833,6 +3078,7 @@ impl EditorProtocol {
             Self::Hysteria2 => "Hysteria2",
             Self::Dnstt => "DNSTT / NoizDNS / VayDNS",
             Self::Slipstream => "Slipstream (QUIC-DNS)",
+            Self::Dnc => "DNC (DNS-over-DNS)",
             Self::Tor => "Tor / WebTunnel",
             Self::CustomJson => "Custom JSON",
         }
@@ -2879,6 +3125,11 @@ pub struct ProfileEditor {
     pub noiz: bool,
     pub is_vaydns: bool,
     pub backend: String,
+    pub dnc_direct: String,
+    pub dnc_tcp_resolver: String,
+    pub dnc_carrier: String,
+    pub dnc_stealth: bool,
+    pub dnc_full_tag: bool,
     pub tor_bridges: String,
     pub raw_fallback: String,
 }
@@ -2944,6 +3195,62 @@ fn json_str_list(v: &Value, key: &str) -> Vec<String> {
 }
 
 impl ProfileEditor {
+    /// Create a fresh structured editor pre-configured for adding a brand-new `dnc` config
+    /// (`profile_id == 0` indicates creation mode instead of editing an existing profile).
+    pub fn new_dnc(group: &str) -> Self {
+        Self {
+            profile_id: 0,
+            protocol: EditorProtocol::Dnc,
+            name: String::new(),
+            group: if group.trim().is_empty() {
+                "Default".into()
+            } else {
+                group.trim().to_string()
+            },
+            address: String::new(),
+            port: "53".into(),
+            uuid: String::new(),
+            password: String::new(),
+            username: String::new(),
+            flow: String::new(),
+            method: String::new(),
+            alter_id: "0".into(),
+            network: "tcp".into(),
+            host: String::new(),
+            path: String::new(),
+            security: "none".into(),
+            sni: String::new(),
+            alpn: String::new(),
+            fingerprint: String::new(),
+            public_key: String::new(),
+            short_id: String::new(),
+            allow_insecure: false,
+            private_key: String::new(),
+            pre_shared_key: String::new(),
+            local_address: "10.0.0.2/32".into(),
+            reserved: String::new(),
+            mtu: String::new(),
+            keepalive: String::new(),
+            obfs_password: String::new(),
+            up_mbps: String::new(),
+            down_mbps: String::new(),
+            resolvers: "8.8.8.8:53, 1.1.1.1:53".into(),
+            doh: String::new(),
+            dot: String::new(),
+            client_id_size: "8".into(),
+            noiz: false,
+            is_vaydns: false,
+            backend: "socks".into(),
+            dnc_direct: String::new(),
+            dnc_tcp_resolver: String::new(),
+            dnc_carrier: "txt".into(),
+            dnc_stealth: false,
+            dnc_full_tag: false,
+            tor_bridges: String::new(),
+            raw_fallback: String::new(),
+        }
+    }
+
     pub fn from_profile(p: &Profile) -> Self {
         let mut ed = Self {
             profile_id: p.id,
@@ -2984,6 +3291,11 @@ impl ProfileEditor {
             noiz: p.protocol.eq_ignore_ascii_case("NoizDNS"),
             is_vaydns: p.protocol.eq_ignore_ascii_case("VayDNS"),
             backend: "socks".into(),
+            dnc_direct: String::new(),
+            dnc_tcp_resolver: String::new(),
+            dnc_carrier: "txt".into(),
+            dnc_stealth: false,
+            dnc_full_tag: false,
             tor_bridges: String::new(),
             raw_fallback: p.raw.clone(),
         };
@@ -3213,6 +3525,41 @@ impl ProfileEditor {
                 ed.password = json_str_field(&ob, "password");
                 let bk = json_str_field(&ob, "backend");
                 ed.backend = if bk.is_empty() { "socks".into() } else { bk };
+            }
+            "dnc" => {
+                ed.protocol = EditorProtocol::Dnc;
+                let mut doms = json_str_list(&ob, "domains");
+                if doms.is_empty() {
+                    doms = json_str_list(&ob, "domain");
+                }
+                if doms.is_empty() {
+                    doms = json_str_list(&ob, "server");
+                }
+                ed.address = doms.join(", ");
+                ed.port = "53".into();
+                ed.public_key = {
+                    let k = json_str_field(&ob, "pubkey");
+                    if k.is_empty() { json_str_field(&ob, "public_key") } else { k }
+                };
+                let res = {
+                    let r = json_str_list(&ob, "resolvers");
+                    if r.is_empty() { json_str_list(&ob, "resolver") } else { r }
+                };
+                ed.resolvers = res.join(", ");
+                ed.dnc_direct = json_str_field(&ob, "direct");
+                ed.dnc_tcp_resolver = {
+                    let t = json_str_field(&ob, "tcp_resolver");
+                    if t.is_empty() { json_str_field(&ob, "tcp-resolver") } else { t }
+                };
+                ed.pre_shared_key = json_str_field(&ob, "psk");
+                let car = json_str_field(&ob, "carrier");
+                ed.dnc_carrier = if car.is_empty() { "txt".into() } else { car };
+                ed.dnc_stealth = ob.get("stealth").and_then(|x| x.as_bool()).unwrap_or(false);
+                ed.dnc_full_tag = ob
+                    .get("full_tag")
+                    .or_else(|| ob.get("full-tag"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
             }
             "tor" | "snowflake" => {
                 ed.protocol = EditorProtocol::Tor;
@@ -3556,6 +3903,64 @@ impl ProfileEditor {
                 }
                 let raw = format!("slipstream://{domain}?{}{}", q.join("&"), frag);
                 Ok((raw, "Slipstream".into(), domain.to_string(), 53))
+            }
+            EditorProtocol::Dnc => {
+                let domains: Vec<String> = self
+                    .address
+                    .split(',')
+                    .map(|d| d.trim().trim_matches('.').to_string())
+                    .filter(|d| !d.is_empty())
+                    .collect();
+                if domains.is_empty() {
+                    bail!("At least one delegated domain is required (e.g. t.example.com)");
+                }
+                let pk = self.public_key.trim();
+                if pk.len() != 64 || !pk.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!("Server Public Key must be 64 hex characters (32 bytes)");
+                }
+                let psk = self.pre_shared_key.trim();
+                if !psk.is_empty() && (psk.len() != 64 || !psk.bytes().all(|b| b.is_ascii_hexdigit())) {
+                    bail!("PSK must be 64 hex characters (32 bytes) or left empty");
+                }
+                let mut q: Vec<String> = Vec::new();
+                let res_clean: Vec<&str> = self
+                    .resolvers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !res_clean.is_empty() {
+                    q.push(format!("resolver={}", percent_encode_query_val(&res_clean.join(","))));
+                }
+                if !self.dnc_direct.trim().is_empty() {
+                    q.push(format!("direct={}", percent_encode_query_val(self.dnc_direct.trim())));
+                }
+                if !self.dnc_tcp_resolver.trim().is_empty() {
+                    q.push(format!(
+                        "tcp_resolver={}",
+                        percent_encode_query_val(self.dnc_tcp_resolver.trim())
+                    ));
+                }
+                let car = self.dnc_carrier.trim().to_ascii_lowercase();
+                if !car.is_empty() && car != "txt" {
+                    q.push(format!("carrier={}", percent_encode_query_val(&car)));
+                }
+                if !psk.is_empty() {
+                    q.push(format!("psk={psk}"));
+                }
+                if self.dnc_stealth {
+                    q.push("stealth=1".into());
+                }
+                if self.dnc_full_tag {
+                    q.push("full_tag=1".into());
+                }
+                let qs = if q.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", q.join("&"))
+                };
+                let raw = format!("dnc://{}@{}{}{}", pk, domains.join(","), qs, frag);
+                Ok((raw, "DNC".into(), domains[0].clone(), 53))
             }
             EditorProtocol::Tor => {
                 let bridges: Vec<String> = self

@@ -238,12 +238,17 @@ enum EditorField {
     Dot,
     ClientIdSize,
     Backend,
+    DncDirect,
+    DncTcpResolver,
+    DncCarrier,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorBoolField {
     AllowInsecure,
     Noiz,
+    DncStealth,
+    DncFullTag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,6 +418,7 @@ enum Message {
     EncBundleDecrypted(String, Result<String, String>),
     CancelEncBundlePrompt,
     CopyProfileLink(u64),
+    OpenAddDncModal,
     OpenEditProfile(u64),
     EditProfileTab(EditorTab),
     EditProfileField(EditorField, String),
@@ -2066,6 +2072,18 @@ impl App {
                 }
                 Task::none()
             }
+            Message::OpenAddDncModal => {
+                self.context_menu = None;
+                self.group_menu = None;
+                let ed = ProfileEditor::new_dnc(&self.selected_group);
+                self.editor_raw_content = text_editor::Content::with_text("");
+                self.editor_tor_bridges_content = text_editor::Content::with_text("");
+                self.editor_tab = EditorTab::Fields;
+                self.editor_error = None;
+                self.profile_editor = Some(ed);
+                self.active_modal = Some(Modal::EditProfile);
+                Task::none()
+            }
             Message::OpenEditProfile(pid) => {
                 self.context_menu = None;
                 self.group_menu = None;
@@ -2136,6 +2154,9 @@ impl App {
                         EditorField::Dot => ed.dot = val,
                         EditorField::ClientIdSize => ed.client_id_size = val,
                         EditorField::Backend => ed.backend = val,
+                        EditorField::DncDirect => ed.dnc_direct = val,
+                        EditorField::DncTcpResolver => ed.dnc_tcp_resolver = val,
+                        EditorField::DncCarrier => ed.dnc_carrier = val,
                     }
                 }
                 self.editor_error = None;
@@ -2146,6 +2167,8 @@ impl App {
                     match field {
                         EditorBoolField::AllowInsecure => ed.allow_insecure = val,
                         EditorBoolField::Noiz => ed.noiz = val,
+                        EditorBoolField::DncStealth => ed.dnc_stealth = val,
+                        EditorBoolField::DncFullTag => ed.dnc_full_tag = val,
                     }
                 }
                 self.editor_error = None;
@@ -2206,53 +2229,105 @@ impl App {
                 if ed.protocol == EditorProtocol::Tor {
                     ed.tor_bridges = self.editor_tor_bridges_content.text();
                 }
-                let pid = ed.profile_id;
-                let res: anyhow::Result<()> = if self.editor_tab == EditorTab::Raw {
+                let is_new = ed.profile_id == 0;
+                let mut target_pid = ed.profile_id;
+                let grp = if ed.group.trim().is_empty() {
+                    self.selected_group.clone()
+                } else {
+                    ed.group.trim().to_string()
+                };
+
+                let res: anyhow::Result<String> = if self.editor_tab == EditorTab::Raw {
                     let raw_text = self.editor_raw_content.text();
-                    let grp = if ed.group.trim().is_empty() {
-                        self.selected_group.clone()
-                    } else {
-                        ed.group.trim().to_string()
-                    };
-                    match parse_profile_input(&raw_text, &grp, pid) {
-                        Ok(parsed) => {
-                            if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
-                                p.name = if ed.name.trim().is_empty() {
-                                    parsed.name
-                                } else {
-                                    ed.name.trim().to_string()
-                                };
-                                p.group = grp;
+                    let alloc_id = if is_new { self.state.next_id } else { target_pid };
+                    match parse_profile_input(&raw_text, &grp, alloc_id) {
+                        Ok(mut parsed) => {
+                            if !ed.name.trim().is_empty() {
+                                parsed.name = ed.name.trim().to_string();
+                            }
+                            let saved_name = parsed.name.clone();
+                            if is_new {
+                                self.state.next_id += 1;
+                                target_pid = parsed.id;
+                                self.state.profiles.push(parsed);
+                                self.state.selected_profile_id = Some(target_pid);
+                                self.selected_ids.clear();
+                                self.selected_ids.insert(target_pid);
+                            } else if let Some(p) =
+                                self.state.profiles.iter_mut().find(|x| x.id == target_pid)
+                            {
+                                p.name = parsed.name;
+                                p.group = grp.clone();
                                 p.protocol = parsed.protocol;
                                 p.address = parsed.address;
                                 p.port = parsed.port;
                                 p.raw = parsed.raw;
                             }
-                            Ok(())
+                            Ok(saved_name)
                         }
                         Err(e) => Err(e),
                     }
-                } else if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == pid) {
-                    ed.apply_to_profile(p)
+                } else if is_new {
+                    match ed.build_raw() {
+                        Ok((raw, proto, addr, port)) => {
+                            let new_id = self.state.next_id;
+                            self.state.next_id += 1;
+                            let saved_name = if ed.name.trim().is_empty() {
+                                format!("{addr}:{port}")
+                            } else {
+                                ed.name.trim().to_string()
+                            };
+                            let prof = Profile {
+                                id: new_id,
+                                name: saved_name.clone(),
+                                group: grp.clone(),
+                                protocol: proto,
+                                address: addr,
+                                port,
+                                raw,
+                                latency_ms: None,
+                                test_result: None,
+                                tx_bytes: 0,
+                                rx_bytes: 0,
+                                exit_ip: None,
+                                exit_location: None,
+                                unlocks: Vec::new(),
+                                speed_mbps: None,
+                            };
+                            target_pid = new_id;
+                            self.state.profiles.push(prof);
+                            self.state.selected_profile_id = Some(new_id);
+                            self.selected_ids.clear();
+                            self.selected_ids.insert(new_id);
+                            Ok(saved_name)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else if let Some(p) = self.state.profiles.iter_mut().find(|x| x.id == target_pid) {
+                    ed.apply_to_profile(p).map(|()| p.name.clone())
                 } else {
                     Err(anyhow::anyhow!("profile no longer exists"))
                 };
 
                 match res {
-                    Ok(()) => {
-                        let new_group = ed.group.trim().to_string();
-                        if !new_group.is_empty() {
-                            self.selected_group = new_group;
+                    Ok(saved_name) => {
+                        if !grp.is_empty() {
+                            self.selected_group = grp;
                         }
                         self.profile_editor = None;
                         self.editor_error = None;
                         self.active_modal = None;
-                        self.status_note = format!("Saved profile '{}'", ed.name.trim());
+                        self.active_section = NavSection::Profiles;
+                        self.status_note = if is_new {
+                            format!("Added DNC profile '{saved_name}'")
+                        } else {
+                            format!("Saved profile '{saved_name}'")
+                        };
                         self.runtime
                             .push_log(LogLevelTag::Info, format!("[gui] {}", self.status_note));
                         self.save_state();
                         if reconnect {
-                            return self.update(Message::ConnectProfile(pid));
+                            return self.update(Message::ConnectProfile(target_pid));
                         }
                     }
                     Err(e) => {
@@ -4316,6 +4391,10 @@ impl App {
                 .padding([6, 12])
                 .style(move |t, s| theme::action_pill(t, s, !show_add))
                 .on_press(Message::ToggleAddDrawer),
+            button(text("+ Add DNC").size(self.fs(11.5)))
+                .padding([6, 10])
+                .style(|t, s| theme::action_pill(t, s, false))
+                .on_press(Message::OpenAddDncModal),
             button(text("Paste").size(self.fs(11.5)))
                 .padding([6, 10])
                 .style(|t, s| theme::action_pill(t, s, false))
@@ -6681,17 +6760,29 @@ impl App {
         let Some(ref ed) = self.profile_editor else {
             return text("No profile open for editing").into();
         };
+        let is_new = ed.profile_id == 0;
         let is_running_this =
-            self.runtime.is_running() && self.running_profile_id == Some(ed.profile_id);
+            !is_new && self.runtime.is_running() && self.running_profile_id == Some(ed.profile_id);
         let is_fields_tab = self.editor_tab == EditorTab::Fields;
         let is_raw_tab = self.editor_tab == EditorTab::Raw;
 
+        let header_title = if is_new {
+            format!("+ New Config — {}", ed.protocol.label())
+        } else {
+            format!("✎ Edit Config — {}", ed.protocol.label())
+        };
+        let header_sub = if is_new {
+            "Enter your DNC server parameters below (saved as a shareable dnc:// config)."
+        } else {
+            "Modify any protocol field below or switch to Raw Link / sing-box JSON."
+        };
+
         let header = row![
             column![
-                text(format!("✎ Edit Config — {}", ed.protocol.label()))
+                text(header_title)
                     .size(self.fs(15.5))
                     .color(theme::text_primary(light)),
-                text("Modify any protocol field below or switch to Raw Link / sing-box JSON.")
+                text(header_sub)
                     .size(self.fs(10.5))
                     .color(theme::text_muted(light)),
             ]
@@ -7198,6 +7289,99 @@ impl App {
                             .spacing(10),
                         );
                 }
+                EditorProtocol::Dnc => {
+                    let car_opts = vec!["txt", "txt-ascii", "aaaa", "a"];
+                    let cur_car = car_opts
+                        .iter()
+                        .copied()
+                        .find(|x| x.eq_ignore_ascii_case(&ed.dnc_carrier))
+                        .unwrap_or("txt");
+                    form = form
+                        .push(self.editor_field_box(
+                            "Delegated Domain(s) (-d, comma-separated)",
+                            "t.example.com (or t1.example.com, t2.example.com)",
+                            &ed.address,
+                            EditorField::Address,
+                        ))
+                        .push(self.editor_field_box(
+                            "Server Public Key (-p, 64 hex chars)",
+                            "0123456789abcdef...",
+                            &ed.public_key,
+                            EditorField::PublicKey,
+                        ))
+                        .push(self.editor_field_box(
+                            "Recursive UDP Resolvers (-r, comma-separated)",
+                            "8.8.8.8:53, 1.1.1.1:53",
+                            &ed.resolvers,
+                            EditorField::Resolvers,
+                        ))
+                        .push(
+                            row![
+                                self.editor_field_box(
+                                    "Direct UDP Server (--direct, optional, Base62)",
+                                    "203.0.113.10:53",
+                                    &ed.dnc_direct,
+                                    EditorField::DncDirect,
+                                ),
+                                self.editor_field_box(
+                                    "TCP/53 Resolver (--tcp-resolver, optional)",
+                                    "1.1.1.1:53",
+                                    &ed.dnc_tcp_resolver,
+                                    EditorField::DncTcpResolver,
+                                ),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box(
+                            "Pre-Shared Key (--psk, optional 64 hex chars)",
+                            "Leave empty if server has no PSK",
+                            &ed.pre_shared_key,
+                            EditorField::PreSharedKey,
+                        ))
+                        .push(
+                            row![
+                                column![
+                                    text("Downstream Carrier (--carrier)")
+                                        .size(self.fs(10.5))
+                                        .color(theme::text_muted(light)),
+                                    pick_list(car_opts, Some(cur_car), |s| {
+                                        Message::EditProfileField(
+                                            EditorField::DncCarrier,
+                                            s.to_string(),
+                                        )
+                                    })
+                                    .text_size(self.fs(11.5))
+                                    .padding([5, 9])
+                                    .width(Length::Fill),
+                                ]
+                                .spacing(3)
+                                .width(Length::Fixed(160.0)),
+                                container(
+                                    checkbox(ed.dnc_stealth)
+                                        .label("Stealth Labels (--stealth)")
+                                        .on_toggle(|v| {
+                                            Message::EditProfileBool(EditorBoolField::DncStealth, v)
+                                        })
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fill),
+                                container(
+                                    checkbox(ed.dnc_full_tag)
+                                        .label("Full 16B Tag (--full-tag)")
+                                        .on_toggle(|v| {
+                                            Message::EditProfileBool(EditorBoolField::DncFullTag, v)
+                                        })
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fill),
+                            ]
+                            .spacing(10),
+                        );
+                }
                 EditorProtocol::Tor => {
                     form = form
                         .push(
@@ -7241,12 +7425,14 @@ impl App {
                 .style(|t, s| theme::action_pill(t, s, false))
                 .on_press(Message::CloseModal),
             space::horizontal(),
-            button(text("Save").size(self.fs(11.5)))
+            button(text(if is_new { "Add Profile" } else { "Save" }).size(self.fs(11.5)))
                 .padding([6, 16])
                 .style(move |t, s| theme::action_pill(t, s, !is_running_this))
                 .on_press(Message::SaveEditProfile(false)),
             button(
-                text(if is_running_this {
+                text(if is_new {
+                    "Add & Connect"
+                } else if is_running_this {
                     "Save & Reconnect"
                 } else {
                     "Save & Connect"

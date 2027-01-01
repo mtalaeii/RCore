@@ -6,6 +6,7 @@
 //! - SOCKS5 client handshake inside tunneled streams (RFC 1928 + RFC 1929 auth)
 //! - Built-in parallel DNS Resolver Scanner (`scan_resolvers`) for finding working TXT resolvers during outages
 
+pub mod dnc;
 pub mod dnstt;
 pub mod kcp;
 pub mod noise_nk;
@@ -27,6 +28,7 @@ use crate::common::{bind_udp, dial_tcp, BoxStream, TargetAddr};
 use crate::transport::tls::wrap_tls;
 use crate::{log_debug, log_info};
 
+pub use dnc::DncOutbound;
 pub use dnstt::DnsttOutbound;
 pub use slipstream::SlipstreamOutbound;
 

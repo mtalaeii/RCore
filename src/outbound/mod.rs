@@ -269,6 +269,36 @@ pub async fn build_one(
             )?;
             Ok(Arc::new(ob))
         }
+        OutboundConfig::Dnc {
+            tag,
+            domains,
+            pubkey,
+            resolvers,
+            direct,
+            tcp_resolver,
+            psk,
+            carrier,
+            stealth,
+            full_tag,
+        } => {
+            let ob = dnstunnel::DncOutbound::new(
+                tag.clone(),
+                domains.clone(),
+                pubkey,
+                resolvers,
+                direct.as_deref(),
+                tcp_resolver.as_deref(),
+                psk.as_deref(),
+                carrier,
+                *stealth,
+                *full_tag,
+                bind_iface,
+                bypass_ips,
+            )
+            .await
+            .with_context(|| format!("dnc outbound '{tag}'"))?;
+            Ok(Arc::new(ob))
+        }
         OutboundConfig::Tor { tag, bridges } => {
             let ob = tor::TorOutbound::new(tag.clone(), bridges, bind_iface, bypass_ips)
                 .await

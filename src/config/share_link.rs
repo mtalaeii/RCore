@@ -1733,6 +1733,185 @@ fn parse_slipnet_link(link: &str) -> Result<ProxyLink> {
 }
 
 #[derive(Debug, Clone)]
+pub struct DncConfig {
+    pub name: String,
+    pub domains: Vec<String>,
+    pub pubkey: String,
+    pub resolvers: Vec<String>,
+    pub direct: Option<String>,
+    pub tcp_resolver: Option<String>,
+    pub psk: Option<String>,
+    pub carrier: String,
+    pub stealth: bool,
+    pub full_tag: bool,
+}
+
+impl DncConfig {
+    pub fn parse(link: &str) -> Result<Self> {
+        let rest = strip_prefix_ascii_ci(link.trim(), "dnc://")
+            .ok_or_else(|| anyhow!("DNC link must start with dnc://"))?;
+
+        let (without_frag, frag) = match rest.split_once('#') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
+        let name = frag.map(percent_decode_str).unwrap_or_default();
+
+        let (authority, query_opt) = match without_frag.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (without_frag, None),
+        };
+        let authority = authority.trim().trim_end_matches('/');
+
+        let (userinfo_pk, host_part) = match authority.split_once('@') {
+            Some((u, h)) => (percent_decode_str(u).trim().to_string(), h),
+            None => (String::new(), authority),
+        };
+
+        let mut params: HashMap<String, String> = HashMap::new();
+        if let Some(q) = query_opt {
+            for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                params.insert(k.to_ascii_lowercase(), v.into_owned());
+            }
+        }
+        let get = |k: &str| params.get(k).cloned().unwrap_or_default();
+        let get_bool = |keys: &[&str]| -> bool {
+            keys.iter().any(|k| {
+                matches!(
+                    params.get(*k).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                    Some("1" | "true" | "yes" | "on")
+                )
+            })
+        };
+
+        let mut domains: Vec<String> = host_part
+            .split(',')
+            .map(|d| {
+                let d = percent_decode_str(d);
+                let d = d.trim().trim_end_matches('/');
+                let d = d.strip_suffix(":53").unwrap_or(d);
+                d.trim_matches('.').to_string()
+            })
+            .filter(|d| !d.is_empty())
+            .collect();
+        for extra in [get("domains"), get("domain")] {
+            for d in extra.split(',') {
+                let clean = d.trim().trim_matches('.').to_string();
+                if !clean.is_empty() && !domains.contains(&clean) {
+                    domains.push(clean);
+                }
+            }
+        }
+        if domains.is_empty() {
+            bail!("dnc:// link missing delegated domain(s)");
+        }
+
+        let pubkey = if !userinfo_pk.is_empty() {
+            userinfo_pk
+        } else {
+            let p1 = get("pubkey");
+            if !p1.is_empty() {
+                p1
+            } else {
+                let p2 = get("pk");
+                if !p2.is_empty() { p2 } else { get("public_key") }
+            }
+        };
+        let _ = crate::outbound::dnstunnel::dnc::crypto::parse_hex_key32(
+            &pubkey,
+            "DNC server public key",
+        )?;
+
+        let psk = {
+            let p = get("psk").trim().to_string();
+            if p.is_empty() {
+                None
+            } else {
+                let _ = crate::outbound::dnstunnel::dnc::crypto::parse_hex_key32(&p, "DNC PSK")?;
+                Some(p)
+            }
+        };
+
+        let direct = {
+            let d = get("direct").trim().to_string();
+            (!d.is_empty()).then_some(d)
+        };
+        let tcp_resolver = {
+            let t1 = get("tcp_resolver");
+            let t2 = if !t1.is_empty() { t1 } else { get("tcp-resolver") };
+            let t3 = if !t2.is_empty() { t2 } else { get("tcp") };
+            let t = t3.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        };
+
+        let res_raw = {
+            let r = get("resolvers");
+            if !r.is_empty() { r } else { get("resolver") }
+        };
+        let mut resolvers: Vec<String> = res_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() {
+            resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
+        }
+
+        let carrier_raw = get("carrier");
+        let carrier = crate::outbound::dnstunnel::dnc::dns::DncCarrier::parse(&carrier_raw)?
+            .as_str()
+            .to_string();
+        let stealth = get_bool(&["stealth"]);
+        let full_tag = get_bool(&["full_tag", "full-tag", "fulltag"]);
+
+        let final_name = if name.is_empty() {
+            domains[0].clone()
+        } else {
+            name
+        };
+
+        Ok(Self {
+            name: final_name,
+            domains,
+            pubkey,
+            resolvers,
+            direct,
+            tcp_resolver,
+            psk,
+            carrier,
+            stealth,
+            full_tag,
+        })
+    }
+
+    pub fn print_info(&self) {
+        let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+        println!("== Config ==");
+        println!("  Name        : {}", dash(&self.name));
+        println!("  Protocol    : dnc (Elligator-2 X25519 + RLNC DNS Tunnel)");
+        println!("  Domain(s)   : {}", self.domains.join(", "));
+        println!("  PubKey      : {}", self.pubkey);
+        if !self.resolvers.is_empty() {
+            println!("  Resolvers   : {}", self.resolvers.join(", "));
+        }
+        if let Some(ref d) = self.direct {
+            println!("  Direct UDP  : {d} (Base62)");
+        }
+        if let Some(ref t) = self.tcp_resolver {
+            println!("  TCP/53 Res  : {t}");
+        }
+        println!("  Carrier     : {}", self.carrier);
+        println!(
+            "  Options     : stealth={} full_tag={} psk={}",
+            self.stealth,
+            self.full_tag,
+            if self.psk.is_some() { "configured" } else { "none" }
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ProxyLink {
     Vmess(VmessConfig),
     Vless(VlessConfig),
@@ -1742,6 +1921,7 @@ pub enum ProxyLink {
     Hysteria2(Hysteria2Config),
     Dnstt(DnsttConfig),
     Slipstream(SlipstreamConfig),
+    Dnc(DncConfig),
     Tor(TorConfig),
 }
 
@@ -1764,6 +1944,8 @@ impl ProxyLink {
             Ok(Self::Dnstt(DnsttConfig::parse(trimmed)?))
         } else if trimmed.starts_with("slipstream://") {
             Ok(Self::Slipstream(SlipstreamConfig::parse(trimmed)?))
+        } else if strip_prefix_ascii_ci(trimmed, "dnc://").is_some() {
+            Ok(Self::Dnc(DncConfig::parse(trimmed)?))
         } else if trimmed.starts_with("dnst://") {
             parse_dnst_spec_link(trimmed)
         } else if strip_prefix_ascii_ci(trimmed, "slipnet://").is_some() {
@@ -1777,7 +1959,7 @@ impl ProxyLink {
                 "slipnet-bundle-enc:// requires a password (pass --slipnet-password or paste into rcore-gui to enter the bundle password)"
             )
         } else {
-            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, hy2://, dnstt://, noizdns://, slipstream://, dnst://, or slipnet://)")
+            bail!("unsupported share link (expected vmess://, vless://, trojan://, ss://, wireguard://, hy2://, dnstt://, noizdns://, slipstream://, dnc://, dnst://, or slipnet://)")
         }
     }
 
@@ -1794,6 +1976,7 @@ impl ProxyLink {
             || t.starts_with("dnstt://")
             || t.starts_with("noizdns://")
             || t.starts_with("slipstream://")
+            || strip_prefix_ascii_ci(t, "dnc://").is_some()
             || t.starts_with("dnst://")
             || strip_prefix_ascii_ci(t, "slipnet://").is_some()
             || is_slipnet_enc(t)
@@ -1809,6 +1992,7 @@ impl ProxyLink {
             Self::Hysteria2(c) => &c.name,
             Self::Dnstt(c) => &c.name,
             Self::Slipstream(c) => &c.name,
+            Self::Dnc(c) => &c.name,
             Self::Tor(c) => &c.name,
         }
     }
@@ -1823,6 +2007,7 @@ impl ProxyLink {
             Self::Hysteria2(c) => &c.address,
             Self::Dnstt(c) => &c.domain,
             Self::Slipstream(c) => &c.domain,
+            Self::Dnc(c) => c.domains.first().map(String::as_str).unwrap_or(""),
             Self::Tor(_) => "tor",
         }
     }
@@ -1835,7 +2020,7 @@ impl ProxyLink {
             Self::Shadowsocks(c) => c.port,
             Self::WireGuard(c) => c.port,
             Self::Hysteria2(c) => c.port,
-            Self::Dnstt(_) | Self::Slipstream(_) => 53,
+            Self::Dnstt(_) | Self::Slipstream(_) | Self::Dnc(_) => 53,
             Self::Tor(_) => 443,
         }
     }
@@ -1850,6 +2035,7 @@ impl ProxyLink {
             Self::Hysteria2(c) => c.print_info(),
             Self::Dnstt(c) => c.print_info(),
             Self::Slipstream(c) => c.print_info(),
+            Self::Dnc(c) => c.print_info(),
             Self::Tor(c) => c.print_info(),
         }
     }
@@ -1974,6 +2160,18 @@ impl ProxyLink {
                 backend: c.backend.clone(),
                 username: c.username.clone(),
                 password: c.password.clone(),
+            }),
+            Self::Dnc(c) => Ok(OutboundConfig::Dnc {
+                tag: tag.into(),
+                domains: c.domains.clone(),
+                pubkey: c.pubkey.clone(),
+                resolvers: c.resolvers.clone(),
+                direct: c.direct.clone(),
+                tcp_resolver: c.tcp_resolver.clone(),
+                psk: c.psk.clone(),
+                carrier: c.carrier.clone(),
+                stealth: c.stealth,
+                full_tag: c.full_tag,
             }),
             Self::Tor(c) => Ok(OutboundConfig::Tor {
                 tag: tag.into(),
@@ -2296,6 +2494,29 @@ impl ProxyLink {
                 username: username.clone(),
                 password: password.clone(),
             }))),
+            OutboundConfig::Dnc {
+                tag,
+                domains,
+                pubkey,
+                resolvers,
+                direct,
+                tcp_resolver,
+                psk,
+                carrier,
+                stealth,
+                full_tag,
+            } => Ok(Some(Self::Dnc(DncConfig {
+                name: tag.clone(),
+                domains: domains.clone(),
+                pubkey: pubkey.clone(),
+                resolvers: resolvers.clone(),
+                direct: direct.clone(),
+                tcp_resolver: tcp_resolver.clone(),
+                psk: psk.clone(),
+                carrier: carrier.clone(),
+                stealth: *stealth,
+                full_tag: *full_tag,
+            }))),
             OutboundConfig::Tor { tag, bridges } => Ok(Some(Self::Tor(TorConfig {
                 name: tag.clone(),
                 bridges: bridges.clone(),
@@ -2567,5 +2788,25 @@ mod tests {
         let decrypted = decrypt_slipnet_bundle(&bundle_uri, "test-pass").unwrap();
         assert_eq!(decrypted, l9);
         assert!(decrypt_slipnet_bundle(&bundle_uri, "wrong-pass").is_err());
+
+        // 10. dnc:// share link parsing (multi-domain, swarm resolvers, direct, tcp_resolver, psk, stealth, full_tag)
+        let psk = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let dnc_link = format!(
+            "dnc://{pk}@t1.example.com,t2.example.com?resolver=8.8.8.8:53,1.1.1.1:53&direct=198.51.100.10:53&tcp_resolver=1.1.1.1:53&carrier=txt-ascii&psk={psk}&stealth=1&full_tag=1#My%20DNC"
+        );
+        assert!(ProxyLink::is_share_link(&dnc_link));
+        let ProxyLink::Dnc(dnc) = ProxyLink::parse(&dnc_link).unwrap() else {
+            panic!("expected dnc");
+        };
+        assert_eq!(dnc.name, "My DNC");
+        assert_eq!(dnc.domains, vec!["t1.example.com", "t2.example.com"]);
+        assert_eq!(dnc.pubkey, pk);
+        assert_eq!(dnc.resolvers, vec!["8.8.8.8:53", "1.1.1.1:53"]);
+        assert_eq!(dnc.direct.as_deref(), Some("198.51.100.10:53"));
+        assert_eq!(dnc.tcp_resolver.as_deref(), Some("1.1.1.1:53"));
+        assert_eq!(dnc.carrier, "txt-ascii");
+        assert_eq!(dnc.psk.as_deref(), Some(psk));
+        assert!(dnc.stealth);
+        assert!(dnc.full_tag);
     }
 }

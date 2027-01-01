@@ -308,6 +308,24 @@ fn link_summary_parts(link: &ProxyLink) -> (&'static str, String, String, u16, S
                 "dns-txt".into()
             },
         ),
+        ProxyLink::Dnc(c) => (
+            "dnc",
+            c.name.clone(),
+            c.domains.first().cloned().unwrap_or_default(),
+            53,
+            if c.full_tag {
+                "elligator-16b".into()
+            } else {
+                "elligator-8b".into()
+            },
+            if c.direct.is_some() {
+                format!("direct/{}", c.carrier)
+            } else if c.tcp_resolver.is_some() {
+                format!("tcp53/{}", c.carrier)
+            } else {
+                format!("dns/{}", c.carrier)
+            },
+        ),
         ProxyLink::Tor(c) => (
             "tor",
             c.name.clone(),
@@ -403,6 +421,7 @@ impl SubscriptionResult {
                             | OutboundConfig::Hysteria2 { tag, .. }
                             | OutboundConfig::Dnstt { tag, .. }
                             | OutboundConfig::Slipstream { tag, .. }
+                            | OutboundConfig::Dnc { tag, .. }
                             | OutboundConfig::Tor { tag, .. } => Some(tag.clone()),
                             _ => None,
                         })

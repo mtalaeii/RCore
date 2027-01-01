@@ -126,6 +126,7 @@ fn default_wg_mtu() -> u16 { 1408 }
 fn default_wg_keepalive() -> u64 { 25 }
 fn default_dnstt_cid_size() -> usize { 8 }
 fn default_dns_backend() -> String { "socks".into() }
+fn default_dnc_carrier() -> String { "txt".into() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -250,6 +251,25 @@ pub enum OutboundConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<String>,
     },
+    Dnc {
+        tag: String,
+        domains: Vec<String>,
+        pubkey: String,
+        #[serde(default)]
+        resolvers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tcp_resolver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        psk: Option<String>,
+        #[serde(default = "default_dnc_carrier")]
+        carrier: String,
+        #[serde(default)]
+        stealth: bool,
+        #[serde(default)]
+        full_tag: bool,
+    },
     Tor {
         tag: String,
         #[serde(default)]
@@ -274,6 +294,7 @@ impl OutboundConfig {
             | Self::Hysteria2 { tag, .. }
             | Self::Dnstt { tag, .. }
             | Self::Slipstream { tag, .. }
+            | Self::Dnc { tag, .. }
             | Self::Tor { tag, .. }
             | Self::Direct { tag }
             | Self::Block { tag } => tag,
