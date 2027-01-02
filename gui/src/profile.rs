@@ -2034,6 +2034,21 @@ fn dnc_link_to_outbound(raw: &str) -> Result<Value> {
         let t3 = if !t2.is_empty() { t2 } else { get("tcp") };
         t3.trim().to_string()
     };
+    let scan: Vec<String> = get("scan")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let hunt = get_bool(&["hunt"]) || !scan.is_empty();
+    let pps: f64 = get("pps")
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 10.0)
+        .unwrap_or(300.0);
+    let cache = get("cache").trim().to_string();
+
     let res_raw = {
         let r = get("resolvers");
         if !r.is_empty() { r } else { get("resolver") }
@@ -2044,7 +2059,7 @@ fn dnc_link_to_outbound(raw: &str) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    if resolvers.is_empty() && direct.is_empty() && tcp_resolver.is_empty() {
+    if resolvers.is_empty() && direct.is_empty() && tcp_resolver.is_empty() && !hunt {
         resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
     }
 
@@ -2083,6 +2098,18 @@ fn dnc_link_to_outbound(raw: &str) -> Result<Value> {
     }
     if full_tag {
         obj.insert("full_tag".into(), json!(true));
+    }
+    if hunt {
+        obj.insert("hunt".into(), json!(true));
+    }
+    if !scan.is_empty() {
+        obj.insert("scan".into(), json!(scan));
+    }
+    if (pps - 300.0).abs() > f64::EPSILON {
+        obj.insert("pps".into(), json!(pps));
+    }
+    if !cache.is_empty() {
+        obj.insert("cache".into(), json!(cache));
     }
     Ok(Value::Object(obj))
 }
@@ -3036,6 +3063,10 @@ mod tests {
         ed4.dnc_carrier = "aaaa".into();
         ed4.dnc_stealth = true;
         ed4.dnc_full_tag = true;
+        ed4.dnc_hunt = true;
+        ed4.dnc_scan = "198.51.100.0/24".into();
+        ed4.dnc_pps = "450".into();
+        ed4.dnc_cache = "resolvers.txt".into();
         let (raw4, proto4, addr4, port4) = ed4.build_raw().unwrap();
         assert_eq!(proto4, "DNC");
         assert_eq!(addr4, "t1.example.com");
@@ -3048,12 +3079,19 @@ mod tests {
         assert_eq!(ed4_back.dnc_carrier, "aaaa");
         assert!(ed4_back.dnc_stealth);
         assert!(ed4_back.dnc_full_tag);
+        assert!(ed4_back.dnc_hunt);
+        assert_eq!(ed4_back.dnc_scan, "198.51.100.0/24");
+        assert_eq!(ed4_back.dnc_pps, "450");
+        assert_eq!(ed4_back.dnc_cache, "resolvers.txt");
         let cfg4 = generate_runtime_config(&p4, &GuiSettings::default()).unwrap();
         assert!(cfg4.contains("\"type\": \"dnc\""));
         assert!(cfg4.contains("\"direct\": \"198.51.100.10:53\""));
         assert!(cfg4.contains("\"carrier\": \"aaaa\""));
         assert!(cfg4.contains("\"stealth\": true"));
         assert!(cfg4.contains("\"full_tag\": true"));
+        assert!(cfg4.contains("\"hunt\": true"));
+        assert!(cfg4.contains("\"198.51.100.0/24\""));
+        assert!(cfg4.contains("\"cache\": \"resolvers.txt\""));
     }
 }
 
@@ -3139,6 +3177,10 @@ pub struct ProfileEditor {
     pub dnc_carrier: String,
     pub dnc_stealth: bool,
     pub dnc_full_tag: bool,
+    pub dnc_hunt: bool,
+    pub dnc_scan: String,
+    pub dnc_pps: String,
+    pub dnc_cache: String,
     pub tor_bridges: String,
     pub raw_fallback: String,
 }
@@ -3255,6 +3297,10 @@ impl ProfileEditor {
             dnc_carrier: "txt".into(),
             dnc_stealth: false,
             dnc_full_tag: false,
+            dnc_hunt: false,
+            dnc_scan: String::new(),
+            dnc_pps: "300".into(),
+            dnc_cache: String::new(),
             tor_bridges: String::new(),
             raw_fallback: String::new(),
         }
@@ -3305,6 +3351,10 @@ impl ProfileEditor {
             dnc_carrier: "txt".into(),
             dnc_stealth: false,
             dnc_full_tag: false,
+            dnc_hunt: false,
+            dnc_scan: String::new(),
+            dnc_pps: "300".into(),
+            dnc_cache: String::new(),
             tor_bridges: String::new(),
             raw_fallback: p.raw.clone(),
         };
@@ -3569,6 +3619,17 @@ impl ProfileEditor {
                     .or_else(|| ob.get("full-tag"))
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
+                let scan_list = json_str_list(&ob, "scan");
+                ed.dnc_scan = scan_list.join(", ");
+                ed.dnc_hunt = ob.get("hunt").and_then(|x| x.as_bool()).unwrap_or(false)
+                    || !scan_list.is_empty();
+                let pps_val = ob
+                    .get("pps")
+                    .and_then(|x| x.as_f64())
+                    .filter(|v| v.is_finite() && *v >= 10.0)
+                    .unwrap_or(300.0);
+                ed.dnc_pps = format!("{pps_val:.0}");
+                ed.dnc_cache = json_str_field(&ob, "cache");
             }
             "tor" | "snowflake" => {
                 ed.protocol = EditorProtocol::Tor;
@@ -3962,6 +4023,26 @@ impl ProfileEditor {
                 }
                 if self.dnc_full_tag {
                     q.push("full_tag=1".into());
+                }
+                let scan_clean: Vec<&str> = self
+                    .dnc_scan
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if self.dnc_hunt || !scan_clean.is_empty() {
+                    q.push("hunt=1".into());
+                }
+                if !scan_clean.is_empty() {
+                    q.push(format!("scan={}", percent_encode_query_val(&scan_clean.join(","))));
+                }
+                if let Ok(pps_v) = self.dnc_pps.trim().parse::<f64>() {
+                    if pps_v.is_finite() && pps_v >= 10.0 && (pps_v - 300.0).abs() > f64::EPSILON {
+                        q.push(format!("pps={pps_v:.0}"));
+                    }
+                }
+                if !self.dnc_cache.trim().is_empty() {
+                    q.push(format!("cache={}", percent_encode_component(self.dnc_cache.trim())));
                 }
                 let qs = if q.is_empty() {
                     String::new()

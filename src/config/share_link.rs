@@ -1744,6 +1744,10 @@ pub struct DncConfig {
     pub carrier: String,
     pub stealth: bool,
     pub full_tag: bool,
+    pub hunt: bool,
+    pub scan: Vec<String>,
+    pub pps: f64,
+    pub cache: Option<String>,
 }
 
 impl DncConfig {
@@ -1844,6 +1848,24 @@ impl DncConfig {
             (!t.is_empty()).then_some(t)
         };
 
+        let scan: Vec<String> = get("scan")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let hunt = get_bool(&["hunt"]) || !scan.is_empty();
+        let pps: f64 = get("pps")
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 10.0)
+            .unwrap_or(300.0);
+        let cache = {
+            let c = get("cache").trim().to_string();
+            (!c.is_empty()).then_some(c)
+        };
+
         let res_raw = {
             let r = get("resolvers");
             if !r.is_empty() { r } else { get("resolver") }
@@ -1854,7 +1876,7 @@ impl DncConfig {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
-        if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() {
+        if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() && !hunt {
             resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
         }
 
@@ -1882,6 +1904,10 @@ impl DncConfig {
             carrier,
             stealth,
             full_tag,
+            hunt,
+            scan,
+            pps,
+            cache,
         })
     }
 
@@ -1903,11 +1929,19 @@ impl DncConfig {
         }
         println!("  Carrier     : {}", self.carrier);
         println!(
-            "  Options     : stealth={} full_tag={} psk={}",
+            "  Options     : stealth={} full_tag={} hunt={} pps={:.0} psk={}",
             self.stealth,
             self.full_tag,
+            self.hunt,
+            self.pps,
             if self.psk.is_some() { "configured" } else { "none" }
         );
+        if !self.scan.is_empty() {
+            println!("  Scan CIDRs  : {}", self.scan.join(", "));
+        }
+        if let Some(ref c) = self.cache {
+            println!("  Cache File  : {c}");
+        }
     }
 }
 
@@ -2172,6 +2206,10 @@ impl ProxyLink {
                 carrier: c.carrier.clone(),
                 stealth: c.stealth,
                 full_tag: c.full_tag,
+                hunt: c.hunt,
+                scan: c.scan.clone(),
+                pps: c.pps,
+                cache: c.cache.clone(),
             }),
             Self::Tor(c) => Ok(OutboundConfig::Tor {
                 tag: tag.into(),
@@ -2505,6 +2543,10 @@ impl ProxyLink {
                 carrier,
                 stealth,
                 full_tag,
+                hunt,
+                scan,
+                pps,
+                cache,
             } => Ok(Some(Self::Dnc(DncConfig {
                 name: tag.clone(),
                 domains: domains.clone(),
@@ -2516,6 +2558,10 @@ impl ProxyLink {
                 carrier: carrier.clone(),
                 stealth: *stealth,
                 full_tag: *full_tag,
+                hunt: *hunt,
+                scan: scan.clone(),
+                pps: *pps,
+                cache: cache.clone(),
             }))),
             OutboundConfig::Tor { tag, bridges } => Ok(Some(Self::Tor(TorConfig {
                 name: tag.clone(),
@@ -2792,7 +2838,7 @@ mod tests {
         // 10. dnc:// share link parsing (multi-domain, swarm resolvers, direct, tcp_resolver, psk, stealth, full_tag)
         let psk = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let dnc_link = format!(
-            "dnc://{pk}@t1.example.com,t2.example.com?resolver=8.8.8.8:53,1.1.1.1:53&direct=198.51.100.10:53&tcp_resolver=1.1.1.1:53&carrier=txt-ascii&psk={psk}&stealth=1&full_tag=1#My%20DNC"
+            "dnc://{pk}@t1.example.com,t2.example.com?resolver=8.8.8.8:53,1.1.1.1:53&direct=198.51.100.10:53&tcp_resolver=1.1.1.1:53&carrier=txt-ascii&psk={psk}&stealth=1&full_tag=1&hunt=1&scan=198.51.100.0/24&pps=450&cache=/tmp/res.txt#My%20DNC"
         );
         assert!(ProxyLink::is_share_link(&dnc_link));
         let ProxyLink::Dnc(dnc) = ProxyLink::parse(&dnc_link).unwrap() else {
@@ -2808,5 +2854,9 @@ mod tests {
         assert_eq!(dnc.psk.as_deref(), Some(psk));
         assert!(dnc.stealth);
         assert!(dnc.full_tag);
+        assert!(dnc.hunt);
+        assert_eq!(dnc.scan, vec!["198.51.100.0/24"]);
+        assert_eq!(dnc.pps, 450.0);
+        assert_eq!(dnc.cache.as_deref(), Some("/tmp/res.txt"));
     }
 }

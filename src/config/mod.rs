@@ -127,6 +127,7 @@ fn default_wg_keepalive() -> u64 { 25 }
 fn default_dnstt_cid_size() -> usize { 8 }
 fn default_dns_backend() -> String { "socks".into() }
 fn default_dnc_carrier() -> String { "txt".into() }
+fn default_dnc_pps() -> f64 { 300.0 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -269,6 +270,14 @@ pub enum OutboundConfig {
         stealth: bool,
         #[serde(default)]
         full_tag: bool,
+        #[serde(default)]
+        hunt: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scan: Vec<String>,
+        #[serde(default = "default_dnc_pps")]
+        pps: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache: Option<String>,
     },
     Tor {
         tag: String,

@@ -11,10 +11,13 @@
 
 pub mod crypto;
 pub mod dns;
+pub mod fakeip;
 pub mod frames;
+pub mod hunter;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -36,11 +39,13 @@ use dns::{
     build_query, max_upstream_bytes, parse_answer, DncCarrier, DncEncoding, DncLabelMode,
     DNC_DEFAULT_EDNS_SIZE, DNC_RCODE_NOERROR, DNC_TCP_EDNS_SIZE,
 };
+use fakeip::FakeIpPool;
 use frames::{
     decode_frames, pack_up_ctrl, put_fr_ack, put_fr_max_stream, put_fr_open, put_fr_reset,
     put_fr_stream, varint_len, AckSet, DncFrame, FrOpen, RlncDecoder, DNC_ATYP_DOMAIN,
     DNC_ATYP_IPV4, DNC_ATYP_IPV6,
 };
+use hunter::DncHunter;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_RX_WINDOW: u64 = 256 * 1024;
@@ -485,6 +490,11 @@ struct EngineConfig {
     carrier: DncCarrier,
     label_mode: DncLabelMode,
     bind_iface: Option<String>,
+    hunt: bool,
+    scan_cidrs: Vec<String>,
+    pps: f64,
+    cache_path: Option<String>,
+    tui: bool,
 }
 
 struct EngineState {
@@ -510,6 +520,9 @@ struct EngineState {
     remote_backlog: u8,
     last_activity_us: u64,
     last_poll_us: u64,
+    last_tui_us: u64,
+    stat_rx_bytes: u64,
+    rlnc_repairs_solved: u32,
     cmd_tx: mpsc::Sender<EngineCmd>,
     tcp_dns_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
@@ -704,6 +717,7 @@ impl EngineState {
                         let (chunks, reached_fin) = st.push_rx_chunk(fs.offset, fs.data, fs.fin);
                         if let Some(ref tx) = st.rx_tx {
                             for c in chunks {
+                                self.stat_rx_bytes = self.stat_rx_bytes.saturating_add(c.len() as u64);
                                 if tx.try_send(c).is_err() {
                                     // Local reader closed or full; if closed, tear down
                                     if tx.is_closed() {
@@ -754,10 +768,16 @@ impl EngineState {
                             inner_pkts.push(rlnc.data.clone());
                         }
                         if dec.add_systematic(idx, &rlnc.data) {
-                            inner_pkts.extend(dec.take_recovered_packets());
+                            let rec = dec.take_recovered_packets();
+                            self.rlnc_repairs_solved =
+                                self.rlnc_repairs_solved.saturating_add(rec.len() as u32);
+                            inner_pkts.extend(rec);
                         }
                     } else if dec.add_coded(rlnc.seed, &rlnc.data) {
-                        inner_pkts.extend(dec.take_recovered_packets());
+                        let rec = dec.take_recovered_packets();
+                        self.rlnc_repairs_solved =
+                            self.rlnc_repairs_solved.saturating_add(rec.len() as u32);
+                        inner_pkts.extend(rec);
                     }
 
                     for pkt in inner_pkts {
@@ -1064,6 +1084,106 @@ impl EngineState {
         }
     }
 
+    fn add_discovered_resolver(
+        &mut self,
+        addr: SocketAddr,
+        observed_edns: u16,
+        egress_cluster_id: u32,
+        now_us: u64,
+    ) -> bool {
+        if self.cfg.paths.len() >= DNC_MAX_PATHS as usize {
+            return false;
+        }
+        if self.cfg.paths.iter().any(|p| p.addr == addr) {
+            return false;
+        }
+        let next_id = self
+            .cfg
+            .paths
+            .iter()
+            .map(|p| p.id)
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(0);
+        if next_id >= DNC_MAX_PATHS {
+            return false;
+        }
+        let mut max_down = self.cfg.carrier.default_max_down(false);
+        if self.cfg.carrier == DncCarrier::Txt && observed_edns >= 512 {
+            max_down = max_down.min(observed_edns.saturating_sub(96).clamp(512, 1180));
+        }
+        self.cfg.paths.push(SwarmPath {
+            id: next_id,
+            addr,
+            transport: PathTransport::UdpRecursive,
+            encoding: DncEncoding::Base36,
+            edns_size: DNC_DEFAULT_EDNS_SIZE,
+            max_down_bytes: max_down,
+            cc: PathCc::new(24.0, 500.0, now_us),
+        });
+        log_info!(
+            "dnc/hunter",
+            "[{}] verified resolver {} (cluster={:#010x}, edns={}B, swarm={})",
+            self.cfg.tag,
+            addr,
+            egress_cluster_id,
+            observed_edns,
+            self.cfg.paths.len()
+        );
+        if let Some(ref path) = self.cfg.cache_path {
+            let addrs: Vec<SocketAddr> = self
+                .cfg
+                .paths
+                .iter()
+                .filter(|p| p.transport == PathTransport::UdpRecursive)
+                .map(|p| p.addr)
+                .collect();
+            DncHunter::save_cache(path, &addrs);
+        }
+        true
+    }
+
+    fn maybe_print_tui(&mut self, now_us: u64, hunter_probes: u32) {
+        if !self.cfg.tui || now_us.saturating_sub(self.last_tui_us) < 1_000_000 {
+            return;
+        }
+        self.last_tui_us = now_us;
+        let total_qps: f64 = self.cfg.paths.iter().map(|p| p.cc.rate_qps).sum();
+        let down_b = self
+            .cfg
+            .paths
+            .first()
+            .map(|p| p.max_down_bytes)
+            .unwrap_or(0);
+        let (loss_sum, loss_cnt) = self.cfg.paths.iter().fold((0.0f64, 0u32), |(s, c), p| {
+            if p.cc.loss_samples > 0 {
+                (s + p.cc.loss_rate(), c + 1)
+            } else {
+                (s, c)
+            }
+        });
+        let loss_pct = if loss_cnt > 0 {
+            (loss_sum / loss_cnt as f64) * 100.0
+        } else {
+            0.0
+        };
+        use std::io::Write;
+        let _ = write!(
+            std::io::stderr(),
+            "\r[dnc-swarm] active={} qps={:.0} down={}B inf={} bl={} loss={:.1}% rlnc={} probes={} | RX={:.1}KB  ",
+            self.cfg.paths.len(),
+            total_qps,
+            down_b,
+            self.inflight_by_dns_id.len(),
+            self.remote_backlog,
+            loss_pct,
+            self.rlnc_repairs_solved,
+            hunter_probes,
+            (self.stat_rx_bytes as f64) / 1024.0
+        );
+        let _ = std::io::stderr().flush();
+    }
+
     fn on_tick(&mut self, now_us: u64) {
         // Expire timed-out inflight queries
         let mut timed_out = Vec::new();
@@ -1130,10 +1250,11 @@ async fn send_on_path(
 }
 
 async fn run_dnc_engine(cfg: EngineConfig, mut cmd_rx: mpsc::Receiver<EngineCmd>, cmd_tx: mpsc::Sender<EngineCmd>) {
-    let has_v4 = cfg
-        .paths
-        .iter()
-        .any(|p| p.transport != PathTransport::TcpDns && p.addr.is_ipv4());
+    let has_v4 = cfg.hunt
+        || cfg
+            .paths
+            .iter()
+            .any(|p| p.transport != PathTransport::TcpDns && p.addr.is_ipv4());
     let has_v6 = cfg
         .paths
         .iter()
@@ -1153,6 +1274,30 @@ async fn run_dnc_engine(cfg: EngineConfig, mut cmd_rx: mpsc::Receiver<EngineCmd>
         bind_udp(true, cfg.bind_iface.as_deref()).await.ok()
     } else {
         None
+    };
+
+    // Optional stateless resolver hunter (`--hunt` / `--scan`)
+    let (mut hunter, hunter_udp) = if cfg.hunt {
+        let mut h = DncHunter::new(cfg.pps, cfg.carrier, 0);
+        if let Some(ref cp) = cfg.cache_path {
+            h.load_cache(cp);
+        }
+        h.load_resolv_conf();
+        for cidr in &cfg.scan_cidrs {
+            h.add_cidr(cidr);
+        }
+        h.load_default_seeds();
+        let sock = bind_udp(false, cfg.bind_iface.as_deref()).await.ok();
+        log_info!(
+            "dnc/hunter",
+            "[{}] stateless resolver hunter active ({} candidates, {:.0} pps)",
+            cfg.tag,
+            h.candidate_count(),
+            cfg.pps
+        );
+        (Some(h), sock)
+    } else {
+        (None, None)
     };
 
     // Optional RFC 7766 pipelined TCP/53 worker with auto-reconnect
@@ -1235,17 +1380,29 @@ async fn run_dnc_engine(cfg: EngineConfig, mut cmd_rx: mpsc::Receiver<EngineCmd>
         remote_backlog: 0,
         last_activity_us: 0,
         last_poll_us: 0,
+        last_tui_us: 0,
+        stat_rx_bytes: 0,
+        rlnc_repairs_solved: 0,
         cmd_tx,
         tcp_dns_tx: tcp_out_tx,
     };
 
     let mut buf4 = vec![0u8; 4096];
     let mut buf6 = vec![0u8; 4096];
+    let mut buf_hunt = vec![0u8; 1500];
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let now_us = st.now_us();
+
+        // 0. Pump stateless resolver hunter probes if enabled
+        if let (Some(ref mut h), Some(ref hsock)) = (&mut hunter, &hunter_udp) {
+            let batch = h.next_probe_batch(&st.cfg.identity, &st.cfg.domains, now_us);
+            for (dst, wire) in batch {
+                let _ = hsock.send_to(&wire, dst).await;
+            }
+        }
 
         // 1. Initiate / retry 1-RTT Elligator-2 handshake whenever needed
         if !st.session_ready
@@ -1313,6 +1470,8 @@ async fn run_dnc_engine(cfg: EngineConfig, mut cmd_rx: mpsc::Receiver<EngineCmd>
             _ = tick.tick() => {
                 let now = st.now_us();
                 st.on_tick(now);
+                let h_probes = hunter.as_ref().map(|h| h.probes_sent).unwrap_or(0);
+                st.maybe_print_tui(now, h_probes);
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
@@ -1367,6 +1526,26 @@ async fn run_dnc_engine(cfg: EngineConfig, mut cmd_rx: mpsc::Receiver<EngineCmd>
                 let now = st.now_us();
                 st.on_dns_reply(&msg, now);
             }
+            res = async {
+                match &hunter_udp {
+                    Some(s) => s.recv_from(&mut buf_hunt).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((n, peer)) = res {
+                    let now = st.now_us();
+                    if let Some(ref mut h) = hunter {
+                        if let Some(disc) = h.handle_reply(&st.cfg.identity, peer, &buf_hunt[..n], now) {
+                            st.add_discovered_resolver(
+                                disc.addr,
+                                disc.observed_edns,
+                                disc.egress_cluster_id,
+                                now,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1384,6 +1563,12 @@ pub struct DncOutbound {
     tcp_resolver: Option<SocketAddr>,
     carrier: DncCarrier,
     stealth: bool,
+    hunt: bool,
+    scan_cidrs: Vec<String>,
+    pps: f64,
+    cache_path: Option<String>,
+    tui: bool,
+    fakeip: Option<Arc<FakeIpPool>>,
     bind_iface: Option<String>,
     engine_tx: AsyncMutex<Option<mpsc::Sender<EngineCmd>>>,
 }
@@ -1444,6 +1629,11 @@ impl DncOutbound {
         carrier_str: &str,
         stealth: bool,
         full_tag: bool,
+        hunt: bool,
+        scan_cidrs: Vec<String>,
+        pps: f64,
+        cache_path: Option<String>,
+        tui: bool,
         bind_iface: Option<String>,
         bypass_ips: &mut Vec<IpAddr>,
     ) -> Result<Self> {
@@ -1485,7 +1675,25 @@ impl DncOutbound {
                 }
             }
         }
-        if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() {
+        // Pre-load cached resolvers into the initial swarm as well
+        if let Some(ref cp) = cache_path {
+            if let Ok(text) = std::fs::read_to_string(cp) {
+                for line in text.lines() {
+                    let l = line.trim();
+                    if l.is_empty() || l.starts_with('#') {
+                        continue;
+                    }
+                    if let Ok(sa) = resolve_endpoint(l, 53, bypass_ips).await {
+                        if !resolvers.contains(&sa) {
+                            resolvers.push(sa);
+                        }
+                    }
+                }
+            }
+        }
+
+        let effective_hunt = hunt || !scan_cidrs.is_empty();
+        if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() && !effective_hunt {
             for def in ["8.8.8.8:53", "1.1.1.1:53"] {
                 let sa: SocketAddr = def.parse().unwrap();
                 if !bypass_ips.contains(&sa.ip()) {
@@ -1504,9 +1712,25 @@ impl DncOutbound {
             tcp_resolver,
             carrier,
             stealth,
+            hunt: effective_hunt,
+            scan_cidrs,
+            pps: if pps >= 10.0 { pps } else { 300.0 },
+            cache_path,
+            tui,
+            fakeip: None,
             bind_iface,
             engine_tx: AsyncMutex::new(None),
         })
+    }
+
+    pub fn with_fakeip(mut self, pool: Arc<FakeIpPool>) -> Self {
+        self.fakeip = Some(pool);
+        self
+    }
+
+    /// Eagerly start the background swarm + hunter engine (ideal for `--hunt` / `--tui` CLI mode).
+    pub async fn start_background(&self) {
+        let _ = self.get_or_start_engine().await;
     }
 
     async fn get_or_start_engine(&self) -> mpsc::Sender<EngineCmd> {
@@ -1574,6 +1798,11 @@ impl DncOutbound {
                 DncLabelMode::Turbo
             },
             bind_iface: self.bind_iface.clone(),
+            hunt: self.hunt,
+            scan_cidrs: self.scan_cidrs.clone(),
+            pps: self.pps,
+            cache_path: self.cache_path.clone(),
+            tui: self.tui,
         };
 
         let (tx, rx) = mpsc::channel::<EngineCmd>(256);
@@ -1591,10 +1820,19 @@ impl Outbound for DncOutbound {
     }
 
     async fn connect_tcp(&self, target: &TargetAddr) -> Result<BoxStream> {
+        let mut effective_target = target.clone();
+        if let Some(ref pool) = self.fakeip {
+            if let TargetAddr::Ip(SocketAddr::V4(v4)) = effective_target {
+                if let Some(real_host) = pool.lookup(*v4.ip()) {
+                    effective_target = TargetAddr::Domain(real_host, v4.port());
+                }
+            }
+        }
+
         let tx = self.get_or_start_engine().await;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(EngineCmd::OpenStream {
-            target: target.clone(),
+            target: effective_target,
             reply: reply_tx,
         })
         .await

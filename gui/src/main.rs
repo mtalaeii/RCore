@@ -241,6 +241,9 @@ enum EditorField {
     DncDirect,
     DncTcpResolver,
     DncCarrier,
+    DncScan,
+    DncPps,
+    DncCache,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +252,7 @@ enum EditorBoolField {
     Noiz,
     DncStealth,
     DncFullTag,
+    DncHunt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2157,6 +2161,9 @@ impl App {
                         EditorField::DncDirect => ed.dnc_direct = val,
                         EditorField::DncTcpResolver => ed.dnc_tcp_resolver = val,
                         EditorField::DncCarrier => ed.dnc_carrier = val,
+                        EditorField::DncScan => ed.dnc_scan = val,
+                        EditorField::DncPps => ed.dnc_pps = val,
+                        EditorField::DncCache => ed.dnc_cache = val,
                     }
                 }
                 self.editor_error = None;
@@ -2169,6 +2176,7 @@ impl App {
                         EditorBoolField::Noiz => ed.noiz = val,
                         EditorBoolField::DncStealth => ed.dnc_stealth = val,
                         EditorBoolField::DncFullTag => ed.dnc_full_tag = val,
+                        EditorBoolField::DncHunt => ed.dnc_hunt = val,
                     }
                 }
                 self.editor_error = None;
@@ -7380,7 +7388,42 @@ impl App {
                                 .width(Length::Fill),
                             ]
                             .spacing(10),
-                        );
+                        )
+                        .push(
+                            row![
+                                container(
+                                    checkbox(ed.dnc_hunt)
+                                        .label("Hunt Resolvers (--hunt)")
+                                        .on_toggle(|v| {
+                                            Message::EditProfileBool(EditorBoolField::DncHunt, v)
+                                        })
+                                        .size(16.0)
+                                        .text_size(self.fs(11.5)),
+                                )
+                                .padding(Padding { top: 18.0, right: 0.0, bottom: 0.0, left: 0.0 })
+                                .width(Length::Fixed(190.0)),
+                                container(self.editor_field_box(
+                                    "Hunter Rate (--pps)",
+                                    "300",
+                                    &ed.dnc_pps,
+                                    EditorField::DncPps,
+                                ))
+                                .width(Length::Fixed(120.0)),
+                                self.editor_field_box(
+                                    "Resolver Cache File (--cache, optional)",
+                                    "resolvers.txt",
+                                    &ed.dnc_cache,
+                                    EditorField::DncCache,
+                                ),
+                            ]
+                            .spacing(10),
+                        )
+                        .push(self.editor_field_box(
+                            "Scan IPv4 CIDRs (--scan, optional comma-separated)",
+                            "1.1.1.0/24, 8.8.8.0/24 (auto-enables Hunt mode)",
+                            &ed.dnc_scan,
+                            EditorField::DncScan,
+                        ));
                 }
                 EditorProtocol::Tor => {
                     form = form

@@ -296,6 +296,68 @@ Examples:
         #[command(subcommand)]
         action: GeoShieldCmd,
     },
+    /// Run a native DNC DNS-tunnel client with full dnc-client flags (-d, -p, -r, --direct, --tcp-resolver, --hunt, --scan, --pps, --cache, --fake-dns, --forward, --carrier, --stealth, --full-tag, --tui)
+    #[command(
+        after_help = "\
+Examples:
+  rcore dnc -d t.example.com -p <64hex> --hunt --tui
+  rcore dnc -d t1.example.com,t2.example.com -p <64hex> -r 8.8.8.8:53,1.1.1.1:53 -s 127.0.0.1:1080
+  rcore dnc -d t.example.com -p <64hex> --hunt --scan 1.1.1.0/24 --pps 300 --cache resolvers.txt --fake-dns 127.0.0.1:5353
+  rcore dnc -d t.example.com -p <64hex> --direct 203.0.113.10:53 --forward 127.0.0.1:22 -s 127.0.0.1:2222"
+    )]
+    Dnc {
+        /// Delegated tunnel domain(s), comma-separated or repeatable
+        #[arg(short = 'd', long = "domain", required = true, value_delimiter = ',')]
+        domains: Vec<String>,
+        /// Server public key in hex (64 hex chars)
+        #[arg(short = 'p', long = "pubkey", required = true)]
+        pubkey: String,
+        /// Recursive DNS resolver UDP address(es), comma-separated or repeatable
+        #[arg(short = 'r', long = "resolver", value_delimiter = ',')]
+        resolvers: Vec<String>,
+        /// Direct authoritative server UDP address (enables Base62 QNAME mode)
+        #[arg(long = "direct")]
+        direct: Option<String>,
+        /// Pipelined RFC 7766 TCP/53 resolver or server
+        #[arg(long = "tcp-resolver")]
+        tcp_resolver: Option<String>,
+        /// Load and save verified resolver cache file
+        #[arg(long = "cache")]
+        cache: Option<String>,
+        /// Optional 32-byte pre-shared key (64 hex chars)
+        #[arg(long = "psk")]
+        psk: Option<String>,
+        /// SOCKS5 + HTTP CONNECT (or --forward) listen address
+        #[arg(short = 's', long = "listen", default_value = "127.0.0.1:1080")]
+        listen: SocketAddr,
+        /// Local Fake-IP DNS server listen address (e.g. 127.0.0.1:5353)
+        #[arg(long = "fake-dns")]
+        fake_dns: Option<SocketAddr>,
+        /// Raw TCP port-forward target (host:port) on -s listener
+        #[arg(long = "forward")]
+        forward: Option<String>,
+        /// Enable stateless resolver discovery (hunter)
+        #[arg(long = "hunt")]
+        hunt: bool,
+        /// Add IPv4 CIDR range(s) to resolver discovery, comma-separated or repeatable
+        #[arg(long = "scan", value_delimiter = ',')]
+        scan: Vec<String>,
+        /// Resolver discovery probe rate limit in packets/sec
+        #[arg(long = "pps", default_value_t = 300.0)]
+        pps: f64,
+        /// Downstream RR carrier: txt, txt-ascii, aaaa, a
+        #[arg(long = "carrier", default_value = "txt")]
+        carrier: String,
+        /// Use variable-length stealth DNS labels
+        #[arg(long = "stealth")]
+        stealth: bool,
+        /// Use 16-byte AEAD tags instead of 8-byte truncated tags (must match server)
+        #[arg(long = "full-tag")]
+        full_tag: bool,
+        /// Show live 1 Hz swarm telemetry status line on stderr
+        #[arg(long = "tui")]
+        tui: bool,
+    },
     /// Scan recursive DNS resolvers in parallel to find working TXT resolvers for DNSTT / NoizDNS / Slipstream during internet outages
     DnsScan {
         /// Tunnel NS domain to probe (e.g. t.example.com)
@@ -915,6 +977,213 @@ async fn run_main() -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Dnc {
+            domains,
+            pubkey,
+            resolvers,
+            direct,
+            tcp_resolver,
+            cache,
+            psk,
+            listen,
+            fake_dns,
+            forward,
+            hunt,
+            scan,
+            pps,
+            carrier,
+            stealth,
+            full_tag,
+            tui,
+        } => {
+            if cli.tun {
+                if let Some(code) = elevate::ensure_privileges(true, false)? {
+                    std::process::exit(code);
+                }
+            }
+            let effective_hunt = hunt || !scan.is_empty();
+            let fake_pool = fake_dns.map(|_| outbound::dnstunnel::dnc::fakeip::FakeIpPool::new());
+
+            let (default_route4, default_route6) = if cli.tun && !cli.no_auto_route {
+                let r4 = inbound::tun::net::detect_default_route()
+                    .ok()
+                    .and_then(|s| s.default);
+                let r6 = inbound::tun::net::detect_default_route6()
+                    .ok()
+                    .and_then(|s| s.default);
+                (r4, r6)
+            } else {
+                (None, None)
+            };
+            let bind_iface = default_route4
+                .as_ref()
+                .or(default_route6.as_ref())
+                .map(|d| d.iface_name.clone())
+                .filter(|s| !s.is_empty());
+
+            let mut bypass_ips = Vec::new();
+            let mut dnc_ob = outbound::dnstunnel::DncOutbound::new(
+                "proxy".into(),
+                domains.clone(),
+                &pubkey,
+                &resolvers,
+                direct.as_deref(),
+                tcp_resolver.as_deref(),
+                psk.as_deref(),
+                &carrier,
+                stealth,
+                full_tag,
+                effective_hunt,
+                scan,
+                pps,
+                cache,
+                tui,
+                bind_iface.clone(),
+                &mut bypass_ips,
+            )
+            .await?;
+            if let Some(ref pool) = fake_pool {
+                dnc_ob = dnc_ob.with_fakeip(pool.clone());
+            }
+            dnc_ob.start_background().await;
+            let dnc_arc: std::sync::Arc<dyn outbound::Outbound> = std::sync::Arc::new(dnc_ob);
+
+            let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+            let mut handles = Vec::new();
+
+            if let (Some(fd_addr), Some(pool)) = (fake_dns, fake_pool) {
+                handles.push(
+                    outbound::dnstunnel::dnc::fakeip::spawn_fake_dns_server(
+                        fd_addr,
+                        pool,
+                        sd_rx.clone(),
+                    )
+                    .await?,
+                );
+            }
+
+            if let Some(ref fwd_spec) = forward {
+                let (fwd_host, fwd_port) = fwd_spec
+                    .rsplit_once(':')
+                    .and_then(|(h, p)| Some((h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse::<u16>().ok()?)))
+                    .ok_or_else(|| anyhow::anyhow!("invalid --forward '{fwd_spec}' (expected host:port)"))?;
+                let listener = tokio::net::TcpListener::bind(listen)
+                    .await
+                    .with_context(|| format!("binding DNC --forward listener on {listen}"))?;
+                log_info!(
+                    "dnc/forward",
+                    "forwarding TCP {listen} -> {fwd_host}:{fwd_port} over DNC"
+                );
+                let ob_fwd = dnc_arc.clone();
+                let mut sd_fwd = sd_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = sd_fwd.changed() => break,
+                            res = listener.accept() => {
+                                let Ok((mut local, _peer)) = res else { continue };
+                                let ob_c = ob_fwd.clone();
+                                let tgt = common::TargetAddr::from_host_port(&fwd_host, fwd_port);
+                                tokio::spawn(async move {
+                                    if let Ok(mut remote) = ob_c.connect_tcp(&tgt).await {
+                                        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }));
+            } else {
+                let mut ob_map: std::collections::HashMap<String, std::sync::Arc<dyn outbound::Outbound>> =
+                    std::collections::HashMap::new();
+                ob_map.insert("proxy".into(), dnc_arc.clone());
+                ob_map.insert(
+                    "direct".into(),
+                    std::sync::Arc::new(outbound::direct::DirectOutbound::new(
+                        "direct".into(),
+                        bind_iface,
+                    )),
+                );
+                let route_cfg = config::RouteConfig::default();
+                let router = std::sync::Arc::new(router::Router::new(
+                    &route_cfg,
+                    ob_map,
+                    std::collections::HashMap::new(),
+                    bypass_ips.clone(),
+                    Some("direct".into()),
+                )?);
+                let r_mixed = router.clone();
+                let sd_mixed = sd_rx.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Err(e) = inbound::mixed::serve(listen, r_mixed, None, sd_mixed).await {
+                        log_error!("dnc/mixed", "listener error: {e:#}");
+                    }
+                }));
+
+                if cli.tun {
+                    let tun_opts = inbound::tun::TunOptions {
+                        interface_name: cli.tun_name,
+                        address: std::net::Ipv4Addr::new(172, 19, 0, 1),
+                        prefix: 30,
+                        address6: std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1),
+                        prefix6: 126,
+                        mtu: 1500,
+                        auto_route: !cli.no_auto_route,
+                        hijack_dns: true,
+                        dns_servers: vec![
+                            "1.1.1.1:53".parse().unwrap(),
+                            "8.8.8.8:53".parse().unwrap(),
+                        ],
+                        dns_cfg: config::DnsConfig::default(),
+                    };
+                    let r_tun = router.clone();
+                    let sd_tun = sd_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        if let Err(e) = inbound::tun::serve(
+                            tun_opts,
+                            r_tun,
+                            default_route4,
+                            default_route6,
+                            bypass_ips,
+                            sd_tun,
+                        )
+                        .await
+                        {
+                            log_error!("dnc/tun", "TUN error: {e:#}");
+                        }
+                    }));
+                }
+            }
+
+            let _sysproxy_guard = if cli.system_proxy && forward.is_none() {
+                Some(inbound::sysproxy::SystemProxyGuard::enable(
+                    inbound::sysproxy::SystemProxyTarget {
+                        http_port: Some(listen.port()),
+                        socks_port: Some(listen.port()),
+                        http_is_mixed: true,
+                    },
+                )?)
+            } else {
+                None
+            };
+
+            log_info!(
+                "dnc",
+                "rcore dnc running (listen={listen}, domains={:?}, hunter={}) — press Ctrl-C to stop",
+                domains,
+                if effective_hunt { "ON" } else { "off" }
+            );
+            let _ = tokio::signal::ctrl_c().await;
+            drop(_sysproxy_guard);
+            if tui {
+                eprintln!();
+            }
+            let _ = sd_tx.send(true);
+            for h in handles {
+                let _ = h.await;
+            }
+            Ok(())
+        }
         Cmd::DnsScan {
             domain,
             resolvers,
@@ -1081,6 +1350,7 @@ async fn run_main() -> Result<()> {
                 | Cmd::Sub
                 | Cmd::Info
                 | Cmd::Geoshield { .. }
+                | Cmd::Dnc { .. }
                 | Cmd::DnsScan { .. } => {
                     unreachable!()
                 }
@@ -1238,5 +1508,86 @@ mod tests {
         let p2 = Cli::try_parse_from(["rcore", "--tun", "--system-proxy", "run", "-c", VLESS_SAMPLE]).unwrap();
         assert!(p2.tun);
         assert!(p2.system_proxy);
+    }
+
+    #[test]
+    fn cli_dnc_subcommand_accepts_all_dnc_client_flags() {
+        let pk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let psk = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let parsed = Cli::try_parse_from([
+            "rcore",
+            "dnc",
+            "-d",
+            "t1.example.com,t2.example.com",
+            "-p",
+            pk,
+            "-r",
+            "8.8.8.8:53,1.1.1.1:53",
+            "--direct",
+            "203.0.113.10:53",
+            "--tcp-resolver",
+            "1.1.1.1:53",
+            "--cache",
+            "resolvers.txt",
+            "--psk",
+            psk,
+            "-s",
+            "127.0.0.1:1080",
+            "--fake-dns",
+            "127.0.0.1:5353",
+            "--forward",
+            "127.0.0.1:22",
+            "--hunt",
+            "--scan",
+            "198.51.100.0/24,203.0.113.0/24",
+            "--pps",
+            "450",
+            "--carrier",
+            "aaaa",
+            "--stealth",
+            "--full-tag",
+            "--tui",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::Dnc {
+                domains,
+                pubkey,
+                resolvers,
+                direct,
+                tcp_resolver,
+                cache,
+                psk: parsed_psk,
+                listen,
+                fake_dns,
+                forward,
+                hunt,
+                scan,
+                pps,
+                carrier,
+                stealth,
+                full_tag,
+                tui,
+            } => {
+                assert_eq!(domains, vec!["t1.example.com", "t2.example.com"]);
+                assert_eq!(pubkey, pk);
+                assert_eq!(resolvers, vec!["8.8.8.8:53", "1.1.1.1:53"]);
+                assert_eq!(direct.as_deref(), Some("203.0.113.10:53"));
+                assert_eq!(tcp_resolver.as_deref(), Some("1.1.1.1:53"));
+                assert_eq!(cache.as_deref(), Some("resolvers.txt"));
+                assert_eq!(parsed_psk.as_deref(), Some(psk));
+                assert_eq!(listen, "127.0.0.1:1080".parse::<SocketAddr>().unwrap());
+                assert_eq!(fake_dns, Some("127.0.0.1:5353".parse::<SocketAddr>().unwrap()));
+                assert_eq!(forward.as_deref(), Some("127.0.0.1:22"));
+                assert!(hunt);
+                assert_eq!(scan, vec!["198.51.100.0/24", "203.0.113.0/24"]);
+                assert_eq!(pps, 450.0);
+                assert_eq!(carrier, "aaaa");
+                assert!(stealth);
+                assert!(full_tag);
+                assert!(tui);
+            }
+            _ => panic!("expected Cmd::Dnc"),
+        }
     }
 }

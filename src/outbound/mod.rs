@@ -280,6 +280,10 @@ pub async fn build_one(
             carrier,
             stealth,
             full_tag,
+            hunt,
+            scan,
+            pps,
+            cache,
         } => {
             let ob = dnstunnel::DncOutbound::new(
                 tag.clone(),
@@ -292,11 +296,19 @@ pub async fn build_one(
                 carrier,
                 *stealth,
                 *full_tag,
+                *hunt,
+                scan.clone(),
+                *pps,
+                cache.clone(),
+                false,
                 bind_iface,
                 bypass_ips,
             )
             .await
             .with_context(|| format!("dnc outbound '{tag}'"))?;
+            if *hunt || !scan.is_empty() {
+                ob.start_background().await;
+            }
             Ok(Arc::new(ob))
         }
         OutboundConfig::Tor { tag, bridges } => {

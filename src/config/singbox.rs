@@ -501,6 +501,10 @@ const ALLOWED_DNC_OUTBOUND_KEYS: &[&str] = &[
     "stealth",
     "full_tag",
     "full-tag",
+    "hunt",
+    "scan",
+    "pps",
+    "cache",
     "bind_interface",
 ];
 
@@ -1716,7 +1720,24 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from);
-                if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() {
+                let scan = str_or_vec(ob.get("scan"));
+                let hunt = ob
+                    .get("hunt")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || !scan.is_empty();
+                let pps = ob
+                    .get("pps")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v >= 10.0)
+                    .unwrap_or(300.0);
+                let cache = ob
+                    .get("cache")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if resolvers.is_empty() && direct.is_none() && tcp_resolver.is_none() && !hunt {
                     resolvers = vec!["8.8.8.8:53".into(), "1.1.1.1:53".into()];
                 }
                 let psk = ob
@@ -1751,6 +1772,10 @@ pub fn parse_json_config(text: &str) -> Result<CoreConfig> {
                     carrier,
                     stealth,
                     full_tag,
+                    hunt,
+                    scan,
+                    pps,
+                    cache,
                 });
             }
             "tor" | "snowflake" => {
@@ -2807,6 +2832,10 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 carrier,
                 stealth,
                 full_tag,
+                hunt,
+                scan,
+                pps,
+                cache,
             } => {
                 let mut obj = Map::new();
                 obj.insert("type".into(), Value::String("dnc".into()));
@@ -2833,6 +2862,18 @@ pub fn to_singbox_json(cfg: &CoreConfig) -> Value {
                 }
                 if *full_tag {
                     obj.insert("full_tag".into(), Value::Bool(true));
+                }
+                if *hunt {
+                    obj.insert("hunt".into(), Value::Bool(true));
+                }
+                if !scan.is_empty() {
+                    obj.insert("scan".into(), json!(scan));
+                }
+                if (*pps - 300.0).abs() > f64::EPSILON {
+                    obj.insert("pps".into(), json!(pps));
+                }
+                if let Some(c) = cache {
+                    obj.insert("cache".into(), Value::String(c.clone()));
                 }
                 outbounds_out.push(Value::Object(obj));
             }
