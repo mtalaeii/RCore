@@ -43,14 +43,122 @@ pub fn scan_vpn_apps(
     {
         linux_impl::scan(socks_port, http_port, tun_active, core_pid)
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::scan(socks_port, http_port, tun_active, core_pid)
+    }
     #[cfg(windows)]
     {
         windows_impl::scan(socks_port, http_port, tun_active, core_pid)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (socks_port, http_port, tun_active, core_pid);
         VpnAppSnapshot::default()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    pub fn scan(
+        socks_port: u16,
+        http_port: u16,
+        tun_active: bool,
+        core_pid: Option<u32>,
+    ) -> VpnAppSnapshot {
+        let mut snap = VpnAppSnapshot::default();
+        let my_pid = std::process::id();
+
+        let Ok(out) = Command::new("/usr/sbin/lsof")
+            .args(["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pcn"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return snap;
+        };
+        if !out.status.success() {
+            return snap;
+        }
+
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cur_pid: u32 = 0;
+        let mut cur_cmd = String::new();
+        let mut app_counts: HashMap<String, usize> = HashMap::new();
+
+        for line in text.lines() {
+            if let Some(p) = line.strip_prefix('p') {
+                cur_pid = p.trim().parse().unwrap_or(0);
+                cur_cmd.clear();
+            } else if let Some(c) = line.strip_prefix('c') {
+                cur_cmd = c.trim().to_string();
+            } else if let Some(n) = line.strip_prefix('n') {
+                if cur_pid == 0 || cur_pid == my_pid || core_pid == Some(cur_pid) || cur_cmd.is_empty() {
+                    continue;
+                }
+                let Some((local_s, remote_s)) = n.split_once("->") else {
+                    continue;
+                };
+                let local_port = local_s
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let remote_port = remote_s
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let remote_host = remote_s
+                    .rsplit_once(':')
+                    .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+                    .unwrap_or("");
+                let local_host = local_s
+                    .rsplit_once(':')
+                    .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+                    .unwrap_or("");
+
+                let is_local_proxy = matches!(remote_host, "127.0.0.1" | "::1")
+                    && ((socks_port > 0 && remote_port == socks_port)
+                        || (http_port > 0 && remote_port == http_port));
+                let is_tun_socket = tun_active
+                    && (local_host == "172.19.0.1" || local_host.eq_ignore_ascii_case("fdfe:dcba:9876::1"));
+
+                if !is_local_proxy && !is_tun_socket {
+                    continue;
+                }
+
+                *app_counts.entry(cur_cmd.clone()).or_insert(0) += 1;
+                if local_port > 0 && snap.port_to_app.len() < MAX_PORT_MAP {
+                    snap.port_to_app.insert(local_port, cur_cmd.clone());
+                }
+                if snap.active_sockets.len() < MAX_LIVE_SOCKETS {
+                    snap.active_sockets.push(LiveSocketConn {
+                        app_name: cur_cmd.clone(),
+                        protocol: if is_tun_socket { "tun/tcp".into() } else { "tcp".into() },
+                        destination: remote_s.to_string(),
+                        outbound: "proxy".into(),
+                        src_port: local_port,
+                    });
+                }
+            }
+        }
+
+        let mut apps: Vec<AppVpnUsage> = app_counts
+            .into_iter()
+            .map(|(app_name, connections)| AppVpnUsage {
+                app_name,
+                connections,
+            })
+            .collect();
+        apps.sort_by(|a, b| {
+            b.connections
+                .cmp(&a.connections)
+                .then_with(|| a.app_name.cmp(&b.app_name))
+        });
+        apps.truncate(MAX_ACTIVE_APPS);
+        snap.active_apps = apps;
+        snap
     }
 }
 

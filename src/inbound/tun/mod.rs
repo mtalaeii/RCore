@@ -1,11 +1,15 @@
 //! Complete pure-Rust dual-stack (IPv4 + IPv6) system tunnel (TUN) inbound
-//! for **Linux** (`/dev/net/tun` + `rtnetlink`) and **Windows** (`wintun.dll` +
-//! Win32 IP Helper API), sharing one pure-Rust `smoltcp` TCP/IP stack and
-//! anti-poisoning DNS-over-TCP hijack.
+//! for **Linux** (`/dev/net/tun` + `rtnetlink`), **macOS** (`utun` + BSD routes +
+//! `networksetup` DNS), and **Windows** (`wintun.dll` + Win32 IP Helper API),
+//! sharing one pure-Rust `smoltcp` TCP/IP stack and anti-poisoning DNS-over-TCP hijack.
 
 #[cfg(target_os = "linux")]
 pub mod device;
 pub mod dns;
+#[cfg(target_os = "macos")]
+pub mod macos_device;
+#[cfg(target_os = "macos")]
+pub mod macos_net;
 #[cfg(target_os = "linux")]
 pub mod netlink;
 pub mod stack;
@@ -16,6 +20,8 @@ pub mod win_net;
 
 #[cfg(target_os = "linux")]
 pub use netlink as net;
+#[cfg(target_os = "macos")]
+pub use macos_net as net;
 #[cfg(windows)]
 pub use win_net as net;
 
@@ -473,5 +479,217 @@ pub async fn serve(
 
     flush_dns_cache();
     log_info!("tun", "routes restored, Wintun adapter '{}' closed", tun.name);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub async fn serve(
+    opts: TunOptions,
+    router: Arc<Router>,
+    default_route4: Option<macos_net::DefaultRoute>,
+    default_route6: Option<macos_net::DefaultRoute>,
+    bypass_ips: Vec<IpAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    use macos_device::MacOsTunDevice;
+    use macos_net::{
+        configure_tun_interface, detect_default_route, detect_default_route6, flush_dns_cache,
+        MacOsDnsGuard, RouteGuard,
+    };
+
+    let tun = Arc::new(MacOsTunDevice::open(&opts.interface_name)?);
+    let ipv6_ok = configure_tun_interface(
+        &tun.name,
+        opts.address,
+        opts.prefix,
+        opts.address6,
+        opts.prefix6,
+        opts.mtu,
+    )?;
+
+    let active_ip6 = ipv6_ok.then_some(opts.address6);
+    let route_guard = if opts.auto_route {
+        let g = RouteGuard::install(
+            &tun.name,
+            opts.address,
+            active_ip6,
+            default_route4.as_ref(),
+            default_route6.as_ref(),
+            &bypass_ips,
+        )?;
+        log_info!(
+            "tun",
+            "macOS interface {} UP ({}/{}{}, mtu {}), auto-route active (bypass: {:?})",
+            tun.name,
+            opts.address,
+            opts.prefix,
+            if ipv6_ok {
+                format!(", {}/{}", opts.address6, opts.prefix6)
+            } else {
+                String::new()
+            },
+            opts.mtu,
+            bypass_ips
+        );
+        Some(Arc::new(Mutex::new(g)))
+    } else {
+        log_info!(
+            "tun",
+            "macOS interface {} UP ({}/{}, mtu {}), manual routing mode",
+            tun.name, opts.address, opts.prefix, opts.mtu
+        );
+        None
+    };
+
+    let watchdog = if let Some(ref rg) = route_guard {
+        let rg = rg.clone();
+        let bips = bypass_ips.clone();
+        let mut last_sig4 = default_route4
+            .as_ref()
+            .map(|d| (d.iface_name.clone(), d.gateway));
+        let mut last_sig6 = default_route6
+            .as_ref()
+            .map(|d| (d.iface_name.clone(), d.gateway));
+        let mut sd_wd = shutdown.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sd_wd.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                }
+                let cur4 = detect_default_route().ok().and_then(|s| s.default);
+                let cur6 = detect_default_route6().ok().and_then(|s| s.default);
+                let sig4 = cur4.as_ref().map(|d| (d.iface_name.clone(), d.gateway));
+                let sig6 = cur6.as_ref().map(|d| (d.iface_name.clone(), d.gateway));
+                if sig4 != last_sig4 || sig6 != last_sig6 {
+                    if cur4.is_some() || cur6.is_some() {
+                        let mut g = rg.lock().await;
+                        match g.refresh_bypass_routes(cur4.as_ref(), cur6.as_ref(), &bips) {
+                            Ok(n) if n > 0 => {
+                                log_info!(
+                                    "tun/macos",
+                                    "reinstalled {n} proxy bypass route(s) after WAN recovery"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log_error!(
+                                    "tun/macos",
+                                    "failed to refresh bypass routes: {}",
+                                    format_error_chain(&e)
+                                );
+                            }
+                        }
+                    }
+                    last_sig4 = sig4;
+                    last_sig6 = sig6;
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let (rx_tx, rx_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (tx_tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(512);
+
+    let stack_sd = shutdown.clone();
+    let stack_cfg = StackConfig {
+        mtu: opts.mtu as usize,
+        tun_ip4: opts.address,
+        tun_prefix4: opts.prefix,
+        tun_ip6: active_ip6.map(|ip6| (ip6, opts.prefix6)),
+        hijack_dns: opts.hijack_dns,
+        dns_servers: opts.dns_servers.clone(),
+        dns_cfg: opts.dns_cfg,
+    };
+    let stack_task = tokio::spawn(stack::run_stack(rx_rx, tx_tx, stack_cfg, router, stack_sd));
+
+    let tun_r = tun.clone();
+    let mut sd_r = shutdown.clone();
+    let mtu = opts.mtu as usize;
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; mtu + 64];
+        loop {
+            tokio::select! {
+                _ = sd_r.changed() => break,
+                res = tun_r.read_packet(&mut buf) => {
+                    match res {
+                        Ok(n) if n > 0 => {
+                            if rx_tx.send(buf[..n].to_vec()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log_error!("tun/macos", "read error on {}: {e}", tun_r.name);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let tun_w = tun.clone();
+    let mut sd_w = shutdown.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sd_w.changed() => break,
+                maybe = tx_rx.recv() => {
+                    let Some(pkt) = maybe else { break };
+                    if let Err(e) = tun_w.write_packet(&pkt).await {
+                        log_error!("tun/macos", "write error on {}: {e}", tun_w.name);
+                    }
+                }
+            }
+        }
+    });
+
+    let mut dns_guard = if opts.auto_route && opts.hijack_dns {
+        let gw4 = peer_ip4(opts.address);
+        let gw6 = active_ip6.map(peer_ip6);
+        match MacOsDnsGuard::install(gw4, gw6) {
+            Ok(g) => {
+                log_info!(
+                    "tun/dns",
+                    "macOS DNS hijack active (utun '{}' -> {gw4}{}, upstreams {:?} via proxy TCP)",
+                    tun.name,
+                    gw6.map(|v| format!(", {v}")).unwrap_or_default(),
+                    opts.dns_servers
+                );
+                Some(g)
+            }
+            Err(e) => {
+                log_warn!(
+                    "tun/dns",
+                    "could not update macOS DNS settings (DNS hijack still listens on {gw4}:53): {}",
+                    format_error_chain(&e)
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let _ = shutdown.changed().await;
+    if let Some(wd) = watchdog {
+        wd.abort();
+    }
+    reader.abort();
+    writer.abort();
+    let _ = stack_task.await;
+
+    if let Some(ref mut g) = dns_guard {
+        g.restore();
+        log_info!("tun/dns", "macOS DNS settings restored");
+    }
+    if let Some(ref rg) = route_guard {
+        rg.lock().await.restore();
+        log_info!("tun", "macOS routes restored, interface {} closed", tun.name);
+    }
+    flush_dns_cache();
     Ok(())
 }

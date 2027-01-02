@@ -48,6 +48,8 @@ fn select_asset(engine: CoreEngine, assets: &[GhAsset]) -> Option<&GhAsset> {
                 ("linux", "x86_64") => "rcore-linux-x86_64",
                 ("linux", "aarch64") => "rcore-linux-aarch64",
                 ("windows", "x86_64") => "rcore-windows-x86_64.exe",
+                ("macos", "aarch64") => "rcore-macos-aarch64",
+                ("macos", "x86_64") => "rcore-macos-x86_64",
                 _ => return None,
             };
             assets.iter().find(|a| a.name == exact)

@@ -23,7 +23,11 @@ pub fn enable(
     {
         enable_linux(mode, http_port, socks_port, http_is_mixed)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        enable_macos(mode, http_port, socks_port, http_is_mixed)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (mode, http_port, socks_port, http_is_mixed);
         Ok("System proxy toggle is not supported on this OS".into())
@@ -40,10 +44,129 @@ pub fn disable() -> Result<String> {
     {
         disable_linux()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        disable_macos()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Ok("System proxy disabled".into())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_list_network_services() -> Vec<String> {
+    use std::process::{Command, Stdio};
+    let Ok(out) = Command::new("/usr/sbin/networksetup")
+        .arg("-listallnetworkservices")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('*'))
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_ns(args: &[&str]) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("/usr/sbin/networksetup")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn enable_macos(
+    mode: SystemProxyMode,
+    http_port: u16,
+    socks_port: u16,
+    _http_is_mixed: bool,
+) -> Result<String> {
+    use anyhow::bail;
+    let services = macos_list_network_services();
+    if services.is_empty() {
+        bail!("no active macOS network services found via networksetup");
+    }
+
+    let enable_http = matches!(mode, SystemProxyMode::Both | SystemProxyMode::Http);
+    let enable_socks = matches!(mode, SystemProxyMode::Both | SystemProxyMode::Socks5);
+    let hp_s = http_port.to_string();
+    let sp_s = socks_port.to_string();
+
+    let mut applied = 0usize;
+    for svc in &services {
+        let mut ok = false;
+        if enable_http {
+            ok |= macos_ns(&["-setwebproxy", svc, "127.0.0.1", &hp_s]);
+            let _ = macos_ns(&["-setwebproxystate", svc, "on"]);
+            let _ = macos_ns(&["-setsecurewebproxy", svc, "127.0.0.1", &hp_s]);
+            let _ = macos_ns(&["-setsecurewebproxystate", svc, "on"]);
+        } else {
+            let _ = macos_ns(&["-setwebproxystate", svc, "off"]);
+            let _ = macos_ns(&["-setsecurewebproxystate", svc, "off"]);
+        }
+
+        if enable_socks {
+            ok |= macos_ns(&["-setsocksfirewallproxy", svc, "127.0.0.1", &sp_s]);
+            let _ = macos_ns(&["-setsocksfirewallproxystate", svc, "on"]);
+        } else {
+            let _ = macos_ns(&["-setsocksfirewallproxystate", svc, "off"]);
+        }
+
+        let _ = macos_ns(&[
+            "-setproxybypassdomains",
+            svc,
+            "127.0.0.1",
+            "localhost",
+            "*.local",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]);
+        if ok {
+            applied += 1;
+        }
+    }
+
+    if applied == 0 {
+        bail!("failed to configure macOS system proxy via networksetup");
+    }
+    let summary = match mode {
+        SystemProxyMode::Both => format!("HTTP :{http_port}, SOCKS5 :{socks_port}"),
+        SystemProxyMode::Http => format!("HTTP :{http_port}"),
+        SystemProxyMode::Socks5 => format!("SOCKS5 :{socks_port}"),
+    };
+    Ok(format!(
+        "macOS system proxy enabled across {applied} service(s) ({mode}: {summary})"
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn disable_macos() -> Result<String> {
+    let services = macos_list_network_services();
+    for svc in &services {
+        let _ = macos_ns(&["-setwebproxystate", svc, "off"]);
+        let _ = macos_ns(&["-setsecurewebproxystate", svc, "off"]);
+        let _ = macos_ns(&["-setsocksfirewallproxystate", svc, "off"]);
+    }
+    Ok(format!(
+        "macOS system proxy disabled across {} service(s)",
+        services.len()
+    ))
 }
 
 #[cfg(windows)]

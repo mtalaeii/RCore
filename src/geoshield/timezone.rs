@@ -800,7 +800,7 @@ pub fn set_system_timezone(
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_safe_iana_tz(tz: &str) -> bool {
     !tz.is_empty()
         && !tz.contains("..")
@@ -810,7 +810,7 @@ fn is_safe_iana_tz(tz: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn set_system_timezone(
     target_iana: &str,
     _target_win: &str,
@@ -820,23 +820,27 @@ pub fn set_system_timezone(
     if !is_safe_iana_tz(iana) {
         return Err(format!("invalid IANA timezone '{iana}'"));
     }
-    let zone_file = std::path::PathBuf::from("/usr/share/zoneinfo").join(iana);
-    if !zone_file.exists() {
-        return Err(format!("zoneinfo file '{}' not found", zone_file.display()));
-    }
+    let candidates = [
+        std::path::PathBuf::from("/var/db/timezone/zoneinfo").join(iana),
+        std::path::PathBuf::from("/usr/share/zoneinfo").join(iana),
+    ];
+    let Some(zone_file) = candidates.into_iter().find(|p| p.exists()) else {
+        return Err(format!("zoneinfo file for '{iana}' not found"));
+    };
     let tmp_link = std::path::Path::new("/etc/.localtime.rcore-geoshield.tmp");
     let _ = std::fs::remove_file(tmp_link);
     std::os::unix::fs::symlink(&zone_file, tmp_link)
-        .map_err(|e| format!("creating temp localtime symlink (needs root/CAP_DAC_OVERRIDE): {e}"))?;
+        .map_err(|e| format!("creating temp localtime symlink (needs root): {e}"))?;
     std::fs::rename(tmp_link, "/etc/localtime").map_err(|e| {
         let _ = std::fs::remove_file(tmp_link);
         format!("updating /etc/localtime: {e}")
     })?;
+    #[cfg(target_os = "linux")]
     let _ = std::fs::write("/etc/timezone", format!("{iana}\n"));
     Ok(iana.to_string())
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn set_system_timezone(
     target_iana: &str,
     _target_win: &str,

@@ -162,14 +162,50 @@ pub fn scan_screen_qr() -> Result<Vec<String>> {
     {
         linux_scan_screen()
     }
+    #[cfg(target_os = "macos")]
+    {
+        macos_scan_screen()
+    }
     #[cfg(windows)]
     {
         windows_scan_screen()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
-        bail!("screen QR scanning is only supported on Linux and Windows; use 'Import QR from Image...' instead")
+        bail!("screen QR scanning is only supported on Linux, macOS, and Windows; use 'Import QR from Image...' instead")
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_scan_screen() -> Result<Vec<String>> {
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rcore-qr-scan-{}-{ts}.png",
+        std::process::id()
+    ));
+    let p_str = tmp_path.to_string_lossy().to_string();
+
+    let status = Command::new("/usr/sbin/screencapture")
+        .args(["-x", &p_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("running macOS screencapture")?;
+    if !status.success() || !tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+        bail!("macOS screencapture failed (grant Screen Recording permission in System Settings -> Privacy & Security, or use 'Import QR from Image...')");
+    }
+    let read_res = std::fs::read(&tmp_path).context("reading captured screenshot");
+    let _ = std::fs::remove_file(&tmp_path);
+    let bytes = read_res?;
+    decode_qr_from_bytes(&bytes)
 }
 
 #[cfg(target_os = "linux")]

@@ -59,39 +59,37 @@ mod imp {
     use tokio::io::unix::AsyncFd;
     use tokio::time::timeout;
 
-    fn open_icmp_socket() -> Result<(AsyncFd<OwnedFd>, bool)> {
-        let dgram = unsafe {
-            libc::socket(
-                libc::AF_INET,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                libc::IPPROTO_ICMP,
-            )
-        };
-        if dgram >= 0 {
-            let fd = unsafe { OwnedFd::from_raw_fd(dgram) };
-            // SAFETY: `fd` is an OwnedFd that remains valid until AsyncFd drops it.
-            return Ok((unsafe { AsyncFd::register(fd)? }, false));
+    fn configure_nonblock_cloexec(raw_fd: libc::c_int) -> Result<OwnedFd> {
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error()).context("setting O_NONBLOCK on ICMP socket");
         }
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_INET,
-                libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                libc::IPPROTO_ICMP,
-            )
-        };
+        let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        Ok(fd)
+    }
+
+    fn open_icmp_socket() -> Result<(AsyncFd<OwnedFd>, bool)> {
+        let dgram = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP) };
+        if dgram >= 0 {
+            let fd = configure_nonblock_cloexec(dgram)?;
+            return Ok((AsyncFd::new(fd)?, false));
+        }
+        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_ICMP) };
         if raw >= 0 {
-            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-            // SAFETY: `fd` is an OwnedFd that remains valid until AsyncFd drops it.
-            return Ok((unsafe { AsyncFd::register(fd)? }, true));
+            let fd = configure_nonblock_cloexec(raw)?;
+            return Ok((AsyncFd::new(fd)?, true));
         }
         Err(io::Error::last_os_error()).context(
-            "could not open ICMP socket (needs Linux ping_group_range or CAP_NET_RAW/sudo)",
+            "could not open ICMP socket (needs unprivileged ping sockets or root/sudo)",
         )
     }
 
     fn send_echo(fd: &OwnedFd, dst: Ipv4Addr, pkt: &[u8]) -> io::Result<()> {
         let mut sa: libc::sockaddr_in = unsafe { zeroed() };
-        sa.sin_family = libc::AF_INET as u16;
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
         sa.sin_addr.s_addr = u32::from_ne_bytes(dst.octets());
         let ret = unsafe {
             libc::sendto(
@@ -139,7 +137,9 @@ mod imp {
                 Ok(Err(e)) => return Err(e),
                 Err(_would_block) => continue,
             };
-            let icmp = if is_raw {
+            // On macOS, SOCK_DGRAM IPPROTO_ICMP also prepends the IPv4 header.
+            let has_ip_hdr = is_raw || (cfg!(target_os = "macos") && n >= 20 && (buf[0] >> 4) == 4);
+            let icmp = if has_ip_hdr {
                 if n < 20 {
                     continue;
                 }

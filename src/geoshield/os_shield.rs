@@ -86,7 +86,21 @@ pub fn snapshot_file_path() -> PathBuf {
             std::env::temp_dir().join("rcore-geoshield-snapshot.json")
         }
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        if unsafe { libc::geteuid() } == 0 {
+            PathBuf::from("/var/tmp/rcore-geoshield-snapshot.json")
+        } else if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("rcore")
+                .join("geoshield-snapshot.json")
+        } else {
+            std::env::temp_dir().join("rcore-geoshield-snapshot.json")
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         std::env::temp_dir().join("rcore-geoshield-snapshot.json")
     }

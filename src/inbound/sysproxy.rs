@@ -115,7 +115,11 @@ pub fn enable_os(target: SystemProxyTarget) -> Result<String> {
     {
         enable_linux(target)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        enable_macos(target)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = target;
         Ok("system proxy is not supported on this OS".into())
@@ -131,10 +135,117 @@ pub fn disable_os() -> Result<String> {
     {
         disable_linux()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        disable_macos()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Ok("system proxy disabled".into())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_list_network_services() -> Vec<String> {
+    use std::process::{Command, Stdio};
+    let Ok(out) = Command::new("/usr/sbin/networksetup")
+        .arg("-listallnetworkservices")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('*'))
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_ns_run(args: &[&str]) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("/usr/sbin/networksetup")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn enable_macos(target: SystemProxyTarget) -> Result<String> {
+    use anyhow::bail;
+    let services = macos_list_network_services();
+    if services.is_empty() {
+        bail!("no active macOS network services found via networksetup");
+    }
+
+    let mut applied = 0usize;
+    for svc in &services {
+        let mut ok = false;
+        if let Some(hp) = target.http_port {
+            let hp_s = hp.to_string();
+            ok |= macos_ns_run(&["-setwebproxy", svc, "127.0.0.1", &hp_s]);
+            let _ = macos_ns_run(&["-setwebproxystate", svc, "on"]);
+            let _ = macos_ns_run(&["-setsecurewebproxy", svc, "127.0.0.1", &hp_s]);
+            let _ = macos_ns_run(&["-setsecurewebproxystate", svc, "on"]);
+        } else {
+            let _ = macos_ns_run(&["-setwebproxystate", svc, "off"]);
+            let _ = macos_ns_run(&["-setsecurewebproxystate", svc, "off"]);
+        }
+
+        if let Some(sp) = target.socks_port {
+            let sp_s = sp.to_string();
+            ok |= macos_ns_run(&["-setsocksfirewallproxy", svc, "127.0.0.1", &sp_s]);
+            let _ = macos_ns_run(&["-setsocksfirewallproxystate", svc, "on"]);
+        } else {
+            let _ = macos_ns_run(&["-setsocksfirewallproxystate", svc, "off"]);
+        }
+
+        let _ = macos_ns_run(&[
+            "-setproxybypassdomains",
+            svc,
+            "127.0.0.1",
+            "localhost",
+            "*.local",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]);
+        if ok {
+            applied += 1;
+        }
+    }
+
+    if applied == 0 {
+        bail!("failed to configure macOS system proxy via networksetup");
+    }
+    Ok(format!(
+        "macOS system proxy enabled across {applied} network service(s) (HTTP={:?}, SOCKS5={:?})",
+        target.http_port, target.socks_port
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn disable_macos() -> Result<String> {
+    let services = macos_list_network_services();
+    for svc in &services {
+        let _ = macos_ns_run(&["-setwebproxystate", svc, "off"]);
+        let _ = macos_ns_run(&["-setsecurewebproxystate", svc, "off"]);
+        let _ = macos_ns_run(&["-setsocksfirewallproxystate", svc, "off"]);
+    }
+    Ok(format!(
+        "macOS system proxy disabled across {} network service(s)",
+        services.len()
+    ))
 }
 
 #[cfg(windows)]

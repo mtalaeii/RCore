@@ -1844,7 +1844,103 @@ mod platform {
     }
 }
 
-#[cfg(all(not(target_os = "linux"), not(windows)))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::ffi::OsString;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    use anyhow::{bail, Context, Result};
+
+    use crate::log_info;
+
+    pub fn attach_elevated_session(_log_pipe: &str, _ctl_pipe: Option<&str>, _force_color: bool) {}
+    pub fn install_elevation_service() -> Result<()> {
+        Ok(())
+    }
+    pub fn run_elevation_service() -> Result<()> {
+        Ok(())
+    }
+
+    fn run_via_sudo(exe: &PathBuf, args: &[OsString]) -> Result<Option<i32>> {
+        let mut cmd = Command::new("/usr/bin/sudo");
+        cmd.arg("env").arg("RCORE_ELEVATED=1");
+        for key in ["RCORE_LINK", "RCORE_LOG"] {
+            if let Ok(val) = std::env::var(key) {
+                cmd.arg(format!("{key}={val}"));
+            }
+        }
+        cmd.arg(exe)
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let status = cmd.status().context("executing sudo for macOS elevation")?;
+        Ok(Some(status.code().unwrap_or(1)))
+    }
+
+    pub fn ensure_privileges(
+        _needs_tun: bool,
+        _needs_geoshield: bool,
+        reason: &str,
+    ) -> Result<Option<i32>> {
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(None);
+        }
+        if std::env::var_os("RCORE_ELEVATED").is_some() {
+            bail!("{reason} requires root privileges on macOS, but elevation did not yield UID 0");
+        }
+
+        let exe = std::env::current_exe().context("resolving current rcore executable path")?;
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let has_tty = unsafe { libc::isatty(libc::STDIN_FILENO) != 0 };
+
+        let cached = Command::new("/usr/bin/sudo")
+            .arg("-n")
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if cached {
+            log_info!(
+                "core/elevate",
+                "{reason} requires root privileges on macOS — elevating via sudo"
+            );
+            return run_via_sudo(&exe, &args);
+        }
+
+        if !has_tty {
+            bail!(
+                "{reason} requires root privileges on macOS (run with `sudo {} ...`, or grant setuid once via `sudo chown root:wheel {} && sudo chmod 4755 {}`)",
+                exe.display(),
+                exe.display(),
+                exe.display()
+            );
+        }
+
+        log_info!(
+            "core/elevate",
+            "{reason} requires root privileges on macOS — prompting sudo password..."
+        );
+        let v_status = Command::new("/usr/bin/sudo")
+            .arg("-v")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status();
+        match v_status {
+            Ok(st) if st.success() => run_via_sudo(&exe, &args),
+            Ok(st) if st.signal() == Some(libc::SIGINT) || st.code() == Some(130) => Ok(Some(130)),
+            _ => bail!("{reason} requires administrator/root privileges on macOS (sudo authentication failed)"),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use anyhow::Result;
 

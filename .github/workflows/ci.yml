@@ -120,6 +120,45 @@ jobs:
           name: rcore-windows-x86_64
           path: artifacts/rcore-windows-x86_64.exe
 
+  test-macos-aarch64:
+    name: Test & Build (macOS Apple Silicon arm64)
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package macOS Apple Silicon
+        run: |
+          mkdir -p artifacts
+          cp target/release/rcore artifacts/rcore-macos-aarch64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rcore-macos-aarch64
+          path: artifacts/rcore-macos-aarch64
+
+  build-macos-x86_64:
+    name: Build (macOS Intel x86_64)
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - run: cargo build --release --target x86_64-apple-darwin
+      - name: Package macOS Intel x86_64
+        run: |
+          mkdir -p artifacts
+          cp target/x86_64-apple-darwin/release/rcore artifacts/rcore-macos-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rcore-macos-x86_64
+          path: artifacts/rcore-macos-x86_64
+
   build-gui-linux:
     name: Test & Build GUI (Linux x86_64)
     runs-on: ubuntu-latest
@@ -171,6 +210,45 @@ jobs:
           name: rcore-gui-windows-x86_64
           path: artifacts/rcore-gui-windows-x86_64.exe
 
+  build-gui-macos-aarch64:
+    name: Test & Build GUI (macOS Apple Silicon arm64)
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p rcore-gui
+      - run: cargo build --release -p rcore-gui
+      - name: Package GUI macOS Apple Silicon
+        run: |
+          mkdir -p artifacts
+          cp target/release/rcore-gui artifacts/rcore-gui-macos-aarch64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rcore-gui-macos-aarch64
+          path: artifacts/rcore-gui-macos-aarch64
+
+  build-gui-macos-x86_64:
+    name: Build GUI (macOS Intel x86_64)
+    runs-on: macos-14
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - run: cargo build --release -p rcore-gui --target x86_64-apple-darwin
+      - name: Package GUI macOS Intel x86_64
+        run: |
+          mkdir -p artifacts
+          cp target/x86_64-apple-darwin/release/rcore-gui artifacts/rcore-gui-macos-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rcore-gui-macos-x86_64
+          path: artifacts/rcore-gui-macos-x86_64
+
   build-server-linux-x86_64:
     name: Test & Build Server (Linux x86_64 static musl)
     runs-on: ubuntu-latest
@@ -215,7 +293,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-linux, build-linux-aarch64, test-windows, build-gui-linux, build-gui-windows, build-server-linux-x86_64, build-server-linux-aarch64]
+    needs: [test-linux, build-linux-aarch64, test-windows, test-macos-aarch64, build-macos-x86_64, build-gui-linux, build-gui-windows, build-gui-macos-aarch64, build-gui-macos-x86_64, build-server-linux-x86_64, build-server-linux-aarch64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

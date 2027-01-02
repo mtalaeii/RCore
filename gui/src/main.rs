@@ -7883,7 +7883,21 @@ fn read_process_rss_mb(pid: Option<u32>) -> Option<f64> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn read_process_rss_mb(pid: Option<u32>) -> Option<f64> {
+    let target = pid.unwrap_or_else(std::process::id);
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &target.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let kb: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(kb / 1024.0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_process_rss_mb(_pid: Option<u32>) -> Option<f64> {
     None
 }

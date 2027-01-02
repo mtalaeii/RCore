@@ -57,13 +57,19 @@ fn bind_std_udp(v6: bool, bind_iface: Option<&str>) -> Result<std::net::UdpSocke
             format!("refusing to bind Hysteria2 UDP unbound while TUN is active (WAN '{iface}')")
         })?;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(iface) = bind_iface {
+        crate::common::bind_to_device_macos(&sock, iface, v6).with_context(|| {
+            format!("refusing to bind Hysteria2 UDP unbound while TUN is active (WAN '{iface}')")
+        })?;
+    }
     #[cfg(windows)]
     if let Some(iface) = bind_iface {
         crate::common::bind_to_interface_index(&sock, iface, v6).with_context(|| {
             format!("refusing to bind Hysteria2 UDP unbound while TUN is active (WAN '{iface}')")
         })?;
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = bind_iface;
     sock.set_nonblocking(true)?;
     Ok(sock)

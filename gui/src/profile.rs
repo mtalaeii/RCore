@@ -546,7 +546,16 @@ pub fn app_config_dir() -> PathBuf {
             return PathBuf::from(appdata).join("rcore-gui");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("rcore-gui");
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             return PathBuf::from(xdg).join("rcore-gui");

@@ -263,7 +263,63 @@ fn read_os_net_bytes(_tun_active: bool, core_pid: Option<u32>) -> Option<(u64, u
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn read_os_net_bytes(tun_active: bool, _core_pid: Option<u32>) -> Option<(u64, u64)> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("/usr/sbin/netstat")
+        .args(["-ibn"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut seen_ifaces = std::collections::HashSet::new();
+    let mut tun_rx = 0u64;
+    let mut tun_tx = 0u64;
+    let mut wan_rx = 0u64;
+    let mut wan_tx = 0u64;
+
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // `<Link#N>` lines have 11 columns: Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll
+        // (or 10 columns when Address is absent). Check Network column starts with `<Link#`.
+        if cols.len() < 10 || !cols[2].starts_with("<Link#") {
+            continue;
+        }
+        let iface = cols[0];
+        if !seen_ifaces.insert(iface.to_string()) {
+            continue;
+        }
+        let (ibytes, obytes) = if cols.len() >= 11 {
+            (
+                cols[6].parse::<u64>().unwrap_or(0),
+                cols[9].parse::<u64>().unwrap_or(0),
+            )
+        } else {
+            (
+                cols[5].parse::<u64>().unwrap_or(0),
+                cols[8].parse::<u64>().unwrap_or(0),
+            )
+        };
+        if iface.starts_with("utun") {
+            tun_rx = tun_rx.saturating_add(ibytes);
+            tun_tx = tun_tx.saturating_add(obytes);
+        } else if iface.starts_with("en") {
+            wan_rx = wan_rx.saturating_add(ibytes);
+            wan_tx = wan_tx.saturating_add(obytes);
+        }
+    }
+
+    if tun_active && (tun_rx > 0 || tun_tx > 0) {
+        Some((tun_tx, tun_rx))
+    } else {
+        Some((wan_rx, wan_tx))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn read_os_net_bytes(_tun_active: bool, _core_pid: Option<u32>) -> Option<(u64, u64)> {
     None
 }

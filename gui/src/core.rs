@@ -211,9 +211,6 @@ impl CoreRuntime {
 
         let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let engine = settings.core;
-        let is_windows_elevated = cfg!(windows)
-            && engine == CoreEngine::Rcore
-            && (settings.system_tun || settings.geoshield_enabled);
         let Some(bin) = resolve_core_binary(engine, settings.custom_path_for(engine)) else {
             bail!(
                 "Core binary '{}' not found! Place it next to rcore-gui, add it to PATH, or set its path in Core Manager.",
@@ -231,7 +228,12 @@ impl CoreRuntime {
         let cfg_str = cfg_path.to_string_lossy().to_string();
         #[cfg(target_os = "linux")]
         let use_pkexec_exec = prepare_linux_tun_privileges(&bin, engine, settings, &self.logs)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let use_pkexec_exec = {
+            prepare_macos_tun_privileges(&bin, engine, settings, &self.logs)?;
+            false
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let use_pkexec_exec = false;
 
         let mut cmd = build_core_command(&bin, engine, &cfg_str, settings, use_pkexec_exec);
@@ -568,6 +570,75 @@ fn build_core_command(
         apply_no_window(&mut cmd);
         cmd
     }
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_tun_privileges(
+    bin: &Path,
+    engine: CoreEngine,
+    settings: &GuiSettings,
+    logs: &Arc<Mutex<VecDeque<LogEntry>>>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let needs_priv = settings.system_tun
+        || (engine == CoreEngine::Rcore && settings.geoshield_enabled);
+    if !needs_priv {
+        return Ok(());
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let target = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    if let Ok(meta) = std::fs::metadata(&target) {
+        // Already owned by root with setuid bit (0o4000) -> zero password prompts!
+        if meta.uid() == 0 && (meta.mode() & 0o4000) != 0 {
+            return Ok(());
+        }
+    }
+
+    let target_str = target.to_string_lossy();
+    let escaped_sh = target_str.replace('\'', "'\\''");
+    let shell_cmd = format!(
+        "chown root:wheel '{}' && chmod 4755 '{}'",
+        escaped_sh, escaped_sh
+    );
+    let escaped_as = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges with prompt \"rcore needs one-time administrator approval to enable macOS System TUN / GeoShield on {}.\"",
+        escaped_as,
+        engine.binary_name()
+    );
+
+    push_log_to(
+        logs,
+        LogLevelTag::Info,
+        format!(
+            "[gui] Requesting one-time macOS administrator approval for {} TUN/GeoShield...",
+            engine.binary_name()
+        ),
+    );
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .output()
+        .context("invoking osascript for macOS administrator authorization")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "macOS administrator authorization failed or was cancelled: {}",
+            stderr.trim()
+        );
+    }
+    push_log_to(
+        logs,
+        LogLevelTag::Info,
+        format!(
+            "[gui] macOS TUN/GeoShield privilege setup succeeded for {} (no future password prompts needed)",
+            target.display()
+        ),
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

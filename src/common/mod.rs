@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -178,6 +178,44 @@ pub fn bind_to_device<F: AsRawFd>(sock: &F, iface: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bind a raw socket to a specific macOS physical interface (`en0`, etc.) using
+/// `IP_BOUND_IF` / `IPV6_BOUND_IF` so outbound traffic bypasses `utun` routes and cannot loop.
+#[cfg(target_os = "macos")]
+pub fn bind_to_device_macos<F: AsRawFd>(sock: &F, iface: &str, v6: bool) -> Result<()> {
+    // Darwin <netinet/in.h> IP_BOUND_IF = 25, <netinet6/in6.h> IPV6_BOUND_IF = 125
+    const IP_BOUND_IF: libc::c_int = 25;
+    const IPV6_BOUND_IF: libc::c_int = 125;
+
+    let c_iface = std::ffi::CString::new(iface)?;
+    let ifindex: u32 = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
+    if ifindex == 0 {
+        anyhow::bail!("macOS interface '{iface}' not found (if_nametoindex returned 0)");
+    }
+    let (level, optname) = if v6 {
+        (libc::IPPROTO_IPV6, IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, IP_BOUND_IF)
+    };
+    let ret = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            level,
+            optname,
+            &ifindex as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "{}({iface}, ifindex={ifindex})",
+                if v6 { "IPV6_BOUND_IF" } else { "IP_BOUND_IF" }
+            )
+        });
+    }
+    Ok(())
+}
+
 /// Bind a raw socket to a specific Windows physical interface index using
 /// `IP_UNICAST_IF` (IPv4, big-endian) or `IPV6_UNICAST_IF` (IPv6, host-endian)
 /// so outbound traffic bypasses the Wintun adapter even when default routes point to TUN.
@@ -235,6 +273,14 @@ pub async fn dial_tcp(addr: SocketAddr, bind_iface: Option<&str>) -> Result<TcpS
             )
         })?;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(iface) = bind_iface {
+        bind_to_device_macos(&sock, iface, addr.is_ipv6()).with_context(|| {
+            format!(
+                "refusing to dial {addr} unbound while TUN is active (WAN interface '{iface}' unavailable)"
+            )
+        })?;
+    }
     #[cfg(windows)]
     if let Some(iface) = bind_iface {
         bind_to_interface_index(&sock, iface, addr.is_ipv6()).with_context(|| {
@@ -243,7 +289,7 @@ pub async fn dial_tcp(addr: SocketAddr, bind_iface: Option<&str>) -> Result<TcpS
             )
         })?;
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = bind_iface;
     let stream = sock
         .connect(addr)
@@ -267,13 +313,19 @@ pub async fn bind_udp(v6: bool, bind_iface: Option<&str>) -> Result<UdpSocket> {
             format!("refusing to bind UDP unbound while TUN is active (WAN interface '{iface}' unavailable)")
         })?;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(iface) = bind_iface {
+        bind_to_device_macos(&sock, iface, v6).with_context(|| {
+            format!("refusing to bind UDP unbound while TUN is active (WAN interface '{iface}' unavailable)")
+        })?;
+    }
     #[cfg(windows)]
     if let Some(iface) = bind_iface {
         bind_to_interface_index(&sock, iface, v6).with_context(|| {
             format!("refusing to bind UDP unbound while TUN is active (WAN interface '{iface}' unavailable)")
         })?;
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let _ = bind_iface;
     Ok(sock)
 }
