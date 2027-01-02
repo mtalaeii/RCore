@@ -283,7 +283,10 @@ pub fn build_singbox_subscription(
                     "server_port": inb.port,
                     "uuid": active_uuid,
                 });
-                if !inb.flow.is_empty() && inb.transport == Transport::Tcp {
+                if inb.security == Security::Reality
+                    && inb.transport == Transport::Tcp
+                    && !inb.flow.is_empty()
+                {
                     m["flow"] = json!(inb.flow);
                 }
                 m
@@ -460,7 +463,10 @@ pub fn build_clash_subscription(
                     inb.port,
                     inb.transport.as_str()
                 ));
-                if !inb.flow.is_empty() && inb.transport == Transport::Tcp {
+                if inb.security == Security::Reality
+                    && inb.transport == Transport::Tcp
+                    && !inb.flow.is_empty()
+                {
                     proxies.push_str(&format!("    flow: {}\n", inb.flow));
                 }
                 if inb.security == Security::Reality {
@@ -497,6 +503,12 @@ pub fn build_clash_subscription(
                         "    ws-opts:\n      path: \"{}\"\n",
                         inb.ws_path
                     ));
+                    if !inb.ws_host.is_empty() {
+                        proxies.push_str(&format!(
+                            "      headers:\n        Host: \"{}\"\n",
+                            inb.ws_host
+                        ));
+                    }
                 } else if inb.transport == Transport::Grpc {
                     proxies.push_str(&format!(
                         "    grpc-opts:\n      grpc-service-name: \"{}\"\n",
@@ -517,6 +529,23 @@ pub fn build_clash_subscription(
                         inb.tls.cert_path.is_empty()
                     ));
                 }
+                if inb.transport == Transport::Ws {
+                    proxies.push_str(&format!(
+                        "    ws-opts:\n      path: \"{}\"\n",
+                        inb.ws_path
+                    ));
+                    if !inb.ws_host.is_empty() {
+                        proxies.push_str(&format!(
+                            "      headers:\n        Host: \"{}\"\n",
+                            inb.ws_host
+                        ));
+                    }
+                } else if inb.transport == Transport::Grpc {
+                    proxies.push_str(&format!(
+                        "    grpc-opts:\n      grpc-service-name: \"{}\"\n",
+                        inb.grpc_service_name
+                    ));
+                }
             }
             Protocol::Trojan => {
                 let pass = if active_uuid != user.uuid {
@@ -525,11 +554,29 @@ pub fn build_clash_subscription(
                     user.password.as_str()
                 };
                 proxies.push_str(&format!(
-                    "  - name: \"{name}\"\n    type: trojan\n    server: {host}\n    port: {}\n    password: \"{pass}\"\n    udp: true\n    sni: {}\n    skip-cert-verify: {}\n",
+                    "  - name: \"{name}\"\n    type: trojan\n    server: {host}\n    port: {}\n    password: \"{pass}\"\n    udp: true\n    network: {}\n    sni: {}\n    skip-cert-verify: {}\n",
                     inb.port,
+                    inb.transport.as_str(),
                     if inb.tls.sni.is_empty() { host } else { &inb.tls.sni },
                     inb.tls.cert_path.is_empty()
                 ));
+                if inb.transport == Transport::Ws {
+                    proxies.push_str(&format!(
+                        "    ws-opts:\n      path: \"{}\"\n",
+                        inb.ws_path
+                    ));
+                    if !inb.ws_host.is_empty() {
+                        proxies.push_str(&format!(
+                            "      headers:\n        Host: \"{}\"\n",
+                            inb.ws_host
+                        ));
+                    }
+                } else if inb.transport == Transport::Grpc {
+                    proxies.push_str(&format!(
+                        "    grpc-opts:\n      grpc-service-name: \"{}\"\n",
+                        inb.grpc_service_name
+                    ));
+                }
             }
             Protocol::Shadowsocks => {
                 let (_, upsk) = derive_user_ss2022_psk(&user.password, &inb.ss_method);

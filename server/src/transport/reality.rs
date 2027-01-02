@@ -487,7 +487,11 @@ pub fn try_authenticate_reality(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let max_diff_s = (cfg.max_time_diff_ms / 1000).max(30) as i64;
-            if (now - client_ts).abs() > max_diff_s {
+            let diff = (now - client_ts).abs();
+            if diff > max_diff_s {
+                eprintln!(
+                    "[reality] auth rejected (clock skew {diff}s > max {max_diff_s}s; falling back to cover site)"
+                );
                 continue;
             }
         }
@@ -518,6 +522,12 @@ pub fn try_authenticate_reality(
                 auth_key,
                 client_x25519_pub: client_pub,
             });
+        } else {
+            eprintln!(
+                "[reality] auth rejected (shortId {} not in configured {:?}; falling back to cover site)",
+                hex::encode(client_sid),
+                cfg.short_ids
+            );
         }
     }
 
@@ -620,6 +630,18 @@ impl ServerRealityReader {
             }
         }
     }
+
+    pub async fn read_exact(&mut self, dst: &mut [u8]) -> Result<()> {
+        let mut off = 0usize;
+        while off < dst.len() {
+            let n = self.read(&mut dst[off..]).await?;
+            if n == 0 {
+                bail!("unexpected EOF reading REALITY stream ({off}/{} bytes)", dst.len());
+            }
+            off += n;
+        }
+        Ok(())
+    }
 }
 
 impl ServerRealityWriter {
@@ -648,6 +670,11 @@ impl ServerRealityWriter {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
+        if !self.direct_mode {
+            if let Ok(rec) = self.cipher.seal_record(REC_ALERT, &[1, 0]) {
+                let _ = self.net_w.write_all(&rec).await;
+            }
+        }
         self.net_w.shutdown().await?;
         Ok(())
     }

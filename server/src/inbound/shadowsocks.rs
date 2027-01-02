@@ -184,11 +184,19 @@ pub async fn handle_ss2022(
     peer: SocketAddr,
     nat_dev: ResolvedNatDevice,
 ) {
-    let Ok(method) = Ss2022Method::parse(&inb.ss_method) else {
-        return;
+    let method = match Ss2022Method::parse(&inb.ss_method) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("[ss2022] '{}' config error: {e}", inb.tag);
+            return;
+        }
     };
     let klen = method.key_len();
     let Some(server_psk) = decode_b64(&inb.ss_server_key).filter(|k| k.len() == klen) else {
+        eprintln!(
+            "[ss2022] '{}' invalid server_key (must decode to {klen} bytes for {})",
+            inb.tag, inb.ss_method
+        );
         return;
     };
 
@@ -229,11 +237,22 @@ pub async fn handle_ss2022(
         }
         match found {
             Some(pair) => pair,
-            None => return,
+            None => {
+                eprintln!("[ss2022] '{}' unknown EIH user from {peer}", inb.tag);
+                return;
+            }
         }
     } else {
-        // ChaCha20-Poly1305: single-PSK mode -> associate with first enabled user
-        let Some(u) = ctx.store.read(|s| s.users.iter().find(|u| u.enabled).cloned()) else {
+        // ChaCha20-Poly1305: single-PSK mode -> prefer first enabled user allowed on this inbound
+        let found = ctx.store.read(|s| {
+            s.users
+                .iter()
+                .find(|u| u.enabled && u.is_inbound_allowed(&inb.tag))
+                .or_else(|| s.users.iter().find(|u| u.enabled))
+                .cloned()
+        });
+        let Some(u) = found else {
+            eprintln!("[ss2022] '{}' no enabled user configured for ChaCha20 inbound", inb.tag);
             return;
         };
         (u, server_psk.clone())
@@ -247,10 +266,15 @@ pub async fn handle_ss2022(
     if stream.read_exact(&mut fixed_ct).await.is_err() {
         return;
     }
-    let Ok(fixed_pt) = dec.open(&fixed_ct) else {
-        return;
+    let fixed_pt = match dec.open(&fixed_ct) {
+        Ok(pt) => pt,
+        Err(_) => {
+            eprintln!("[ss2022] '{}' fixed-header AEAD auth failed from {peer}", inb.tag);
+            return;
+        }
     };
     if fixed_pt.len() != 11 || fixed_pt[0] != SS2022_TYPE_CLIENT {
+        eprintln!("[ss2022] '{}' invalid fixed header type from {peer}", inb.tag);
         return;
     }
     let ts = u64::from_be_bytes([
@@ -261,11 +285,16 @@ pub async fn handle_ss2022(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    if (now - ts).abs() > 120 {
+    let skew = (now - ts).abs();
+    if skew > 120 {
+        eprintln!("[ss2022] '{}' rejected {peer}: clock skew {skew}s > 120s", inb.tag);
         return;
     }
     let var_len = u16::from_be_bytes([fixed_pt[9], fixed_pt[10]]) as usize;
-    if var_len < 7 || var_len > 2048 {
+    // SIP022 variable header holds SOCKS5_ADDR + pad_len(2) + padding(0..=900) + initial payload
+    // (modern PQ TLS 1.3 ClientHellos + padding routinely exceed 2 KB!).
+    if var_len < 7 {
+        eprintln!("[ss2022] '{}' invalid var_len {var_len} from {peer}", inb.tag);
         return;
     }
 
@@ -274,10 +303,15 @@ pub async fn handle_ss2022(
     if stream.read_exact(&mut var_ct).await.is_err() {
         return;
     }
-    let Ok(var_pt) = dec.open(&var_ct) else {
-        return;
+    let var_pt = match dec.open(&var_ct) {
+        Ok(pt) => pt,
+        Err(_) => {
+            eprintln!("[ss2022] '{}' variable-header AEAD auth failed from {peer}", inb.tag);
+            return;
+        }
     };
     let Some((target, addr_used)) = parse_socks5_addr_slice(&var_pt) else {
+        eprintln!("[ss2022] '{}' invalid SOCKS5 address in variable header from {peer}", inb.tag);
         return;
     };
     if var_pt.len() < addr_used + 2 {
@@ -286,6 +320,7 @@ pub async fn handle_ss2022(
     let pad_len = u16::from_be_bytes([var_pt[addr_used], var_pt[addr_used + 1]]) as usize;
     let payload_start = addr_used + 2 + pad_len;
     if payload_start > var_pt.len() {
+        eprintln!("[ss2022] '{}' pad_len {pad_len} exceeds variable header from {peer}", inb.tag);
         return;
     }
     let init_payload = var_pt[payload_start..].to_vec();
@@ -301,16 +336,26 @@ pub async fn handle_ss2022(
         None,
     ) {
         Ok(g) => g,
-        Err(_) => return,
+        Err(e) => {
+            eprintln!("[ss2022] '{}' rejected {peer}: {e}", inb.tag);
+            return;
+        }
     };
 
     let (routing, outbounds) = ctx
         .store
         .read(|s| (s.routing.clone(), s.outbounds.clone()));
 
-    let Ok(mut remote) = dial_target(&target, None, false, &routing, &outbounds, &user_outbound).await
-    else {
-        return;
+    let mut remote = match dial_target(&target, None, false, &routing, &outbounds, &user_outbound).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "[ss2022] '{}' dial {} failed for {peer}: {e:#}",
+                inb.tag,
+                target.display()
+            );
+            return;
+        }
     };
 
     if !init_payload.is_empty() {
@@ -401,10 +446,11 @@ pub async fn handle_ss2022(
                 let Ok(body_ct) = enc.seal(&buf[..n]) else {
                     break;
                 };
-                if cw.write_all(&resp_salt).await.is_err()
-                    || cw.write_all(&fixed_ct).await.is_err()
-                    || cw.write_all(&body_ct).await.is_err()
-                {
+                let mut wire = Vec::with_capacity(resp_salt.len() + fixed_ct.len() + body_ct.len());
+                wire.extend_from_slice(&resp_salt);
+                wire.extend_from_slice(&fixed_ct);
+                wire.extend_from_slice(&body_ct);
+                if cw.write_all(&wire).await.is_err() || cw.flush().await.is_err() {
                     break;
                 }
                 sent_header = true;
@@ -415,7 +461,10 @@ pub async fn handle_ss2022(
                 let Ok(body_ct) = enc.seal(&buf[..n]) else {
                     break;
                 };
-                if cw.write_all(&len_ct).await.is_err() || cw.write_all(&body_ct).await.is_err() {
+                let mut wire = Vec::with_capacity(len_ct.len() + body_ct.len());
+                wire.extend_from_slice(&len_ct);
+                wire.extend_from_slice(&body_ct);
+                if cw.write_all(&wire).await.is_err() {
                     break;
                 }
             }
@@ -425,4 +474,53 @@ pub async fn handle_ss2022(
     };
 
     tokio::join!(up, dn);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockEncrypt;
+
+    #[test]
+    fn ss2022_eih_and_stream_cipher_roundtrip() {
+        for (method, name) in [
+            (Ss2022Method::Aes128Gcm, "2022-blake3-aes-128-gcm"),
+            (Ss2022Method::Aes256Gcm, "2022-blake3-aes-256-gcm"),
+        ] {
+            let klen = method.key_len();
+            let server_psk = vec![0x33u8; klen];
+            let (user_psk, _) = derive_user_ss2022_psk("test-user-pass", name);
+            let req_salt = vec![0x55u8; klen];
+
+            // Client builds EIH = AES-ECB(server_psk, BLAKE3(user_psk)[0..16] XOR req_salt[0..16])
+            let h = blake3::hash(&user_psk);
+            let mut eih = [0u8; 16];
+            for j in 0..16 {
+                eih[j] = h.as_bytes()[j] ^ req_salt[j];
+            }
+            match klen {
+                16 => Aes128::new(GenericArray::from_slice(&server_psk))
+                    .encrypt_block(GenericArray::from_mut_slice(&mut eih)),
+                32 => Aes256::new(GenericArray::from_slice(&server_psk))
+                    .encrypt_block(GenericArray::from_mut_slice(&mut eih)),
+                _ => unreachable!(),
+            }
+
+            // Server decrypts EIH and verifies uPSK hash match
+            aes_ecb_decrypt(&server_psk, &mut eih);
+            for j in 0..16 {
+                eih[j] ^= req_salt[j];
+            }
+            assert_eq!(&eih, &h.as_bytes()[..16]);
+
+            // Stream cipher roundtrip (including >2KB variable header)
+            let subkey = derive_subkey(&user_psk, &req_salt, klen);
+            let mut enc = SsStreamCipher::new(method, &subkey);
+            let mut dec = SsStreamCipher::new(method, &subkey);
+            let large_var = vec![0xABu8; 3200];
+            let ct = enc.seal(&large_var).unwrap();
+            let pt = dec.open(&ct).unwrap();
+            assert_eq!(pt, large_var);
+        }
+    }
 }

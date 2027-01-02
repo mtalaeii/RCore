@@ -583,10 +583,13 @@ pub fn build_ed25519_x509_with_sig(
     // SubjectPublicKeyInfo: SEQUENCE { ed25519_alg, BIT STRING(pub) }
     let spki = der_seq(&[ed25519_alg.clone(), der_bit_string(ed25519_pub)]);
 
-    // BasicConstraints & SubjectAltName extension so TLS clients accept CN/DNS
+    // SubjectAltName extension so TLS clients accept both DNS names (0x82) and IP literals (0x87).
+    let effective_cn = if cn.is_empty() { "localhost" } else { cn };
     let mut san_body = Vec::new();
-    if !cn.is_empty() {
-        san_body.extend_from_slice(&der_tlv(0x82, cn.as_bytes()));
+    match effective_cn.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => san_body.extend_from_slice(&der_tlv(0x87, &v4.octets())),
+        Ok(IpAddr::V6(v6)) => san_body.extend_from_slice(&der_tlv(0x87, &v6.octets())),
+        Err(_) => san_body.extend_from_slice(&der_tlv(0x82, effective_cn.as_bytes())),
     }
     let san_ext = der_seq(&[
         der_oid(&[0x55, 0x1d, 0x11]), // subjectAltName

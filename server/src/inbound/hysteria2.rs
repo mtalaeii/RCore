@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use blake2::digest::consts::U32;
@@ -552,8 +552,9 @@ pub async fn run_hysteria2_inbound(
                 let ctx = ctx.clone();
                 let inb = inb.clone();
                 tokio::spawn(async move {
-                    if let Ok(conn) = inc.await {
-                        handle_hy2_connection(ctx, inb, conn).await;
+                    match inc.await {
+                        Ok(conn) => handle_hy2_connection(ctx, inb, conn).await,
+                        Err(e) => eprintln!("[hy2] '{}' QUIC handshake error: {e}", inb.tag),
                     }
                 });
             }
@@ -567,10 +568,16 @@ pub async fn run_hysteria2_inbound(
 async fn handle_hy2_connection(ctx: Arc<ServerContext>, inb: InboundConfig, conn: Connection) {
     let peer = conn.remote_address();
 
-    // Send HTTP/3 server control stream (SETTINGS_H3_DATAGRAM = 1)
-    if let Ok(mut ctrl) = conn.open_uni().await {
-        let _ = ctrl.write_all(&build_h3_server_control_stream()).await;
-    }
+    // Open HTTP/3 server control stream (SETTINGS_H3_DATAGRAM = 1) and KEEP IT ALIVE
+    // for the entire QUIC session — closing it early violates RFC 9114 §6.2.1
+    // (`H3_CLOSED_CRITICAL_STREAM`) and causes hysteria/sing-box/v2rayNG clients to abort!
+    let _server_ctrl_stream = match conn.open_uni().await {
+        Ok(mut ctrl) => {
+            let _ = ctrl.write_all(&build_h3_server_control_stream()).await;
+            Some(ctrl)
+        }
+        Err(_) => None,
+    };
 
     // Wait for client's HTTP/3 POST /auth request stream
     let (mut auth_send, mut auth_recv) =
@@ -600,6 +607,7 @@ async fn handle_hy2_connection(ctx: Arc<ServerContext>, inb: InboundConfig, conn
     let auth_pass = headers.get("hysteria-auth").cloned().unwrap_or_default();
 
     let Some((user, device)) = ctx.resolve_user_by_password(&auth_pass) else {
+        eprintln!("[hy2] '{}' auth 404 (unknown password) from {peer}", inb.tag);
         let _ = auth_send.write_all(&build_h3_auth_response(404, 0)).await;
         let _ = auth_send.finish();
         return;
@@ -630,7 +638,8 @@ async fn handle_hy2_connection(ctx: Arc<ServerContext>, inb: InboundConfig, conn
         tunnel_override,
     ) {
         Ok(g) => Arc::new(g),
-        Err(_) => {
+        Err(e) => {
+            eprintln!("[hy2] '{}' auth 403 for {} from {peer}: {e}", inb.tag, user.username);
             let _ = auth_send.write_all(&build_h3_auth_response(403, 0)).await;
             let _ = auth_send.finish();
             return;
@@ -771,13 +780,54 @@ fn parse_host_port(s: &str) -> Option<TargetAddr> {
     }
 }
 
+struct FragEntry {
+    addr: String,
+    frags: Vec<Option<Vec<u8>>>,
+    received: usize,
+    created: Instant,
+}
+
+fn encode_hy2_udp_datagrams(
+    session_id: u32,
+    pkt_id: u16,
+    addr: &str,
+    payload: &[u8],
+    max_dgram: usize,
+) -> Vec<Vec<u8>> {
+    let mut addr_hdr = Vec::with_capacity(8 + addr.len());
+    encode_quic_varint(addr.len() as u64, &mut addr_hdr);
+    addr_hdr.extend_from_slice(addr.as_bytes());
+    let overhead = 8 + addr_hdr.len();
+    let max_chunk = max_dgram.saturating_sub(overhead).max(64);
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![&[]]
+    } else {
+        payload.chunks(max_chunk).collect()
+    };
+    let frag_count = chunks.len().min(255) as u8;
+    let mut out = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.into_iter().take(255).enumerate() {
+        let mut d = Vec::with_capacity(overhead + chunk.len());
+        d.extend_from_slice(&session_id.to_be_bytes());
+        d.extend_from_slice(&pkt_id.to_be_bytes());
+        d.push(idx as u8);
+        d.push(frag_count);
+        d.extend_from_slice(&addr_hdr);
+        d.extend_from_slice(chunk);
+        out.push(d);
+    }
+    out
+}
+
 async fn handle_hy2_udp_datagrams(
     ctx: Arc<ServerContext>,
     conn: Connection,
     guard: Arc<crate::limiter::ConnGuard>,
 ) {
-    let sessions: Arc<AsyncMutex<HashMap<u32, Arc<UdpSocket>>>> =
+    // Keyed by `(session_id, is_ipv6)` so both IPv4 and IPv6 UDP destinations work cleanly.
+    let sessions: Arc<AsyncMutex<HashMap<(u32, bool), Arc<UdpSocket>>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
+    let mut defrag: HashMap<(u32, u16), FragEntry> = HashMap::new();
     let block_priv = ctx.store.read(|s| s.routing.block_private_ip);
 
     while let Ok(dgram) = conn.read_datagram().await {
@@ -789,9 +839,10 @@ async fn handle_hy2_udp_datagrams(
             continue;
         }
         let session_id = u32::from_be_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
-        let frag_count = dgram[7];
-        if frag_count != 1 {
-            // Single-fragment fast path covers almost all DNS/UDP datagrams
+        let pkt_id = u16::from_be_bytes([dgram[4], dgram[5]]);
+        let frag_id = dgram[6] as usize;
+        let frag_count = dgram[7] as usize;
+        if frag_count == 0 || frag_id >= frag_count {
             continue;
         }
         let Some((addr_len, used)) = decode_quic_varint(&dgram[8..]) else {
@@ -805,8 +856,40 @@ async fn handle_hy2_udp_datagrams(
         let Ok(addr_str) = std::str::from_utf8(&dgram[addr_start..addr_end]) else {
             continue;
         };
-        let payload = &dgram[addr_end..];
-        let Some(target) = parse_host_port(addr_str) else {
+        let frag_payload = &dgram[addr_end..];
+
+        let (final_addr, final_payload): (String, Vec<u8>) = if frag_count == 1 {
+            (addr_str.to_string(), frag_payload.to_vec())
+        } else {
+            let now = Instant::now();
+            defrag.retain(|_, v| now.duration_since(v.created) < Duration::from_secs(10));
+            let key = (session_id, pkt_id);
+            let entry = defrag.entry(key).or_insert_with(|| FragEntry {
+                addr: addr_str.to_string(),
+                frags: vec![None; frag_count],
+                received: 0,
+                created: now,
+            });
+            if entry.frags.len() != frag_count {
+                defrag.remove(&key);
+                continue;
+            }
+            if entry.frags[frag_id].is_none() {
+                entry.frags[frag_id] = Some(frag_payload.to_vec());
+                entry.received += 1;
+            }
+            if entry.received < frag_count {
+                continue;
+            }
+            let done = defrag.remove(&key).unwrap();
+            let mut assembled = Vec::new();
+            for part in done.frags.into_iter().flatten() {
+                assembled.extend_from_slice(&part);
+            }
+            (done.addr, assembled)
+        };
+
+        let Some(target) = parse_host_port(&final_addr) else {
             continue;
         };
         let dst = match target {
@@ -823,24 +906,28 @@ async fn handle_hy2_udp_datagrams(
             continue;
         }
 
+        let is_v6 = dst_sa.is_ipv6();
+        let sock_key = (session_id, is_v6);
         let sock = {
             let mut map = sessions.lock().await;
-            if let Some(s) = map.get(&session_id) {
+            if let Some(s) = map.get(&sock_key) {
                 s.clone()
             } else {
-                let Ok(s) = UdpSocket::bind("0.0.0.0:0").await else {
+                let bind_ip = if is_v6 { "[::]:0" } else { "0.0.0.0:0" };
+                let Ok(s) = UdpSocket::bind(bind_ip).await else {
                     continue;
                 };
                 let s = Arc::new(s);
-                map.insert(session_id, s.clone());
+                map.insert(sock_key, s.clone());
 
-                // Spawn reply pump for this UDP session
+                // Spawn reply pump for this UDP session and clean up map entry on idle/exit
                 let s_dn = s.clone();
                 let conn_dn = conn.clone();
                 let guard_dn = guard.clone();
+                let sessions_dn = sessions.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 2048];
-                    let mut pkt_id: u16 = 0;
+                    let mut buf = vec![0u8; 65535];
+                    let mut reply_pkt_id: u16 = 0;
                     loop {
                         if guard_dn.is_cancelled() {
                             break;
@@ -851,29 +938,60 @@ async fn handle_hy2_udp_datagrams(
                         else {
                             break;
                         };
-                        pkt_id = pkt_id.wrapping_add(1);
+                        reply_pkt_id = reply_pkt_id.wrapping_add(1);
                         let from_str = from.to_string();
-                        let mut out = Vec::with_capacity(16 + from_str.len() + n);
-                        out.extend_from_slice(&session_id.to_be_bytes());
-                        out.extend_from_slice(&pkt_id.to_be_bytes());
-                        out.push(0); // frag_id
-                        out.push(1); // frag_count
-                        encode_quic_varint(from_str.len() as u64, &mut out);
-                        out.extend_from_slice(from_str.as_bytes());
-                        out.extend_from_slice(&buf[..n]);
-                        if conn_dn.send_datagram(Bytes::from(out)).is_err() {
+                        let max_dgram = conn_dn.max_datagram_size().unwrap_or(1200);
+                        let dgrams = encode_hy2_udp_datagrams(
+                            session_id,
+                            reply_pkt_id,
+                            &from_str,
+                            &buf[..n],
+                            max_dgram,
+                        );
+                        let mut send_ok = true;
+                        for d in dgrams {
+                            if conn_dn.send_datagram(Bytes::from(d)).is_err() {
+                                send_ok = false;
+                                break;
+                            }
+                        }
+                        if !send_ok {
                             break;
                         }
                         guard_dn.throttle(n).await;
                         guard_dn.record_down(n as u64);
                     }
+                    sessions_dn.lock().await.remove(&sock_key);
                 });
                 s
             }
         };
 
-        let _ = sock.send_to(payload, dst_sa).await;
-        guard.throttle(payload.len()).await;
-        guard.record_up(payload.len() as u64);
+        let _ = sock.send_to(&final_payload, dst_sa).await;
+        guard.throttle(final_payload.len()).await;
+        guard.record_up(final_payload.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn salamander_and_qpack_auth_roundtrip() {
+        let psk = b"test-salamander-psk";
+        let plain = b"quic-initial-packet-payload";
+        let mut obfs = salamander_obfuscate(psk, plain);
+        let n = salamander_deobfuscate_in_place(psk, &mut obfs);
+        assert_eq!(&obfs[..n], plain);
+
+        let resp = build_h3_auth_response(233, 12_500_000);
+        // Frame type = HEADERS (0x01), followed by varint length and QPACK block
+        assert_eq!(resp[0], H3_FRAME_HEADERS as u8);
+        let (flen, used) = decode_quic_varint(&resp[1..]).unwrap();
+        let hdrs = decode_qpack_headers(&resp[1 + used..1 + used + flen as usize]);
+        assert_eq!(hdrs.get(":status").map(String::as_str), Some("233"));
+        assert_eq!(hdrs.get("hysteria-udp").map(String::as_str), Some("true"));
+        assert_eq!(hdrs.get("hysteria-cc-rx").map(String::as_str), Some("12500000"));
     }
 }

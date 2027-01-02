@@ -220,12 +220,22 @@ async fn handle_shared_tcp_conn(
         return;
     }
 
-    // Peek the first 5 bytes to detect TLS ClientHello vs plain TCP/HTTP
+    // Peek the first 5 bytes to detect TLS ClientHello vs plain TCP/HTTP.
+    // If the first byte is 0x16 (TLS Handshake) and the client fragmented the TCP segment
+    // (e.g. DPI-bypass `sni_split` / `fragment`), finish reading all 5 header bytes!
     let mut hdr = [0u8; 5];
-    let n = match tokio::time::timeout(Duration::from_secs(10), tcp.read(&mut hdr)).await {
+    let mut n = match tokio::time::timeout(Duration::from_secs(10), tcp.read(&mut hdr)).await {
         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
         Ok(Ok(n)) => n,
     };
+    if n < 5 && hdr[0] == 0x16 {
+        while n < 5 {
+            match tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut hdr[n..])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(m)) => n += m,
+            }
+        }
+    }
 
     // Is this a TLS ClientHello record (`16 03 01..03 <len>`)?
     if n == 5 && hdr[0] == 0x16 && hdr[1] == 0x03 {
@@ -241,7 +251,47 @@ async fn handle_shared_tcp_conn(
                 raw_record.extend_from_slice(&hdr);
                 raw_record.extend_from_slice(&body);
 
-                if let Ok(ch) = parse_client_hello(&body) {
+                // Reassemble TLS ClientHello if a DPI-bypass fragmenter split it across
+                // multiple TLS Handshake records (`16 03 ..`).
+                let mut hs_bytes = body;
+                if hs_bytes.len() >= 4 && hs_bytes[0] == 0x01 {
+                    let expected_hs = 4
+                        + (((hs_bytes[1] as usize) << 16)
+                            | ((hs_bytes[2] as usize) << 8)
+                            | (hs_bytes[3] as usize));
+                    while hs_bytes.len() < expected_hs && hs_bytes.len() < 16384 {
+                        let mut nhdr = [0u8; 5];
+                        if tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut nhdr))
+                            .await
+                            .map(|r| r.is_ok())
+                            .unwrap_or(false)
+                            && nhdr[0] == 0x16
+                            && nhdr[1] == 0x03
+                        {
+                            let nlen = u16::from_be_bytes([nhdr[3], nhdr[4]]) as usize;
+                            if nlen == 0 || nlen > 16384 {
+                                break;
+                            }
+                            let mut nbody = vec![0u8; nlen];
+                            if tokio::time::timeout(
+                                Duration::from_secs(5),
+                                tcp.read_exact(&mut nbody),
+                            )
+                            .await
+                            .map(|r| r.is_ok())
+                            .unwrap_or(false)
+                            {
+                                raw_record.extend_from_slice(&nhdr);
+                                raw_record.extend_from_slice(&nbody);
+                                hs_bytes.extend_from_slice(&nbody);
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                if let Ok(ch) = parse_client_hello(&hs_bytes) {
                     // 1. Check all REALITY inbounds on this port
                     for inb in ps.inbounds.iter().filter(|i| i.security == Security::Reality) {
                         if let Some(auth) = try_authenticate_reality(&ch, &inb.reality) {
@@ -314,7 +364,9 @@ async fn handle_shared_tcp_conn(
                                     dispatch_tls_group(ctx, owned, tls_stream, alpn, peer, nat_dev)
                                         .await;
                                 }
-                                Err(_) => {}
+                                Err(e) => {
+                                    eprintln!("[tls] handshake failed from {peer}: {e:#}");
+                                }
                             }
                             return;
                         }
@@ -380,13 +432,44 @@ async fn dispatch_tls_group(
         return;
     }
 
-    // Peek up to 2048 bytes of decrypted application data to demux L7
-    let mut peek_buf = vec![0u8; 2048];
-    let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut peek_buf)).await {
+    // Peek enough decrypted/plain application bytes to demux L7 reliably
+    // (critical when `stream` is a `PrefixedStream` holding only the 5-byte TLS probe prefix!).
+    let mut peek_buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let n = match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp)).await {
         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
         Ok(Ok(n)) => n,
     };
-    peek_buf.truncate(n);
+    peek_buf.extend_from_slice(&tmp[..n]);
+
+    let looks_like_http = |b: &[u8]| {
+        b.starts_with(b"GET ")
+            || b.starts_with(b"POST ")
+            || b.starts_with(b"HEAD ")
+            || b.starts_with(b"PUT ")
+            || b.starts_with(b"DELETE ")
+            || b.starts_with(b"OPTIONS ")
+            || b.starts_with(b"PATCH ")
+            || b.starts_with(b"PRI ")
+    };
+    while peek_buf.len() < 4096 {
+        let need_more = if looks_like_http(&peek_buf) {
+            if peek_buf.starts_with(b"PRI ") {
+                peek_buf.len() < 24
+            } else {
+                !peek_buf.windows(4).any(|w| w == b"\r\n\r\n")
+            }
+        } else {
+            peek_buf.len() < 58
+        };
+        if !need_more {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(150), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(m)) => peek_buf.extend_from_slice(&tmp[..m]),
+        }
+    }
 
     // 1. HTTP/2 gRPC detection
     let is_h2 = alpn.as_deref() == Some("h2")
@@ -498,7 +581,9 @@ async fn dispatch_after_security(
                 Ok(ws_stream) => {
                     inbound::dispatch_tcp_inbound(ctx, inb, ws_stream, peer, nat_dev).await;
                 }
-                Err(_) => {}
+                Err(e) => {
+                    eprintln!("[ws] '{}' handshake failed from {peer}: {e:#}", inb.tag);
+                }
             }
         }
         Transport::HttpUpgrade => {
@@ -506,12 +591,15 @@ async fn dispatch_after_security(
                 Ok(hu_stream) => {
                     inbound::dispatch_tcp_inbound(ctx, inb, hu_stream, peer, nat_dev).await;
                 }
-                Err(_) => {}
+                Err(e) => {
+                    eprintln!("[httpupgrade] '{}' handshake failed from {peer}: {e:#}", inb.tag);
+                }
             }
         }
         Transport::Grpc => {
             let service = inb.grpc_service_name.clone();
-            let _ = serve_grpc_h2(stream, service, move |rpc_stream| {
+            let tag = inb.tag.clone();
+            if let Err(e) = serve_grpc_h2(stream, service, move |rpc_stream| {
                 let ctx = ctx.clone();
                 let inb = inb.clone();
                 let nat_dev = nat_dev.clone();
@@ -519,7 +607,10 @@ async fn dispatch_after_security(
                     inbound::dispatch_tcp_inbound(ctx, inb, rpc_stream, peer, nat_dev).await;
                 }
             })
-            .await;
+            .await
+            {
+                eprintln!("[grpc] '{tag}' h2 session failed from {peer}: {e:#}");
+            }
         }
     }
 }

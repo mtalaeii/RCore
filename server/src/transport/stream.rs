@@ -242,7 +242,11 @@ where
         };
 
         let path = req.uri().path().to_string();
-        if path != expected_prefix && !path.ends_with("/Tun") {
+        if path != expected_prefix
+            && !path.ends_with("/Tun")
+            && !path.ends_with("/TunMulti")
+        {
+            eprintln!("[grpc] unexpected path '{path}' (expected '{expected_prefix}')");
             let resp = http::Response::builder()
                 .status(404)
                 .body(())
@@ -264,16 +268,28 @@ where
         let (app, inner) = tokio::io::duplex(32 * 1024);
         let (mut app_r, mut app_w) = tokio::io::split(inner);
 
-        // Downlink: app_r -> gRPC Gun frames -> h2 send_stream
+        // Downlink: app_r -> gRPC Gun frames -> h2 send_stream (respecting HTTP/2 flow control!)
         tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match app_r.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let frame = encode_gun_frame(&buf[..n]);
-                        if send_stream.send_data(frame, false).is_err() {
-                            break;
+                        let mut frame = encode_gun_frame(&buf[..n]);
+                        while !frame.is_empty() {
+                            send_stream.reserve_capacity(frame.len());
+                            let cap = match std::future::poll_fn(|cx| {
+                                send_stream.poll_capacity(cx)
+                            })
+                            .await
+                            {
+                                Some(Ok(c)) if c > 0 => c,
+                                _ => return,
+                            };
+                            let chunk = frame.split_to(cap.min(frame.len()));
+                            if send_stream.send_data(chunk, false).is_err() {
+                                return;
+                            }
                         }
                     }
                 }

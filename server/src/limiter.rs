@@ -518,8 +518,13 @@ impl RuntimeLimiter {
 
             pres.recent_ips
                 .retain(|ip, ts| live_ips.contains(ip) || now_inst.duration_since(*ts) < ttl);
-            pres.recent_devices
-                .retain(|dk, ts| live_devs.contains(dk) || now_inst.duration_since(*ts) < ttl);
+            // Persistent QUIC tunnels (`tunnel:*`, e.g. Hysteria2) mint a fresh session ID on every
+            // reconnect, so retain them ONLY while live (otherwise reconnecting a single device
+            // within `ip_ttl_secs` gets falsely locked out under `max_devices = 1` + Reject).
+            pres.recent_devices.retain(|dk, ts| {
+                live_devs.contains(dk)
+                    || (!dk.starts_with("tunnel:") && now_inst.duration_since(*ts) < ttl)
+            });
 
             // 1. Public IP limit check (works on ALL direct configs AND subscriptions)
             if eff_max_ips > 0 && !pres.recent_ips.contains_key(&req.client_ip) {
@@ -551,6 +556,23 @@ impl RuntimeLimiter {
             }
 
             // 2. Device limit check (HWID + NAT TSval cluster + QUIC session)
+            // Reconcile BPF fallback `ip:<IP>` with `nat:<IP>#<id>` for the exact same IP
+            // so a SYN capture race during a connection burst never double-counts 1 device as 2.
+            let ip_fallback_key = format!("ip:{}", req.client_ip);
+            let nat_prefix = format!("nat:{}#", req.client_ip);
+            if req.device_key.starts_with(&nat_prefix) {
+                pres.recent_devices.remove(&ip_fallback_key);
+            } else if req.device_key == ip_fallback_key {
+                if let Some(existing_nat) = pres
+                    .recent_devices
+                    .keys()
+                    .find(|k| k.starts_with(&nat_prefix))
+                    .cloned()
+                {
+                    req.device_key = existing_nat;
+                }
+            }
+
             let check_dev = eff_max_devices > 0
                 && (req.enforce_nat_devices
                     || req.device_key.starts_with("hwid:")
@@ -1041,6 +1063,163 @@ mod tests {
             ip_ttl_secs: 60,
         });
         assert!(r2.is_err());
+    }
+
+    #[test]
+    fn fallback_ip_key_and_nat_cluster_same_ip_do_not_double_count() {
+        let lim = RuntimeLimiter::new();
+        let u = dummy_user(1, 1, IpPolicy::Reject);
+
+        // Connection 1 missed BPF -> fallback `ip:<IP>`
+        let _g1 = lim
+            .admit(AdmissionRequest {
+                user: u.clone(),
+                inbound_tag: "vmess-443".into(),
+                protocol: "vmess".into(),
+                client_ip: "198.51.100.20".parse().unwrap(),
+                device_key: "ip:198.51.100.20".into(),
+                device_label: "198.51.100.20".into(),
+                os_family: "Unknown".into(),
+                target: "example.com:443".into(),
+                inbound_max_ips_per_user: 0,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
+                enforce_nat_devices: true,
+                ip_ttl_secs: 60,
+            })
+            .unwrap();
+
+        // Connection 2 from the exact same IP got BPF fingerprint `nat:<IP>#1` -> must NOT be blocked!
+        let _g2 = lim
+            .admit(AdmissionRequest {
+                user: u.clone(),
+                inbound_tag: "vmess-443".into(),
+                protocol: "vmess".into(),
+                client_ip: "198.51.100.20".parse().unwrap(),
+                device_key: "nat:198.51.100.20#1".into(),
+                device_label: "Linux/Android #1".into(),
+                os_family: "Linux/Android".into(),
+                target: "example.com:443".into(),
+                inbound_max_ips_per_user: 0,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
+                enforce_nat_devices: true,
+                ip_ttl_secs: 60,
+            })
+            .unwrap();
+
+        // Connection 3 missed BPF again -> must reuse `nat:<IP>#1` and NOT be blocked!
+        let _g3 = lim
+            .admit(AdmissionRequest {
+                user: u,
+                inbound_tag: "vmess-443".into(),
+                protocol: "vmess".into(),
+                client_ip: "198.51.100.20".parse().unwrap(),
+                device_key: "ip:198.51.100.20".into(),
+                device_label: "198.51.100.20".into(),
+                os_family: "Unknown".into(),
+                target: "example.com:443".into(),
+                inbound_max_ips_per_user: 0,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
+                enforce_nat_devices: true,
+                ip_ttl_secs: 60,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn hysteria2_tunnel_reconnect_not_locked_out_after_disconnect() {
+        let lim = RuntimeLimiter::new();
+        let mut u = make_user("hy2_user", 0, 1);
+        u.ip_policy = IpPolicy::Reject;
+
+        // First Hysteria2 session connects
+        let g1 = lim
+            .admit(AdmissionRequest {
+                user: u.clone(),
+                inbound_tag: "hy2-8443".into(),
+                protocol: "hysteria2".into(),
+                client_ip: "198.51.100.30".parse().unwrap(),
+                device_key: "tunnel:hy2:1".into(),
+                device_label: "Hysteria2 #1 (198.51.100.30)".into(),
+                os_family: "QUIC/Hy2".into(),
+                target: "hysteria2://tunnel".into(),
+                inbound_max_ips_per_user: 0,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
+                enforce_nat_devices: true,
+                ip_ttl_secs: 90,
+            })
+            .unwrap();
+
+        // Concurrent second tunnel while first is live MUST still be rejected
+        let concurrent = lim.admit(AdmissionRequest {
+            user: u.clone(),
+            inbound_tag: "hy2-8443".into(),
+            protocol: "hysteria2".into(),
+            client_ip: "198.51.100.30".parse().unwrap(),
+            device_key: "tunnel:hy2:2".into(),
+            device_label: "Hysteria2 #2 (198.51.100.30)".into(),
+            os_family: "QUIC/Hy2".into(),
+            target: "hysteria2://tunnel".into(),
+            inbound_max_ips_per_user: 0,
+            inbound_max_devices_per_user: 0,
+            inbound_max_total_ips: 0,
+            inbound_ip_policy: IpPolicy::Reject,
+            inbound_speed_limit_kbps: 0,
+            inbound_total_quota_bytes: 0,
+            inbound_persisted_bytes: 0,
+            inbound_expires_at: 0,
+            enforce_nat_devices: true,
+            ip_ttl_secs: 90,
+        });
+        assert!(concurrent.is_err());
+
+        // First tunnel disconnects -> reconnecting immediately as tunnel:hy2:3 MUST succeed!
+        drop(g1);
+        let _g3 = lim
+            .admit(AdmissionRequest {
+                user: u,
+                inbound_tag: "hy2-8443".into(),
+                protocol: "hysteria2".into(),
+                client_ip: "198.51.100.30".parse().unwrap(),
+                device_key: "tunnel:hy2:3".into(),
+                device_label: "Hysteria2 #3 (198.51.100.30)".into(),
+                os_family: "QUIC/Hy2".into(),
+                target: "hysteria2://tunnel".into(),
+                inbound_max_ips_per_user: 0,
+                inbound_max_devices_per_user: 0,
+                inbound_max_total_ips: 0,
+                inbound_ip_policy: IpPolicy::Reject,
+                inbound_speed_limit_kbps: 0,
+                inbound_total_quota_bytes: 0,
+                inbound_persisted_bytes: 0,
+                inbound_expires_at: 0,
+                enforce_nat_devices: true,
+                ip_ttl_secs: 90,
+            })
+            .unwrap();
     }
 
     #[tokio::test]

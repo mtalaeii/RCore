@@ -13,6 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use hmac::{Hmac, Mac};
 use md5::Md5;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake128;
@@ -22,12 +23,15 @@ use uuid::Uuid;
 
 use crate::inbound::ServerContext;
 use crate::model::{InboundConfig, RegisteredDevice, UserRecord};
-use crate::net_util::{dial_target, is_private_ip, sniff_payload, BoxStream, TargetAddr};
+use crate::net_util::{
+    dial_target, is_private_ip, sniff_payload, BoxStream, PrefixedStream, TargetAddr,
+};
 use crate::syn_fp::ResolvedNatDevice;
 
 const CMD_TCP: u8 = 0x01;
 const CMD_UDP: u8 = 0x02;
 const OPT_CHUNK_MASKING: u8 = 0x04;
+const OPT_GLOBAL_PADDING: u8 = 0x08;
 const MAX_CHUNK: usize = 8192;
 
 // ============================================================================
@@ -122,9 +126,9 @@ enum Security {
 impl Security {
     fn from_id(id: u8) -> Result<Self> {
         match id {
-            3 => Ok(Self::Aes128Gcm),
+            0 | 3 => Ok(Self::Aes128Gcm),
             4 => Ok(Self::Chacha20Poly1305),
-            5 => Ok(Self::None),
+            5 | 6 => Ok(Self::None),
             other => bail!("unsupported VMess security id {other}"),
         }
     }
@@ -141,10 +145,17 @@ struct ChunkCodec {
     iv: [u8; 16],
     count: u16,
     masker: Option<sha3::Shake128Reader>,
+    global_padding: bool,
 }
 
 impl ChunkCodec {
-    fn new(sec: Security, key: &[u8; 16], iv: &[u8; 16], chunk_masking: bool) -> Self {
+    fn new(
+        sec: Security,
+        key: &[u8; 16],
+        iv: &[u8; 16],
+        chunk_masking: bool,
+        global_padding: bool,
+    ) -> Self {
         let aead = match sec {
             Security::Aes128Gcm => {
                 BodyAead::Aes(Box::new(Aes128Gcm::new(GenericArray::from_slice(key))))
@@ -159,7 +170,8 @@ impl ChunkCodec {
             }
             Security::None => BodyAead::Plain,
         };
-        let masker = if chunk_masking {
+        let use_mask = chunk_masking || global_padding;
+        let masker = if use_mask {
             let mut h = Shake128::default();
             h.update(iv);
             Some(h.finalize_xof())
@@ -171,6 +183,7 @@ impl ChunkCodec {
             iv: *iv,
             count: 0,
             masker,
+            global_padding: global_padding && chunk_masking,
         }
     }
 
@@ -200,46 +213,72 @@ impl ChunkCodec {
             BodyAead::Chacha(c) => c.encrypt(n, data).map_err(|_| anyhow!("chunk seal failed"))?,
             BodyAead::Plain => data.to_vec(),
         };
+        let pad_len = if self.global_padding {
+            (self.next_mask() % 64) as usize
+        } else {
+            0
+        };
         let mask = self.next_mask();
-        let wire_len = (ct.len() as u16) ^ mask;
-        let mut out = Vec::with_capacity(2 + ct.len());
+        let wire_len = ((ct.len() + pad_len) as u16) ^ mask;
+        let mut out = Vec::with_capacity(2 + ct.len() + pad_len);
         out.extend_from_slice(&wire_len.to_be_bytes());
         out.extend_from_slice(&ct);
+        if pad_len > 0 {
+            let start = out.len();
+            out.resize(start + pad_len, 0);
+            rand::thread_rng().fill_bytes(&mut out[start..]);
+        }
         Ok(out)
     }
 
-    fn open(&mut self, wire_len: u16, data: &[u8]) -> Result<Vec<u8>> {
-        let _ = wire_len;
+    fn open(&mut self, data: &[u8], pad_len: usize) -> Result<Vec<u8>> {
+        if data.len() < pad_len {
+            bail!("VMess chunk shorter than global padding ({} < {pad_len})", data.len());
+        }
+        let ct = &data[..data.len() - pad_len];
         let n = self.next_nonce();
         let n = GenericArray::from_slice(&n);
         Ok(match &self.aead {
-            BodyAead::Aes(c) => c.decrypt(n, data).map_err(|_| anyhow!("chunk open failed"))?,
-            BodyAead::Chacha(c) => c.decrypt(n, data).map_err(|_| anyhow!("chunk open failed"))?,
-            BodyAead::Plain => data.to_vec(),
+            BodyAead::Aes(c) => c.decrypt(n, ct).map_err(|_| anyhow!("chunk open failed"))?,
+            BodyAead::Chacha(c) => c.decrypt(n, ct).map_err(|_| anyhow!("chunk open failed"))?,
+            BodyAead::Plain => ct.to_vec(),
         })
     }
 
-    fn decode_len(&mut self, raw_len: u16) -> usize {
-        (raw_len ^ self.next_mask()) as usize
+    /// Decode `(total_wire_len, pad_len)` for the next incoming VMess chunk.
+    fn decode_sizes(&mut self, raw_len: u16) -> Result<(usize, usize)> {
+        let pad_len = if self.global_padding {
+            (self.next_mask() % 64) as usize
+        } else {
+            0
+        };
+        let total = (raw_len ^ self.next_mask()) as usize;
+        if total < pad_len {
+            bail!("invalid VMess padded chunk length {total} < {pad_len}");
+        }
+        Ok((total, pad_len))
     }
 }
 
+enum AuthMatch {
+    Ok(UserRecord, Option<RegisteredDevice>, [u8; 16]),
+    ClockSkew { username: String, skew_secs: i64 },
+    NotFound,
+}
+
 /// Match a 16-byte VMess AEAD `AuthID` against all enabled users (including per-device HWID UUIDs).
-fn match_vmess_auth_id(
-    ctx: &ServerContext,
-    auth_id: &[u8; 16],
-) -> Option<(UserRecord, Option<RegisteredDevice>, [u8; 16])> {
+fn match_vmess_auth_id(ctx: &ServerContext, auth_id: &[u8; 16]) -> AuthMatch {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    let mut skew_match: Option<(String, i64)> = None;
     let users = ctx.store.read(|s| s.users.clone());
     for u in users {
         if !u.enabled {
             continue;
         }
-        // Build list of candidate (parsed Uuid, optional device) without borrowing `u`
         let mut candidates: Vec<(Uuid, Option<RegisteredDevice>)> = Vec::new();
         if let Ok(primary) = Uuid::parse_str(&u.uuid) {
             candidates.push((primary, None));
@@ -263,12 +302,21 @@ fn match_vmess_auth_id(
             let ts = u64::from_be_bytes([
                 block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
             ]) as i64;
-            if (now - ts).abs() <= 120 {
-                return Some((u, dev, ck));
+            let skew = now - ts;
+            if skew.abs() <= 120 {
+                return AuthMatch::Ok(u, dev, ck);
             }
+            skew_match = Some((u.username.clone(), skew));
         }
     }
-    None
+    if let Some((username, skew_secs)) = skew_match {
+        AuthMatch::ClockSkew {
+            username,
+            skew_secs,
+        }
+    } else {
+        AuthMatch::NotFound
+    }
 }
 
 pub async fn handle_vmess(
@@ -294,14 +342,32 @@ pub async fn handle_vmess(
     let mut nonce = [0u8; 8];
     nonce.copy_from_slice(&prefix[34..42]);
 
-    let Some((user, device, ck)) = match_vmess_auth_id(&ctx, &auth_id) else {
-        return;
+    let (user, device, ck) = match match_vmess_auth_id(&ctx, &auth_id) {
+        AuthMatch::Ok(u, d, ck) => (u, d, ck),
+        AuthMatch::ClockSkew {
+            username,
+            skew_secs,
+        } => {
+            eprintln!(
+                "[vmess] '{}' rejected user '{}' from {peer}: clock skew {skew_secs}s exceeds ±120s (sync server/client NTP clock)",
+                inb.tag, username
+            );
+            return;
+        }
+        AuthMatch::NotFound => {
+            eprintln!(
+                "[vmess] '{}' rejected connection from {peer}: unknown UUID or invalid VMess AEAD AuthID",
+                inb.tag
+            );
+            return;
+        }
     };
 
     // 2. Decrypt header length
     let len_key = kdf16(&ck, &[b"VMess Header AEAD Key_Length".as_slice(), &auth_id, &nonce]);
     let len_iv = kdf(&ck, &[b"VMess Header AEAD Nonce_Length".as_slice(), &auth_id, &nonce]);
     let Ok(len_bytes) = gcm_open(&len_key, &len_iv, enc_len, &auth_id) else {
+        eprintln!("[vmess] '{}' header length AEAD open failed for '{}' ({peer})", inb.tag, user.username);
         return;
     };
     if len_bytes.len() != 2 {
@@ -309,6 +375,7 @@ pub async fn handle_vmess(
     }
     let hdr_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
     if hdr_len < 41 || hdr_len > 2048 {
+        eprintln!("[vmess] '{}' invalid header length {hdr_len} from '{}' ({peer})", inb.tag, user.username);
         return;
     }
 
@@ -324,6 +391,7 @@ pub async fn handle_vmess(
     let hdr_key = kdf16(&ck, &[b"VMess Header AEAD Key".as_slice(), &auth_id, &nonce]);
     let hdr_iv = kdf(&ck, &[b"VMess Header AEAD Nonce".as_slice(), &auth_id, &nonce]);
     let Ok(hdr) = gcm_open(&hdr_key, &hdr_iv, &enc_hdr, &auth_id) else {
+        eprintln!("[vmess] '{}' header AEAD open failed for '{}' ({peer})", inb.tag, user.username);
         return;
     };
     if hdr.len() < 41 || hdr[0] != 1 {
@@ -338,6 +406,7 @@ pub async fn handle_vmess(
         hdr[hdr.len() - 1],
     ]);
     if fnv1a32(&hdr[..hdr.len() - 4]) != expected_f {
+        eprintln!("[vmess] '{}' header FNV1a checksum mismatch for '{}' ({peer})", inb.tag, user.username);
         return;
     }
 
@@ -349,6 +418,7 @@ pub async fn handle_vmess(
     let opt = hdr[34];
     let sec_id = hdr[35] & 0x0f;
     let Ok(sec) = Security::from_id(sec_id) else {
+        eprintln!("[vmess] '{}' unsupported security id {sec_id} from '{}' ({peer})", inb.tag, user.username);
         return;
     };
     let cmd = hdr[37];
@@ -375,9 +445,13 @@ pub async fn handle_vmess(
             ip.copy_from_slice(&hdr[41..57]);
             TargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port))
         }
-        _ => return,
+        _ => {
+            eprintln!("[vmess] '{}' unsupported ATYP {atyp:#x} from '{}' ({peer})", inb.tag, user.username);
+            return;
+        }
     };
 
+    let uname_log = user.username.clone();
     let user_outbound = user.outbound_tag.clone();
     let guard = match ctx.admit_user(
         user,
@@ -397,12 +471,13 @@ pub async fn handle_vmess(
         .read(|s| (s.routing.clone(), s.outbounds.clone()));
 
     let chunk_masking = (opt & OPT_CHUNK_MASKING) != 0;
-    let mut dec_codec = ChunkCodec::new(sec, &body_key, &body_iv, chunk_masking);
+    let global_padding = (opt & OPT_GLOBAL_PADDING) != 0;
+    let mut dec_codec = ChunkCodec::new(sec, &body_key, &body_iv, chunk_masking, global_padding);
     let resp_key = sha256_16(&body_key);
     let resp_iv = sha256_16(&body_iv);
-    let mut enc_codec = ChunkCodec::new(sec, &resp_key, &resp_iv, chunk_masking);
+    let mut enc_codec = ChunkCodec::new(sec, &resp_key, &resp_iv, chunk_masking, global_padding);
 
-    // Build VMess AEAD response header ([resp_v, 0, 0, 0])
+    // Build VMess AEAD response header ([resp_v, 0, 0, 0]) in a single buffer
     let resp_hdr_plain = [resp_v, 0x00, 0x00, 0x00];
     let r_len_key = kdf16(&resp_key, &[b"AEAD Resp Header Len Key".as_slice()]);
     let r_len_iv = kdf(&resp_iv, &[b"AEAD Resp Header Len IV".as_slice()]);
@@ -414,34 +489,80 @@ pub async fn handle_vmess(
     let Ok(r_enc_hdr) = gcm_seal(&r_hdr_key, &r_hdr_iv, &resp_hdr_plain, &[]) else {
         return;
     };
+    let mut resp_frame = Vec::with_capacity(r_enc_len.len() + r_enc_hdr.len());
+    resp_frame.extend_from_slice(&r_enc_len);
+    resp_frame.extend_from_slice(&r_enc_hdr);
 
     match cmd {
         CMD_TCP => {
-            // Optional sniff of first decrypted chunk
+            // Non-destructive optional sniff of the first chunk (never drops partial bytes)
             let mut first_plain: Option<Vec<u8>> = None;
             let mut sniff_dom = None;
             let mut is_bt = false;
             if inb.sniffing {
-                let mut lb = [0u8; 2];
-                if let Ok(Ok(_)) =
-                    tokio::time::timeout(Duration::from_millis(80), stream.read_exact(&mut lb)).await
+                let mut peek = vec![0u8; 4096];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(60), stream.read(&mut peek)).await
                 {
-                    let clen = dec_codec.decode_len(u16::from_be_bytes(lb));
-                    if clen > 0 && clen <= 16384 {
-                        let mut ct = vec![0u8; clen];
-                        if stream.read_exact(&mut ct).await.is_ok() {
-                            if let Ok(pt) = dec_codec.open(u16::from_be_bytes(lb), &ct) {
-                                let sr = sniff_payload(&pt);
-                                sniff_dom = sr.domain;
-                                is_bt = sr.is_bittorrent;
-                                first_plain = Some(pt);
+                    if n > 0 {
+                        peek.truncate(n);
+                        if peek.len() >= 2 {
+                            // Peek chunk size on a cloned masker state? Better: only decode if full chunk fits
+                            let raw_len = u16::from_be_bytes([peek[0], peek[1]]);
+                            let mut probe_codec = ChunkCodec::new(
+                                sec,
+                                &body_key,
+                                &body_iv,
+                                chunk_masking,
+                                global_padding,
+                            );
+                            if let Ok((clen, pad_len)) = probe_codec.decode_sizes(raw_len) {
+                                if clen > 0 && clen <= 32768 {
+                                    let need = 2 + clen;
+                                    if peek.len() < need {
+                                        let mut rest = vec![0u8; need - peek.len()];
+                                        if matches!(
+                                            tokio::time::timeout(
+                                                Duration::from_millis(60),
+                                                stream.read_exact(&mut rest)
+                                            )
+                                            .await,
+                                            Ok(Ok(_))
+                                        ) {
+                                            peek.extend_from_slice(&rest);
+                                        }
+                                    }
+                                    if peek.len() >= need {
+                                        if let Ok(pt) = probe_codec.open(&peek[2..need], pad_len) {
+                                            let sr = sniff_payload(&pt);
+                                            sniff_dom = sr.domain;
+                                            is_bt = sr.is_bittorrent;
+                                            first_plain = Some(pt);
+                                            dec_codec = probe_codec;
+                                            let leftover = peek.split_off(need);
+                                            if !leftover.is_empty() {
+                                                stream = Box::new(PrefixedStream::new(leftover, stream));
+                                            }
+                                        } else {
+                                            stream = Box::new(PrefixedStream::new(peek, stream));
+                                        }
+                                    } else {
+                                        stream = Box::new(PrefixedStream::new(peek, stream));
+                                    }
+                                } else {
+                                    stream = Box::new(PrefixedStream::new(peek, stream));
+                                }
+                            } else {
+                                stream = Box::new(PrefixedStream::new(peek, stream));
                             }
+                        } else {
+                            stream = Box::new(PrefixedStream::new(peek, stream));
                         }
                     }
                 }
             }
 
-            let Ok(mut remote) = dial_target(
+            let mut remote = match dial_target(
                 &target,
                 sniff_dom.as_deref(),
                 is_bt,
@@ -450,13 +571,20 @@ pub async fn handle_vmess(
                 &user_outbound,
             )
             .await
-            else {
-                return;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!(
+                        "[vmess] '{}' dial {} failed for '{}': {e:#}",
+                        inb.tag,
+                        target.display(),
+                        uname_log
+                    );
+                    return;
+                }
             };
 
-            if stream.write_all(&r_enc_len).await.is_err()
-                || stream.write_all(&r_enc_hdr).await.is_err()
-            {
+            if stream.write_all(&resp_frame).await.is_err() || stream.flush().await.is_err() {
                 return;
             }
             if let Some(pt) = first_plain {
@@ -488,7 +616,9 @@ pub async fn handle_vmess(
                         break;
                     }
                     let raw_len = u16::from_be_bytes(lb);
-                    let clen = dec_codec.decode_len(raw_len);
+                    let Ok((clen, pad_len)) = dec_codec.decode_sizes(raw_len) else {
+                        break;
+                    };
                     if clen == 0 || clen > 32768 {
                         break;
                     }
@@ -496,7 +626,7 @@ pub async fn handle_vmess(
                     if cr.read_exact(&mut ct).await.is_err() {
                         break;
                     }
-                    let Ok(pt) = dec_codec.open(raw_len, &ct) else {
+                    let Ok(pt) = dec_codec.open(&ct, pad_len) else {
                         break;
                     };
                     if pt.is_empty() {
@@ -543,9 +673,7 @@ pub async fn handle_vmess(
             tokio::join!(up, dn);
         }
         CMD_UDP => {
-            if stream.write_all(&r_enc_len).await.is_err()
-                || stream.write_all(&r_enc_hdr).await.is_err()
-            {
+            if stream.write_all(&resp_frame).await.is_err() || stream.flush().await.is_err() {
                 return;
             }
             let target_sa = match &target {
@@ -591,7 +719,9 @@ pub async fn handle_vmess(
                         break;
                     }
                     let raw_len = u16::from_be_bytes(lb);
-                    let clen = dec_codec.decode_len(raw_len);
+                    let Ok((clen, pad_len)) = dec_codec.decode_sizes(raw_len) else {
+                        break;
+                    };
                     if clen == 0 || clen > 32768 {
                         break;
                     }
@@ -599,7 +729,7 @@ pub async fn handle_vmess(
                     if cr.read_exact(&mut ct).await.is_err() {
                         break;
                     }
-                    let Ok(pt) = dec_codec.open(raw_len, &ct) else {
+                    let Ok(pt) = dec_codec.open(&ct, pad_len) else {
                         break;
                     };
                     if pt.is_empty() {
@@ -642,5 +772,52 @@ pub async fn handle_vmess(
             tokio::join!(up, dn);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::BlockEncrypt;
+
+    #[test]
+    fn vmess_aead_chunk_plain_masked_and_global_padded_roundtrip() {
+        let key = [0x42u8; 16];
+        let iv = [0x24u8; 16];
+        for sec in [Security::Aes128Gcm, Security::Chacha20Poly1305, Security::None] {
+            for (mask, gpad) in [(false, false), (true, false), (true, true)] {
+                let mut enc = ChunkCodec::new(sec, &key, &iv, mask, gpad);
+                let mut dec = ChunkCodec::new(sec, &key, &iv, mask, gpad);
+                for msg in [b"GET / HTTP/1.1\r\n".as_slice(), b"hello world!", b""] {
+                    let wire = enc.seal(msg).unwrap();
+                    let raw_len = u16::from_be_bytes([wire[0], wire[1]]);
+                    let (total, pad_len) = dec.decode_sizes(raw_len).unwrap();
+                    assert_eq!(total, wire.len() - 2);
+                    let pt = dec.open(&wire[2..], pad_len).unwrap();
+                    assert_eq!(pt, msg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vmess_aead_auth_id_and_header_roundtrip() {
+        let uuid = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let ck = cmd_key(&uuid);
+        let ts = 1_750_000_000u64;
+        let mut auth_id = [0u8; 16];
+        auth_id[..8].copy_from_slice(&ts.to_be_bytes());
+        auth_id[8..12].copy_from_slice(&[1, 2, 3, 4]);
+        let crc = crc32fast::hash(&auth_id[..12]);
+        auth_id[12..].copy_from_slice(&crc.to_be_bytes());
+        let auth_key = kdf16(&ck, &[b"AES Auth ID Encryption".as_slice()]);
+        Aes128::new(GenericArray::from_slice(&auth_key))
+            .encrypt_block(GenericArray::from_mut_slice(&mut auth_id));
+
+        let mut dec_block = auth_id;
+        Aes128::new(GenericArray::from_slice(&auth_key))
+            .decrypt_block(GenericArray::from_mut_slice(&mut dec_block));
+        assert_eq!(crc32fast::hash(&dec_block[..12]), crc);
+        assert_eq!(u64::from_be_bytes(dec_block[..8].try_into().unwrap()), ts);
     }
 }

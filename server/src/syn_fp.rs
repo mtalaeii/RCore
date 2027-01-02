@@ -175,9 +175,34 @@ impl SynTracker {
             };
         }
 
+        let ttl = Duration::from_secs(window_secs.max(30));
+
         let fp = match self.syn_map.remove(&(peer_ip, peer.port())) {
             Some((_, fp)) if fp.captured_at.elapsed() < Duration::from_secs(30) => fp,
             _ => {
+                // If BPF hasn't delivered this SYN yet (race during connection burst),
+                // reuse an active NAT cluster for this exact IP instead of minting a
+                // conflicting `ip:<IP>` device key that could falsely trigger max_devices=1!
+                if let Some(entry) = self.nat_clusters.get(&peer_ip) {
+                    if let Ok(st) = entry.value().lock() {
+                        let now = Instant::now();
+                        if let Some(c) = st
+                            .clusters
+                            .iter()
+                            .filter(|c| now.duration_since(c.last_seen) < ttl)
+                            .max_by_key(|c| c.last_seen)
+                        {
+                            let cid = c.id;
+                            let os = c.os_family;
+                            return ResolvedNatDevice {
+                                device_key: format!("nat:{peer_ip}#{cid}"),
+                                device_label: format!("{os} #{cid} ({peer_ip})"),
+                                os_family: os.to_string(),
+                                nat_cluster_id: Some(cid),
+                            };
+                        }
+                    }
+                }
                 return ResolvedNatDevice {
                     device_key: format!("ip:{peer_ip}"),
                     device_label: peer_ip.to_string(),
@@ -189,7 +214,6 @@ impl SynTracker {
 
         let os = fp.os_family();
         let now = fp.captured_at;
-        let ttl = Duration::from_secs(window_secs.max(30));
 
         let entry = self
             .nat_clusters
@@ -269,10 +293,10 @@ impl SynTracker {
             };
         }
 
-        // Guard against middleboxes randomizing TSval on every SYN
+        // Guard against middleboxes or OS kernels randomizing TSval per connection
         if fp.tsval.is_some() && !st.tsval_unreliable {
             st.rapid_new_tsval_count += 1;
-            if st.rapid_new_tsval_count > 12 {
+            if st.rapid_new_tsval_count > 4 {
                 st.tsval_unreliable = true;
                 st.clusters.clear();
                 let cid = 1;

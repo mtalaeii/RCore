@@ -118,13 +118,19 @@ pub async fn handle_trojan(
 
     let mut cmd_b = [0u8; 1];
     if stream.read_exact(&mut cmd_b).await.is_err() {
+        eprintln!("[trojan] '{}' EOF reading cmd from {peer}", inb.tag);
         return;
     }
-    let Ok(target) = read_socks5_addr(&mut stream).await else {
-        return;
+    let target = match read_socks5_addr(&mut stream).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[trojan] '{}' bad target address from {peer}: {e}", inb.tag);
+            return;
+        }
     };
     let mut crlf = [0u8; 2];
     if stream.read_exact(&mut crlf).await.is_err() || &crlf != b"\r\n" {
+        eprintln!("[trojan] '{}' missing CRLF after target from {peer}", inb.tag);
         return;
     }
 
@@ -139,7 +145,10 @@ pub async fn handle_trojan(
         None,
     ) {
         Ok(g) => g,
-        Err(_) => return,
+        Err(e) => {
+            eprintln!("[trojan] '{}' rejected {peer}: {e}", inb.tag);
+            return;
+        }
     };
 
     let (routing, outbounds) = ctx
@@ -166,7 +175,7 @@ pub async fn handle_trojan(
                 }
             }
 
-            let Ok(mut remote) = dial_target(
+            let mut remote = match dial_target(
                 &target,
                 sniff_dom.as_deref(),
                 is_bt,
@@ -175,8 +184,16 @@ pub async fn handle_trojan(
                 &user_outbound,
             )
             .await
-            else {
-                return;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!(
+                        "[trojan] '{}' dial {} failed for {peer}: {e:#}",
+                        inb.tag,
+                        target.display()
+                    );
+                    return;
+                }
             };
 
             if !sniff_buf.is_empty() {
@@ -189,15 +206,16 @@ pub async fn handle_trojan(
             relay_bidirectional(stream, remote, &guard).await;
         }
         CMD_UDP => {
-            let Ok(udp) = UdpSocket::bind("0.0.0.0:0").await else {
+            let Ok(udp_v4) = UdpSocket::bind("0.0.0.0:0").await else {
                 return;
             };
-            let udp = Arc::new(udp);
+            let udp_v4 = Arc::new(udp_v4);
+            let udp_v6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
             let (mut sr, mut sw) = tokio::io::split(stream);
             let mut cancel_up = guard.cancel_rx.clone();
             let mut cancel_dn = guard.cancel_rx.clone();
-            let udp_up = udp.clone();
-            let udp_dn = udp.clone();
+            let udp_v4_up = udp_v4.clone();
+            let udp_v6_up = udp_v6.clone();
             let block_priv = routing.block_private_ip;
 
             let up = async {
@@ -233,7 +251,13 @@ pub async fn handle_trojan(
                         if block_priv && is_private_ip(sa.ip()) {
                             continue;
                         }
-                        let _ = udp_up.send_to(&payload, sa).await;
+                        if sa.is_ipv6() {
+                            if let Some(ref s6) = udp_v6_up {
+                                let _ = s6.send_to(&payload, sa).await;
+                            }
+                        } else {
+                            let _ = udp_v4_up.send_to(&payload, sa).await;
+                        }
                         guard.throttle(plen).await;
                         guard.record_up(plen as u64);
                     }
@@ -241,26 +265,39 @@ pub async fn handle_trojan(
             };
 
             let dn = async {
-                let mut buf = vec![0u8; 65535];
+                let mut buf4 = vec![0u8; 65535];
+                let mut buf6 = vec![0u8; 65535];
                 loop {
-                    let (n, from) = tokio::select! {
+                    let recv_fut = async {
+                        match &udp_v6 {
+                            Some(s6) => {
+                                tokio::select! {
+                                    r4 = udp_v4.recv_from(&mut buf4) => r4.map(|(n, a)| (true, n, a)),
+                                    r6 = s6.recv_from(&mut buf6) => r6.map(|(n, a)| (false, n, a)),
+                                }
+                            }
+                            None => udp_v4.recv_from(&mut buf4).await.map(|(n, a)| (true, n, a)),
+                        }
+                    };
+                    let (is_v4, n, from) = tokio::select! {
                         biased;
                         _ = cancel_dn.changed() => {
                             if *cancel_dn.borrow() { break; }
                             continue;
                         }
-                        res = tokio::time::timeout(Duration::from_secs(60), udp_dn.recv_from(&mut buf)) => {
+                        res = tokio::time::timeout(Duration::from_secs(60), recv_fut) => {
                             match res {
-                                Ok(Ok(pair)) => pair,
+                                Ok(Ok(triple)) => triple,
                                 _ => break,
                             }
                         }
                     };
+                    let data = if is_v4 { &buf4[..n] } else { &buf6[..n] };
                     let mut frame = Vec::with_capacity(32 + n);
                     encode_socks5_addr(from, &mut frame);
                     frame.extend_from_slice(&(n as u16).to_be_bytes());
                     frame.extend_from_slice(b"\r\n");
-                    frame.extend_from_slice(&buf[..n]);
+                    frame.extend_from_slice(data);
                     if sw.write_all(&frame).await.is_err() {
                         break;
                     }
@@ -272,7 +309,9 @@ pub async fn handle_trojan(
 
             tokio::join!(up, dn);
         }
-        _ => {}
+        other => {
+            eprintln!("[trojan] '{}' unsupported cmd {other:#x} from {peer}", inb.tag);
+        }
     }
 }
 

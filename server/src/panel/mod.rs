@@ -960,8 +960,31 @@ async fn api_update_inbound(
         .ctx
         .store
         .mutate(|s| {
+            let old_tag = s
+                .inbounds
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.tag.clone());
             if let Some(slot) = s.inbounds.iter_mut().find(|i| i.id == id) {
                 *slot = inb.clone();
+                if let Some(old) = old_tag {
+                    if old != inb.tag {
+                        for u in &mut s.users {
+                            for t in &mut u.allowed_inbounds {
+                                if *t == old {
+                                    *t = inb.tag.clone();
+                                }
+                            }
+                        }
+                        for tpl in &mut s.templates {
+                            for t in &mut tpl.allowed_inbounds {
+                                if *t == old {
+                                    *t = inb.tag.clone();
+                                }
+                            }
+                        }
+                    }
+                }
                 true
             } else {
                 false
