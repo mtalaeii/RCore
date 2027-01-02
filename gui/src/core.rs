@@ -211,6 +211,10 @@ impl CoreRuntime {
 
         let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let engine = settings.core;
+        #[cfg(not(unix))]
+        let is_windows_elevated = cfg!(windows)
+            && engine == CoreEngine::Rcore
+            && (settings.system_tun || settings.geoshield_enabled);
         let Some(bin) = resolve_core_binary(engine, settings.custom_path_for(engine)) else {
             bail!(
                 "Core binary '{}' not found! Place it next to rcore-gui, add it to PATH, or set its path in Core Manager.",

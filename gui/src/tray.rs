@@ -6,7 +6,9 @@
 //! - Supports dynamic color-coded crown icon (Stopped = slate gray, Connected = emerald green,
 //!   TUN = electric blue), left-click Show Window, close-to-tray, and clean complete Exit.
 
+#[cfg(target_os = "linux")]
 use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 
 use crate::profile::RoutingMode;
