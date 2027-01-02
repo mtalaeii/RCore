@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::common::{bind_udp, dial_tcp, BoxStream, TargetAddr};
 use crate::transport::tls::wrap_tls;
+use crate::{log_debug, log_info};
 
 pub use dnstt::DnsttOutbound;
 pub use slipstream::SlipstreamOutbound;
@@ -275,41 +276,318 @@ pub fn parse_dns_txt_response(pkt: &[u8], expected_tx_id: Option<u16>) -> Result
 }
 
 // ============================================================================
-// 2. Multi-Transport DNS Exchanger (UDP + DoT + DoH with TUN Pinning)
+// 2. Multi-Transport DNS Exchanger (UDP + TCP + DoT + DoH with Health & Probe)
 // ============================================================================
+
+fn parse_dns_probe_rcode(pkt: &[u8], expected_tx_id: u16) -> Result<u8> {
+    if pkt.len() < 12 {
+        bail!("DNS probe response too short ({}B)", pkt.len());
+    }
+    let tx_id = u16::from_be_bytes([pkt[0], pkt[1]]);
+    if tx_id != expected_tx_id {
+        bail!("DNS probe tx_id mismatch");
+    }
+    if (pkt[2] & 0x80) == 0 {
+        bail!("DNS probe packet is not a response");
+    }
+    Ok(pkt[3] & 0x0f)
+}
+
+async fn probe_resolver_once(
+    addr: SocketAddr,
+    is_tcp: bool,
+    bind_iface: Option<String>,
+    query: Vec<u8>,
+    tx_id: u16,
+    timeout: Duration,
+) -> Result<u8> {
+    if is_tcp {
+        tokio::time::timeout(timeout, async {
+            let mut tcp = dial_tcp(addr, bind_iface.as_deref()).await?;
+            let mut framed = Vec::with_capacity(2 + query.len());
+            framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&query);
+            tcp.write_all(&framed).await?;
+            tcp.flush().await?;
+            let mut lb = [0u8; 2];
+            tcp.read_exact(&mut lb).await?;
+            let rlen = u16::from_be_bytes(lb) as usize;
+            if rlen > 8192 {
+                bail!("TCP DNS probe response too large ({rlen}B)");
+            }
+            let mut resp = vec![0u8; rlen];
+            tcp.read_exact(&mut resp).await?;
+            parse_dns_probe_rcode(&resp, tx_id)
+        })
+        .await
+        .map_err(|_| anyhow!("TCP DNS probe to {addr} timed out"))?
+    } else {
+        let sock: UdpSocket = bind_udp(addr.is_ipv6(), bind_iface.as_deref()).await?;
+        sock.connect(addr).await?;
+        sock.send(&query).await?;
+        let mut buf = [0u8; 1024];
+        let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+            .await
+            .map_err(|_| anyhow!("UDP DNS probe to {addr} timed out"))??;
+        parse_dns_probe_rcode(&buf[..n], tx_id)
+    }
+}
 
 pub struct DnsExchanger {
     transport: DnsTransport,
     bind_iface: Option<String>,
     rr_idx: AtomicUsize,
+    preferred_idx: AtomicUsize,
+    resolver_fails: Vec<AtomicUsize>,
 }
 
 impl DnsExchanger {
     pub fn new(transport: DnsTransport, bind_iface: Option<String>) -> Arc<Self> {
+        let count = match &transport {
+            DnsTransport::Udp(v) | DnsTransport::Tcp(v) => v.len(),
+            DnsTransport::Dot { .. } | DnsTransport::Doh { .. } => 0,
+        };
+        let resolver_fails = (0..count).map(|_| AtomicUsize::new(0)).collect();
         Arc::new(Self {
             transport,
             bind_iface,
             rr_idx: AtomicUsize::new(0),
+            preferred_idx: AtomicUsize::new(0),
+            resolver_fails,
         })
     }
 
+    fn mark_success(&self, idx: usize) {
+        if let Some(slot) = self.resolver_fails.get(idx) {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn mark_failure(&self, idx: usize, weight: usize) {
+        if let Some(slot) = self.resolver_fails.get(idx) {
+            let prev = slot.load(Ordering::Relaxed);
+            slot.store(prev.saturating_add(weight).min(16), Ordering::Relaxed);
+        }
+    }
+
+    fn pick_preferred_idx(&self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        let pref = self.preferred_idx.load(Ordering::Relaxed) % len;
+        if self.resolver_fails[pref].load(Ordering::Relaxed) == 0 {
+            return pref;
+        }
+        let mut best_idx = pref;
+        let mut best_fails = self.resolver_fails[pref].load(Ordering::Relaxed);
+        for off in 1..len {
+            let idx = (pref + off) % len;
+            let fails = self.resolver_fails[idx].load(Ordering::Relaxed);
+            if fails < best_fails {
+                best_fails = fails;
+                best_idx = idx;
+                if fails == 0 {
+                    break;
+                }
+            }
+        }
+        self.preferred_idx.store(best_idx, Ordering::Relaxed);
+        best_idx
+    }
+
+    fn pick_healthy_rr_idx(&self, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        let seq = self.rr_idx.fetch_add(1, Ordering::Relaxed);
+        let pref = self.preferred_idx.load(Ordering::Relaxed) % len;
+        let mut healthy = Vec::with_capacity(len);
+        let mut unhealthy = Vec::with_capacity(len);
+        for off in 0..len {
+            let idx = (pref + off) % len;
+            if self.resolver_fails[idx].load(Ordering::Relaxed) == 0 {
+                healthy.push(idx);
+            } else {
+                unhealthy.push(idx);
+            }
+        }
+        if !healthy.is_empty() {
+            // Periodically test one unhealthy resolver so recovered resolvers rejoin automatically.
+            if !unhealthy.is_empty() && seq % 32 == 31 {
+                return unhealthy[(seq / 32) % unhealthy.len()];
+            }
+            return healthy[seq % healthy.len()];
+        }
+        // All resolvers have failures: pick one with minimum failures, rotating ties.
+        let min_fails = self
+            .resolver_fails
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .min()
+            .unwrap_or(0);
+        let start = (pref + seq) % len;
+        for off in 0..len {
+            let idx = (start + off) % len;
+            if self.resolver_fails[idx].load(Ordering::Relaxed) == min_fails {
+                return idx;
+            }
+        }
+        pref
+    }
+
+    /// Parallel lightweight probe of all configured UDP/TCP resolvers (matching
+    /// `slipstream-client`'s `probe_resolvers`), selecting the fastest responsive
+    /// resolver as primary and deprioritizing unreachable/blocked resolvers before
+    /// starting a tunnel handshake.
+    pub async fn probe_resolvers(&self, domain: &str) {
+        let (resolvers, is_tcp) = match &self.transport {
+            DnsTransport::Udp(v) if v.len() > 1 => (v.clone(), false),
+            DnsTransport::Tcp(v) if v.len() > 1 => (v.clone(), true),
+            _ => return,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, SocketAddr, Result<u8>, u64)>(resolvers.len());
+        let probe_timeout = Duration::from_millis(2000);
+        for (idx, &addr) in resolvers.iter().enumerate() {
+            let Ok((tx_id, query)) = build_dns_txt_query(domain, &[], false) else {
+                continue;
+            };
+            let iface = self.bind_iface.clone();
+            let tx_c = tx.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let res = probe_resolver_once(addr, is_tcp, iface, query, tx_id, probe_timeout).await;
+                let rtt_ms = started.elapsed().as_millis() as u64;
+                let _ = tx_c.send((idx, addr, res, rtt_ms)).await;
+            });
+        }
+        drop(tx);
+
+        let mut ok_list: Vec<(usize, SocketAddr, u64, u8)> = Vec::new();
+        let mut first_ok_at: Option<Instant> = None;
+        let overall_deadline = Instant::now() + probe_timeout;
+
+        while ok_list.len() < resolvers.len() {
+            let now = Instant::now();
+            let wait_until = match first_ok_at {
+                Some(t) => (t + Duration::from_millis(300)).min(overall_deadline),
+                None => overall_deadline,
+            };
+            if now >= wait_until {
+                break;
+            }
+            match tokio::time::timeout(wait_until - now, rx.recv()).await {
+                Ok(Some((idx, addr, Ok(rcode), rtt_ms))) if rcode == 0 || rcode == 3 => {
+                    if first_ok_at.is_none() {
+                        first_ok_at = Some(Instant::now());
+                    }
+                    ok_list.push((idx, addr, rtt_ms, rcode));
+                }
+                Ok(Some((_idx, addr, Ok(rcode), rtt_ms))) => {
+                    log_debug!(
+                        "dnstunnel",
+                        "resolver probe {addr} returned rcode={rcode} ({rtt_ms}ms) — deprioritizing"
+                    );
+                }
+                Ok(Some((_idx, addr, Err(e), _rtt_ms))) => {
+                    log_debug!("dnstunnel", "resolver probe {addr} failed: {e}");
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        if ok_list.is_empty() {
+            log_debug!(
+                "dnstunnel",
+                "no resolver answered probe for '{domain}' within {}ms; keeping configured order",
+                probe_timeout.as_millis()
+            );
+            return;
+        }
+
+        ok_list.sort_by_key(|&(_, _, rtt_ms, _)| rtt_ms);
+        for slot in &self.resolver_fails {
+            slot.store(3, Ordering::Relaxed);
+        }
+        for &(idx, _, _, _) in &ok_list {
+            self.mark_success(idx);
+        }
+        let (best_idx, best_addr, best_rtt, _) = ok_list[0];
+        self.preferred_idx.store(best_idx, Ordering::Relaxed);
+        log_info!(
+            "dnstunnel",
+            "probed {}/{} working DNS resolvers for '{}' — primary {} ({}ms)",
+            ok_list.len(),
+            resolvers.len(),
+            domain,
+            best_addr,
+            best_rtt
+        );
+    }
+
+    /// Exchange a DNS query using the fastest healthy primary resolver (ideal for
+    /// QUIC-over-DNS handshakes to avoid cross-resolver packet reordering), failing
+    /// over immediately if the primary errors or times out.
+    pub async fn exchange_preferred(
+        &self,
+        query: &[u8],
+        tx_id: u16,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        self.exchange_inner(query, tx_id, timeout, true).await
+    }
+
     pub async fn exchange(&self, query: &[u8], tx_id: u16, timeout: Duration) -> Result<Vec<u8>> {
+        self.exchange_inner(query, tx_id, timeout, false).await
+    }
+
+    async fn exchange_inner(
+        &self,
+        query: &[u8],
+        tx_id: u16,
+        timeout: Duration,
+        pin_preferred: bool,
+    ) -> Result<Vec<u8>> {
         match &self.transport {
             DnsTransport::Udp(resolvers) => {
                 if resolvers.is_empty() {
                     bail!("no UDP DNS resolvers configured");
                 }
-                let idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % resolvers.len();
+                let idx = if pin_preferred {
+                    self.pick_preferred_idx(resolvers.len())
+                } else {
+                    self.pick_healthy_rr_idx(resolvers.len())
+                };
                 let addr = resolvers[idx];
-                self.exchange_udp(addr, query, tx_id, timeout).await
+                let res = self.exchange_udp(addr, query, tx_id, timeout).await;
+                match &res {
+                    Ok(_) => self.mark_success(idx),
+                    Err(e) => {
+                        let w = if e.to_string().contains("rcode=3") { 1 } else { 2 };
+                        self.mark_failure(idx, w);
+                    }
+                }
+                res
             }
             DnsTransport::Tcp(resolvers) => {
                 if resolvers.is_empty() {
                     bail!("no TCP DNS resolvers configured");
                 }
-                let idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % resolvers.len();
+                let idx = if pin_preferred {
+                    self.pick_preferred_idx(resolvers.len())
+                } else {
+                    self.pick_healthy_rr_idx(resolvers.len())
+                };
                 let addr = resolvers[idx];
-                self.exchange_tcp(addr, query, tx_id, timeout).await
+                let res = self.exchange_tcp(addr, query, tx_id, timeout).await;
+                match &res {
+                    Ok(_) => self.mark_success(idx),
+                    Err(e) => {
+                        let w = if e.to_string().contains("rcode=3") { 1 } else { 2 };
+                        self.mark_failure(idx, w);
+                    }
+                }
+                res
             }
             DnsTransport::Dot { addr, sni } => {
                 self.exchange_dot(*addr, sni, query, tx_id, timeout).await
@@ -888,5 +1166,25 @@ mod tests {
         pkt.extend_from_slice(&[3, b'h', b'e', b'l', 3, b'l', b'o', b'!']);
         let parsed = parse_dns_txt_response(&pkt, Some(0x1234)).unwrap();
         assert_eq!(parsed, b"hello!");
+    }
+
+    #[test]
+    fn exchanger_skips_unhealthy_resolvers_and_fails_over() {
+        let addrs: Vec<SocketAddr> = vec![
+            "198.51.100.1:53".parse().unwrap(),
+            "198.51.100.2:53".parse().unwrap(),
+            "198.51.100.3:53".parse().unwrap(),
+        ];
+        let ex = DnsExchanger::new(DnsTransport::Udp(addrs), None);
+        assert_eq!(ex.pick_preferred_idx(3), 0);
+
+        // Penalize resolver 0 -> preferred immediately fails over to resolver 1
+        ex.mark_failure(0, 2);
+        assert_eq!(ex.pick_preferred_idx(3), 1);
+
+        // Healthy round-robin skips failed resolver 0 and rotates across 1 & 2
+        let picked: Vec<usize> = (0..6).map(|_| ex.pick_healthy_rr_idx(3)).collect();
+        assert!(picked.iter().all(|&i| i == 1 || i == 2));
+        assert!(picked.contains(&1) && picked.contains(&2));
     }
 }

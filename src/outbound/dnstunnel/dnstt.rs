@@ -392,6 +392,10 @@ impl DnsttOutbound {
             log_debug!("dnstt", "[{}] previous smux/Noise session closed; reconnecting", self.tag);
         }
 
+        // Probe configured resolvers in parallel so dead/blocked resolvers
+        // don't stall the KCP + Noise NK handshake.
+        self.exchanger.probe_resolvers(&self.domain).await;
+
         let kcp_stream = start_kcp_dns_stream(
             self.tag.clone(),
             self.domain.clone(),

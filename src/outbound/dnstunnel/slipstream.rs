@@ -8,8 +8,8 @@
 //! - Carries multiplexed QUIC bidirectional streams (client SIDs `0, 4, 8, ...`)
 //!   with optional SOCKS5 or raw TCP backend over UDP (multi-resolver), DoT, or DoH.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use crate::outbound::dnstunnel::{
 };
 use crate::outbound::Outbound;
 use crate::transport::tls::build_rustls_client_config;
-use crate::{log_debug, log_info};
+use crate::{log_debug, log_info, log_warn};
 
 const QUIC_V1: u32 = 0x0000_0001;
 const INITIAL_SALT_V1: [u8; 20] = [
@@ -42,14 +42,21 @@ const INITIAL_SALT_V1: [u8; 20] = [
     0xad, 0xcc, 0xbb, 0x7f, 0x0a,
 ];
 const SLIPSTREAM_ALPN: &str = "picoquic_sample";
+/// `Mygod/slipstream-picoquic` (`picoquic_internal.h`) enforces a minimum client
+/// Initial packet length of 129 bytes and silently drops shorter Initial packets
+/// with `PICOQUIC_ERROR_INITIAL_TOO_SHORT`.
+const SLIPSTREAM_MIN_INITIAL_LEN: usize = 129;
+/// `Mygod/slipstream-picoquic` custom non-ack-eliciting POLL frame (`picoquic_frame_type_poll`).
+const QUIC_FRAME_POLL: u8 = 0x20;
 const MAX_INFLIGHT_DNS: usize = 8;
-const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(6);
+const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const ENGINE_TICK_MS: u64 = 25;
-const INITIAL_RTO_MS: u64 = 600;
-const MAX_RTO_MS: u64 = 5000;
+const INITIAL_RTO_MS: u64 = 500;
+const MAX_RTO_MS: u64 = 4000;
 const MIN_POLL_MS: u64 = 35;
 const MAX_POLL_MS: u64 = 2000;
+const IDLE_DEAD_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn fill_random(buf: &mut [u8]) {
     rand::thread_rng().fill_bytes(buf);
@@ -275,13 +282,13 @@ fn build_transport_params(scid: &[u8]) -> Vec<u8> {
         encode_varint(varint_len(val) as u64, out);
         encode_varint(val, out);
     };
-    push_int_param(&mut out, 0x01, 90_000); // max_idle_timeout = 90s
+    push_int_param(&mut out, 0x01, 120_000); // max_idle_timeout = 120s
     push_int_param(&mut out, 0x03, 1232); // max_udp_payload_size >= 1200 (RFC 9000 §18.2)
-    push_int_param(&mut out, 0x04, 1_048_576); // initial_max_data = 1 MiB
+    push_int_param(&mut out, 0x04, 2_097_152); // initial_max_data = 2 MiB
     push_int_param(&mut out, 0x05, 262_144); // initial_max_stream_data_bidi_local
     push_int_param(&mut out, 0x06, 262_144); // initial_max_stream_data_bidi_remote
     push_int_param(&mut out, 0x07, 65_536); // initial_max_stream_data_uni
-    push_int_param(&mut out, 0x08, 64); // initial_max_streams_bidi
+    push_int_param(&mut out, 0x08, 128); // initial_max_streams_bidi
     push_int_param(&mut out, 0x09, 16); // initial_max_streams_uni
     // 0x0f: initial_source_connection_id
     encode_varint(0x0f, &mut out);
@@ -495,6 +502,8 @@ impl SpaceState {
 
 /// Build an encrypted, header-protected QUIC v1 packet (Initial, Handshake, or 1-RTT Short).
 /// Uses a compact 2-byte packet number so overhead stays minimal for DNS QNAME budgets.
+/// For `EncSpace::Initial`, pads with `0x00` (`PADDING`) frames up to `min_wire_len`
+/// (at least `SLIPSTREAM_MIN_INITIAL_LEN = 129` bytes for `slipstream-picoquic`).
 fn encode_quic_packet(
     space: EncSpace,
     keys: &DirKey,
@@ -502,12 +511,24 @@ fn encode_quic_packet(
     scid: &[u8],
     pn: u64,
     mut plaintext: Vec<u8>,
+    min_wire_len: usize,
 ) -> Result<Vec<u8>> {
     // Ensure >= 2 plaintext bytes so pn_offset + 4 + 16 sample is ALWAYS in bounds!
     while plaintext.len() < 2 {
         plaintext.push(0x00); // PADDING
     }
     let pn_len: usize = 2;
+    if space == EncSpace::Initial && min_wire_len > 0 {
+        let prefix_len = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + 1;
+        loop {
+            let pkt_len = (pn_len + plaintext.len() + 16) as u64;
+            let total_len = prefix_len + varint_len(pkt_len) + (pkt_len as usize);
+            if total_len >= min_wire_len {
+                break;
+            }
+            plaintext.push(0x00); // PADDING
+        }
+    }
     let pn_bytes_plain = (pn as u16).to_be_bytes();
 
     let mut hdr = Vec::with_capacity(48);
@@ -558,7 +579,7 @@ fn encode_quic_packet(
 enum StreamCmd {
     Open {
         sid: u64,
-        in_tx: mpsc::Sender<Vec<u8>>,
+        in_tx: mpsc::UnboundedSender<Vec<u8>>,
     },
     Write {
         sid: u64,
@@ -571,7 +592,7 @@ enum StreamCmd {
 
 struct AppStreamState {
     rx: OrderedStreamBuf,
-    in_tx: mpsc::Sender<Vec<u8>>,
+    in_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     tx_queue: VecDeque<u8>,
     tx_off: u64,
     tx_fin_pending: bool,
@@ -619,6 +640,23 @@ impl SlipstreamSession {
                 dns_cap
             );
         }
+        if dns_cap < SLIPSTREAM_MIN_INITIAL_LEN {
+            log_warn!(
+                "slipstream",
+                "[{}] domain '{}' QNAME capacity ({dns_cap}B) is below slipstream-server's {SLIPSTREAM_MIN_INITIAL_LEN}B Initial MTU",
+                tag,
+                domain
+            );
+        }
+        let min_initial_len = if dns_cap >= SLIPSTREAM_MIN_INITIAL_LEN {
+            SLIPSTREAM_MIN_INITIAL_LEN
+        } else {
+            dns_cap.saturating_sub(1)
+        };
+
+        // Probe configured resolvers in parallel (matching slipstream-client's probe_resolvers)
+        // so dead/blocked resolvers don't stall the QUIC-over-DNS handshake.
+        exchanger.probe_resolvers(&domain).await;
 
         let mut scid = [0u8; 8];
         let mut init_dcid = [0u8; 8];
@@ -628,6 +666,7 @@ impl SlipstreamSession {
         let tls_cfg = build_rustls_client_config(&[SLIPSTREAM_ALPN.to_string()], allow_insecure)?;
         let sni_host = if sni.is_empty() { domain.clone() } else { sni };
         let server_name = ServerName::try_from(sni_host.clone())
+            .or_else(|_| ServerName::try_from("test.example.com".to_string()))
             .with_context(|| format!("Slipstream '{}': invalid SNI '{sni_host}'", tag))?;
         let tp = build_transport_params(&scid);
         let mut tls = ClientConnection::new(Arc::new(tls_cfg), Version::V1, server_name, tp)
@@ -650,19 +689,36 @@ impl SlipstreamSession {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<StreamCmd>(256);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
 
+        let diag_sent = Arc::new(AtomicUsize::new(0));
+        let diag_ok = Arc::new(AtomicUsize::new(0));
+        let diag_txt = Arc::new(AtomicUsize::new(0));
+        let diag_err = Arc::new(AtomicUsize::new(0));
+        let diag_stage = Arc::new(AtomicUsize::new(0));
+        let diag_last_err: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
         let closed_bg = closed.clone();
         let tag_bg = tag.clone();
         let domain_bg = domain.clone();
+        let diag_sent_bg = diag_sent.clone();
+        let diag_ok_bg = diag_ok.clone();
+        let diag_txt_bg = diag_txt.clone();
+        let diag_err_bg = diag_err.clone();
+        let diag_stage_bg = diag_stage.clone();
+        let diag_last_err_bg = diag_last_err.clone();
 
         let task = tokio::spawn(async move {
             let mut dcid = init_dcid.to_vec();
             let scid_vec = scid.to_vec();
             let mut ready_tx = Some(ready_tx);
             let mut handshake_done = false;
-            let mut app_streams: HashMap<u64, AppStreamState> = HashMap::new();
+            let mut one_rtt_ready_at: Option<Instant> = None;
+            let mut app_streams: BTreeMap<u64, AppStreamState> = BTreeMap::new();
+            let mut last_tx_sid: u64 = 0;
             let mut pending_path_responses: VecDeque<[u8; 8]> = VecDeque::new();
             let mut conn_rx_consumed: u64 = 0;
-            let mut conn_rx_max: u64 = 1_048_576;
+            let mut conn_rx_max: u64 = 2_097_152;
+            let mut last_rx_at = Instant::now();
 
             let (resp_tx, mut resp_rx) = mpsc::channel::<Result<Vec<u8>>>(64);
             let mut inflight: usize = 0;
@@ -671,6 +727,7 @@ impl SlipstreamSession {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let send_dns = |raw_quic: Vec<u8>,
+                            pin_preferred: bool,
                             inflight: &mut usize,
                             domain: &str,
                             exchanger: &Arc<DnsExchanger>,
@@ -678,10 +735,15 @@ impl SlipstreamSession {
                 match build_dns_txt_query(domain, &raw_quic, false) {
                     Ok((tx_id, query)) => {
                         *inflight += 1;
+                        diag_sent_bg.fetch_add(1, Ordering::Relaxed);
                         let ex = exchanger.clone();
                         let tx = resp_tx.clone();
                         tokio::spawn(async move {
-                            let res = ex.exchange(&query, tx_id, DNS_QUERY_TIMEOUT).await;
+                            let res = if pin_preferred {
+                                ex.exchange_preferred(&query, tx_id, DNS_QUERY_TIMEOUT).await
+                            } else {
+                                ex.exchange(&query, tx_id, DNS_QUERY_TIMEOUT).await
+                            };
                             let _ = tx.send(res).await;
                         });
                     }
@@ -691,11 +753,56 @@ impl SlipstreamSession {
                 }
             };
 
+            let send_poll = |spaces: &mut [SpaceState; 3],
+                             dcid: &[u8],
+                             scid_vec: &[u8],
+                             handshake_done: bool,
+                             inflight: &mut usize,
+                             domain: &str,
+                             exchanger: &Arc<DnsExchanger>,
+                             resp_tx: &mpsc::Sender<Result<Vec<u8>>>|
+             -> bool {
+                let space = if spaces[EncSpace::App as usize].keys.is_some() {
+                    EncSpace::App
+                } else if spaces[EncSpace::Handshake as usize].keys.is_some() {
+                    EncSpace::Handshake
+                } else if spaces[EncSpace::Initial as usize].largest_rx_pn.is_some() {
+                    EncSpace::Initial
+                } else {
+                    return false;
+                };
+                let idx = space as usize;
+                let sp = &mut spaces[idx];
+                if sp.keys.is_none() {
+                    return false;
+                }
+                let pn = sp.next_pn;
+                sp.next_pn += 1;
+                let min_len = if space == EncSpace::Initial { min_initial_len } else { 0 };
+                let res = encode_quic_packet(
+                    space,
+                    &sp.keys.as_ref().unwrap().local,
+                    dcid,
+                    scid_vec,
+                    pn,
+                    vec![QUIC_FRAME_POLL, 0x00],
+                    min_len,
+                );
+                if let Ok(wire) = res {
+                    send_dns(wire, !handshake_done, inflight, domain, exchanger, resp_tx);
+                    true
+                } else {
+                    false
+                }
+            };
+
             // Helper: emit packets for any pending CRYPTO / ACK / PATH_RESPONSE / STREAM / retransmit
             let emit_packets = |spaces: &mut [SpaceState; 3],
                                 dcid: &[u8],
                                 scid_vec: &[u8],
-                                app_streams: &mut HashMap<u64, AppStreamState>,
+                                handshake_done: bool,
+                                app_streams: &mut BTreeMap<u64, AppStreamState>,
+                                last_tx_sid: &mut u64,
                                 pending_path_responses: &mut VecDeque<[u8; 8]>,
                                 conn_rx_consumed: u64,
                                 conn_rx_max: &mut u64,
@@ -703,8 +810,9 @@ impl SlipstreamSession {
                                 domain: &str,
                                 exchanger: &Arc<DnsExchanger>,
                                 resp_tx: &mpsc::Sender<Result<Vec<u8>>>|
-             -> usize {
+             -> (usize, bool) {
                 let mut sent_cnt = 0usize;
+                let mut retx_exhausted = false;
                 let now = Instant::now();
 
                 for idx in [0usize, 1, 2] {
@@ -719,6 +827,7 @@ impl SlipstreamSession {
                     if spaces[idx].keys.is_none() {
                         continue;
                     }
+                    let min_len = if space == EncSpace::Initial { min_initial_len } else { 0 };
 
                     // Header overhead calculation so final QUIC packet <= dns_cap
                     let hdr_overhead = match space {
@@ -744,13 +853,22 @@ impl SlipstreamSession {
                         }
                         if let Some(mut sp) = spaces[idx].in_flight.remove(&old_pn) {
                             if sp.retx >= 12 {
+                                retx_exhausted = true;
                                 continue;
                             }
                             let new_pn = spaces[idx].next_pn;
                             spaces[idx].next_pn += 1;
                             let keys = &spaces[idx].keys.as_ref().unwrap().local;
-                            if let Ok(wire) = encode_quic_packet(space, keys, dcid, scid_vec, new_pn, sp.payload.clone()) {
-                                send_dns(wire, inflight, domain, exchanger, resp_tx);
+                            if let Ok(wire) = encode_quic_packet(
+                                space,
+                                keys,
+                                dcid,
+                                scid_vec,
+                                new_pn,
+                                sp.payload.clone(),
+                                min_len,
+                            ) {
+                                send_dns(wire, !handshake_done, inflight, domain, exchanger, resp_tx);
                                 sent_cnt += 1;
                                 sp.sent_at = now;
                                 sp.retx += 1;
@@ -786,8 +904,16 @@ impl SlipstreamSession {
                         let pn = spaces[idx].next_pn;
                         spaces[idx].next_pn += 1;
                         let keys = &spaces[idx].keys.as_ref().unwrap().local;
-                        if let Ok(wire) = encode_quic_packet(space, keys, dcid, scid_vec, pn, payload.clone()) {
-                            send_dns(wire, inflight, domain, exchanger, resp_tx);
+                        if let Ok(wire) = encode_quic_packet(
+                            space,
+                            keys,
+                            dcid,
+                            scid_vec,
+                            pn,
+                            payload.clone(),
+                            min_len,
+                        ) {
+                            send_dns(wire, !handshake_done, inflight, domain, exchanger, resp_tx);
                             sent_cnt += 1;
                             spaces[idx].in_flight.insert(
                                 pn,
@@ -824,8 +950,8 @@ impl SlipstreamSession {
                                 pending_path_responses.pop_front();
                                 ack_eliciting = true;
                             }
-                            if conn_rx_consumed + 262_144 > *conn_rx_max && payload.len() + 9 <= max_plain {
-                                *conn_rx_max = conn_rx_consumed + 1_048_576;
+                            if conn_rx_consumed + 524_288 > *conn_rx_max && payload.len() + 9 <= max_plain {
+                                *conn_rx_max = conn_rx_consumed + 2_097_152;
                                 payload.push(0x10); // MAX_DATA
                                 encode_varint(*conn_rx_max, &mut payload);
                                 ack_eliciting = true;
@@ -840,12 +966,18 @@ impl SlipstreamSession {
                                 }
                             }
 
-                            // Pack a STREAM frame from the first stream with pending data or FIN
+                            // Fair round-robin STREAM selection across active streams
+                            let is_tx_ready = |st: &AppStreamState| {
+                                !st.tx_queue.is_empty() || (st.tx_fin_pending && !st.tx_fin_sent)
+                            };
                             let active_sid = app_streams
-                                .iter()
-                                .find(|(_, st)| !st.tx_queue.is_empty() || (st.tx_fin_pending && !st.tx_fin_sent))
+                                .range(last_tx_sid.saturating_add(1)..)
+                                .find(|&(_, st)| is_tx_ready(st))
+                                .or_else(|| app_streams.iter().find(|&(_, st)| is_tx_ready(st)))
                                 .map(|(&sid, _)| sid);
+                            let mut finished_sid: Option<u64> = None;
                             if let Some(sid) = active_sid {
+                                *last_tx_sid = sid;
                                 if let Some(st) = app_streams.get_mut(&sid) {
                                     let off = st.tx_off;
                                     let overhead = 1 + varint_len(sid) + varint_len(off) + 2;
@@ -860,6 +992,9 @@ impl SlipstreamSession {
                                         let send_fin = st.tx_queue.is_empty() && st.tx_fin_pending && !st.tx_fin_sent;
                                         if send_fin {
                                             st.tx_fin_sent = true;
+                                            if st.in_tx.is_none() {
+                                                finished_sid = Some(sid);
+                                            }
                                         }
                                         // STREAM frame with OFF (0x04) + LEN (0x02) + optional FIN (0x01)
                                         let ftype = 0x08 | 0x04 | 0x02 | if send_fin { 0x01 } else { 0x00 };
@@ -872,6 +1007,9 @@ impl SlipstreamSession {
                                     }
                                 }
                             }
+                            if let Some(sid) = finished_sid {
+                                app_streams.remove(&sid);
+                            }
 
                             if payload.is_empty() {
                                 break;
@@ -880,8 +1018,16 @@ impl SlipstreamSession {
                             let pn = spaces[idx].next_pn;
                             spaces[idx].next_pn += 1;
                             let keys = &spaces[idx].keys.as_ref().unwrap().local;
-                            if let Ok(wire) = encode_quic_packet(space, keys, dcid, scid_vec, pn, payload.clone()) {
-                                send_dns(wire, inflight, domain, exchanger, resp_tx);
+                            if let Ok(wire) = encode_quic_packet(
+                                space,
+                                keys,
+                                dcid,
+                                scid_vec,
+                                pn,
+                                payload.clone(),
+                                0,
+                            ) {
+                                send_dns(wire, !handshake_done, inflight, domain, exchanger, resp_tx);
                                 sent_cnt += 1;
                                 if ack_eliciting {
                                     spaces[idx].in_flight.insert(
@@ -906,22 +1052,32 @@ impl SlipstreamSession {
                             let pn = spaces[idx].next_pn;
                             spaces[idx].next_pn += 1;
                             let keys = &spaces[idx].keys.as_ref().unwrap().local;
-                            if let Ok(wire) = encode_quic_packet(space, keys, dcid, scid_vec, pn, payload) {
-                                send_dns(wire, inflight, domain, exchanger, resp_tx);
+                            if let Ok(wire) = encode_quic_packet(
+                                space,
+                                keys,
+                                dcid,
+                                scid_vec,
+                                pn,
+                                payload,
+                                min_len,
+                            ) {
+                                send_dns(wire, !handshake_done, inflight, domain, exchanger, resp_tx);
                                 sent_cnt += 1;
                             }
                         }
                     }
                 }
-                sent_cnt
+                (sent_cnt, retx_exhausted)
             };
 
             // Kick off the TLS 1.3 ClientHello Initial packets immediately!
-            emit_packets(
+            let _ = emit_packets(
                 &mut spaces,
                 &dcid,
                 &scid_vec,
+                handshake_done,
                 &mut app_streams,
+                &mut last_tx_sid,
                 &mut pending_path_responses,
                 conn_rx_consumed,
                 &mut conn_rx_max,
@@ -941,7 +1097,7 @@ impl SlipstreamSession {
                             StreamCmd::Open { sid, in_tx } => {
                                 app_streams.insert(sid, AppStreamState {
                                     rx: OrderedStreamBuf::new(),
-                                    in_tx,
+                                    in_tx: Some(in_tx),
                                     tx_queue: VecDeque::new(),
                                     tx_off: 0,
                                     tx_fin_pending: false,
@@ -961,11 +1117,13 @@ impl SlipstreamSession {
                                 }
                             }
                         }
-                        if emit_packets(
+                        let (sent, exhausted) = emit_packets(
                             &mut spaces,
                             &dcid,
                             &scid_vec,
+                            handshake_done,
                             &mut app_streams,
+                            &mut last_tx_sid,
                             &mut pending_path_responses,
                             conn_rx_consumed,
                             &mut conn_rx_max,
@@ -973,7 +1131,12 @@ impl SlipstreamSession {
                             &domain_bg,
                             &exchanger,
                             &resp_tx,
-                        ) > 0 {
+                        );
+                        if exhausted {
+                            fatal_err = Some("Slipstream QUIC packet retransmission limit exceeded".into());
+                            break;
+                        }
+                        if sent > 0 {
                             poll_delay = Duration::from_millis(MIN_POLL_MS);
                             last_poll = Instant::now();
                         }
@@ -983,6 +1146,9 @@ impl SlipstreamSession {
                         inflight = inflight.saturating_sub(1);
                         match dns_res {
                             Ok(txt) if !txt.is_empty() => {
+                                diag_ok_bg.fetch_add(1, Ordering::Relaxed);
+                                diag_txt_bg.fetch_add(1, Ordering::Relaxed);
+                                last_rx_at = Instant::now();
                                 // Decode one or more coalesced QUIC packets inside TXT reply
                                 let mut off = 0usize;
                                 while off < txt.len() {
@@ -1180,9 +1346,16 @@ impl SlipstreamSession {
                                                         let rlen = ready.len() as u64;
                                                         st.rx_consumed += rlen;
                                                         conn_rx_consumed += rlen;
-                                                        let _ = st.in_tx.try_send(ready);
+                                                        if let Some(ref tx) = st.in_tx {
+                                                            if tx.send(ready).is_err() {
+                                                                st.in_tx = None;
+                                                            }
+                                                        }
                                                     }
-                                                    remove_sid = st.rx.is_eof();
+                                                    if st.rx.is_eof() {
+                                                        st.in_tx = None;
+                                                        remove_sid = st.tx_queue.is_empty() && st.tx_fin_sent;
+                                                    }
                                                 }
                                                 if remove_sid {
                                                     app_streams.remove(&sid);
@@ -1253,14 +1426,47 @@ impl SlipstreamSession {
                                                 // HANDSHAKE_DONE
                                                 ack_eliciting = true;
                                                 handshake_done = true;
+                                                diag_stage_bg.store(3, Ordering::Relaxed);
                                                 spaces[EncSpace::Initial as usize].in_flight.clear();
                                                 spaces[EncSpace::Handshake as usize].in_flight.clear();
+                                                if let Some(tx) = ready_tx.take() {
+                                                    let _ = tx.send(Ok(()));
+                                                }
+                                            }
+                                            0x20 => {
+                                                // Slipstream-picoquic POLL frame (0-length, non-ack-eliciting)
+                                            }
+                                            0x30 => {
+                                                // DATAGRAM without length (consumes remainder of packet)
+                                                ack_eliciting = true;
+                                                pos = plain.len();
+                                            }
+                                            0x31 => {
+                                                // DATAGRAM with length
+                                                ack_eliciting = true;
+                                                let Ok((dlen, n1)) = decode_varint(&plain[pos..]) else { break; };
+                                                pos = pos.saturating_add(n1).saturating_add(dlen as usize);
                                             }
                                             _ => break,
                                         }
                                     }
 
                                     spaces[idx].record_rx_pn(full_pn, ack_eliciting);
+
+                                    // Once server sends any authenticated Handshake packet, our
+                                    // full ClientHello has been received; stop retransmitting Initial.
+                                    if space == EncSpace::Handshake {
+                                        spaces[EncSpace::Initial as usize].in_flight.clear();
+                                        spaces[EncSpace::Initial as usize].crypto_tx.clear();
+                                    } else if space == EncSpace::App && one_rtt_ready_at.is_some() && !handshake_done {
+                                        handshake_done = true;
+                                        diag_stage_bg.store(3, Ordering::Relaxed);
+                                        spaces[EncSpace::Initial as usize].in_flight.clear();
+                                        spaces[EncSpace::Handshake as usize].in_flight.clear();
+                                        if let Some(tx) = ready_tx.take() {
+                                            let _ = tx.send(Ok(()));
+                                        }
+                                    }
 
                                     if let Some(reason) = close_reason {
                                         fatal_err = Some(reason);
@@ -1292,19 +1498,20 @@ impl SlipstreamSession {
                                             }
                                             match kc {
                                                 Some(KeyChange::Handshake { keys }) => {
+                                                    diag_stage_bg.store(1, Ordering::Relaxed);
                                                     spaces[EncSpace::Handshake as usize].keys = Some(SpaceKeys {
                                                         local: DirKey::Tls(keys.local),
                                                         remote: DirKey::Tls(keys.remote),
                                                     });
                                                 }
                                                 Some(KeyChange::OneRtt { keys, .. }) => {
+                                                    diag_stage_bg.store(2, Ordering::Relaxed);
                                                     spaces[EncSpace::App as usize].keys = Some(SpaceKeys {
                                                         local: DirKey::Tls(keys.local),
                                                         remote: DirKey::Tls(keys.remote),
                                                     });
-                                                    handshake_done = true;
-                                                    if let Some(tx) = ready_tx.take() {
-                                                        let _ = tx.send(Ok(()));
+                                                    if one_rtt_ready_at.is_none() {
+                                                        one_rtt_ready_at = Some(Instant::now());
                                                     }
                                                 }
                                                 None => {
@@ -1321,11 +1528,14 @@ impl SlipstreamSession {
                                     break;
                                 }
 
-                                let sent = emit_packets(
+                                // Flush Client Finished / ACKs / pending STREAMs before completing handshake
+                                let (sent, exhausted) = emit_packets(
                                     &mut spaces,
                                     &dcid,
                                     &scid_vec,
+                                    handshake_done,
                                     &mut app_streams,
+                                    &mut last_tx_sid,
                                     &mut pending_path_responses,
                                     conn_rx_consumed,
                                     &mut conn_rx_max,
@@ -1334,39 +1544,85 @@ impl SlipstreamSession {
                                     &exchanger,
                                     &resp_tx,
                                 );
-                                poll_delay = Duration::from_millis(MIN_POLL_MS);
-                                // Non-empty reply: keep polling promptly while data is flowing
-                                if sent == 0 && handshake_done && inflight < MAX_INFLIGHT_DNS {
-                                    let app = &mut spaces[EncSpace::App as usize];
-                                    if let Some(ref app_keys) = app.keys {
-                                        let pn = app.next_pn;
-                                        app.next_pn += 1;
-                                        if let Ok(wire) = encode_quic_packet(
-                                            EncSpace::App,
-                                            &app_keys.local,
-                                            &dcid,
-                                            &scid_vec,
-                                            pn,
-                                            vec![0x01, 0x00], // PING + PADDING
-                                        ) {
-                                            send_dns(wire, &mut inflight, &domain_bg, &exchanger, &resp_tx);
-                                            last_poll = Instant::now();
-                                        }
+                                if exhausted {
+                                    fatal_err = Some("Slipstream QUIC packet retransmission limit exceeded".into());
+                                    break;
+                                }
+                                if !handshake_done
+                                    && one_rtt_ready_at.is_some()
+                                    && spaces[EncSpace::Handshake as usize].crypto_tx.is_empty()
+                                    && spaces[EncSpace::Handshake as usize].in_flight.is_empty()
+                                {
+                                    handshake_done = true;
+                                    diag_stage_bg.store(3, Ordering::Relaxed);
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(Ok(()));
                                     }
                                 }
+                                poll_delay = Duration::from_millis(MIN_POLL_MS);
+                                // Non-empty reply: keep polling promptly both during Handshake
+                                // (for multi-packet server certs / HANDSHAKE_DONE) and during data flow!
+                                if sent == 0
+                                    && inflight < MAX_INFLIGHT_DNS
+                                    && send_poll(
+                                        &mut spaces,
+                                        &dcid,
+                                        &scid_vec,
+                                        handshake_done,
+                                        &mut inflight,
+                                        &domain_bg,
+                                        &exchanger,
+                                        &resp_tx,
+                                    )
+                                {
+                                    last_poll = Instant::now();
+                                }
                             }
-                            Ok(_) | Err(_) => {
+                            Ok(_) => {
+                                diag_ok_bg.fetch_add(1, Ordering::Relaxed);
+                                last_rx_at = Instant::now();
+                                poll_delay = (poll_delay * 2).min(Duration::from_millis(MAX_POLL_MS));
+                            }
+                            Err(e) => {
+                                diag_err_bg.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut guard) = diag_last_err_bg.lock() {
+                                    *guard = Some(e.to_string());
+                                }
                                 poll_delay = (poll_delay * 2).min(Duration::from_millis(MAX_POLL_MS));
                             }
                         }
                     }
 
                     _ = tick.tick() => {
-                        let sent = emit_packets(
+                        if !handshake_done {
+                            if let Some(t) = one_rtt_ready_at {
+                                if spaces[EncSpace::Handshake as usize].crypto_tx.is_empty()
+                                    && (spaces[EncSpace::Handshake as usize].in_flight.is_empty()
+                                        || t.elapsed() >= Duration::from_millis(1200))
+                                {
+                                    handshake_done = true;
+                                    diag_stage_bg.store(3, Ordering::Relaxed);
+                                    if let Some(tx) = ready_tx.take() {
+                                        let _ = tx.send(Ok(()));
+                                    }
+                                }
+                            }
+                        }
+                        if handshake_done
+                            && last_rx_at.elapsed() >= IDLE_DEAD_TIMEOUT
+                            && (!app_streams.is_empty()
+                                || !spaces[EncSpace::App as usize].in_flight.is_empty())
+                        {
+                            fatal_err = Some("Slipstream QUIC session became unresponsive".into());
+                            break;
+                        }
+                        let (sent, exhausted) = emit_packets(
                             &mut spaces,
                             &dcid,
                             &scid_vec,
+                            handshake_done,
                             &mut app_streams,
+                            &mut last_tx_sid,
                             &mut pending_path_responses,
                             conn_rx_consumed,
                             &mut conn_rx_max,
@@ -1375,25 +1631,31 @@ impl SlipstreamSession {
                             &exchanger,
                             &resp_tx,
                         );
+                        if exhausted {
+                            fatal_err = Some("Slipstream QUIC packet retransmission limit exceeded".into());
+                            break;
+                        }
+                        let effective_poll_delay = if handshake_done {
+                            poll_delay
+                        } else {
+                            poll_delay.min(Duration::from_millis(250))
+                        };
                         if sent > 0 {
                             last_poll = Instant::now();
-                        } else if handshake_done && inflight < MAX_INFLIGHT_DNS && last_poll.elapsed() >= poll_delay {
-                            let app = &mut spaces[EncSpace::App as usize];
-                            if let Some(ref app_keys) = app.keys {
-                                let pn = app.next_pn;
-                                app.next_pn += 1;
-                                if let Ok(wire) = encode_quic_packet(
-                                    EncSpace::App,
-                                    &app_keys.local,
-                                    &dcid,
-                                    &scid_vec,
-                                    pn,
-                                    vec![0x01, 0x00], // PING poll
-                                ) {
-                                    send_dns(wire, &mut inflight, &domain_bg, &exchanger, &resp_tx);
-                                    last_poll = Instant::now();
-                                }
-                            }
+                        } else if inflight < MAX_INFLIGHT_DNS
+                            && last_poll.elapsed() >= effective_poll_delay
+                            && send_poll(
+                                &mut spaces,
+                                &dcid,
+                                &scid_vec,
+                                handshake_done,
+                                &mut inflight,
+                                &domain_bg,
+                                &exchanger,
+                                &resp_tx,
+                            )
+                        {
+                            last_poll = Instant::now();
                         }
                     }
                 }
@@ -1431,8 +1693,25 @@ impl SlipstreamSession {
             }
             Err(_) => {
                 task.abort();
+                let stage_name = match diag_stage.load(Ordering::Relaxed) {
+                    0 => "Initial",
+                    1 => "Handshake",
+                    2 => "OneRtt-WaitConfirm",
+                    _ => "Done",
+                };
+                let sent_n = diag_sent.load(Ordering::Relaxed);
+                let ok_n = diag_ok.load(Ordering::Relaxed);
+                let txt_n = diag_txt.load(Ordering::Relaxed);
+                let err_n = diag_err.load(Ordering::Relaxed);
+                let last_err = diag_last_err
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| "none".into());
                 bail!(
-                    "Slipstream '{}': QUIC-over-DNS handshake to '{}' timed out after {}s (verify domain/resolver or run `rcore dns-scan`)",
+                    "Slipstream '{}': QUIC-over-DNS handshake to '{}' timed out after {}s \
+                     [stage={stage_name}, dns_sent={sent_n}, dns_ok={ok_n}, dns_txt={txt_n}, dns_err={err_n}, last_dns_err='{last_err}'] \
+                     (verify domain/resolver or run `rcore dns-scan`)",
                     tag,
                     domain,
                     HANDSHAKE_TIMEOUT.as_secs()
@@ -1446,7 +1725,7 @@ impl SlipstreamSession {
             bail!("Slipstream QUIC session is closed");
         }
         let sid = self.next_sid.fetch_add(4, Ordering::Relaxed);
-        let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         self.cmd_tx
             .send(StreamCmd::Open { sid, in_tx })
             .await
@@ -1616,8 +1895,18 @@ mod tests {
         let keys = derive_initial_keys(&dcid);
 
         let payload = b"hello slipstream quic-over-dns!".to_vec();
-        let pkt = encode_quic_packet(EncSpace::Initial, &keys.local, &dcid, &scid, 7, payload.clone()).unwrap();
-        // Verify packet fits inside DNS QNAME capacity for typical domain!
+        let pkt = encode_quic_packet(
+            EncSpace::Initial,
+            &keys.local,
+            &dcid,
+            &scid,
+            7,
+            payload.clone(),
+            SLIPSTREAM_MIN_INITIAL_LEN,
+        )
+        .unwrap();
+        // Verify Initial packet meets slipstream-picoquic's 129B minimum AND fits DNS QNAME!
+        assert_eq!(pkt.len(), SLIPSTREAM_MIN_INITIAL_LEN);
         assert!(pkt.len() <= dns_name_capacity("s.example.com"));
 
         // Verify server-side initial key can unprotect & decrypt client packet
@@ -1640,6 +1929,20 @@ mod tests {
         hdr[0] = first;
         hdr[pn_off..pn_off + pn_len].copy_from_slice(&pn_buf[..pn_len]);
         let dec = keys.local.decrypt(pn, &hdr, &pkt[pn_off + pn_len..]).unwrap();
-        assert_eq!(dec, payload);
+        assert!(dec.starts_with(&payload));
+        assert!(dec[payload.len()..].iter().all(|&b| b == 0x00));
+
+        // Verify tiny Initial ACK packet is ALSO padded to 129 bytes!
+        let ack_pkt = encode_quic_packet(
+            EncSpace::Initial,
+            &keys.local,
+            &dcid,
+            &scid,
+            8,
+            vec![0x02, 0x00, 0x00, 0x00, 0x00],
+            SLIPSTREAM_MIN_INITIAL_LEN,
+        )
+        .unwrap();
+        assert_eq!(ack_pkt.len(), SLIPSTREAM_MIN_INITIAL_LEN);
     }
 }
