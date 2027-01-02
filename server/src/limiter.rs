@@ -1068,7 +1068,7 @@ mod tests {
     #[test]
     fn fallback_ip_key_and_nat_cluster_same_ip_do_not_double_count() {
         let lim = RuntimeLimiter::new();
-        let u = dummy_user(1, 1, IpPolicy::Reject);
+        let u = sample_user(1, 1, IpPolicy::Reject);
 
         // Connection 1 missed BPF -> fallback `ip:<IP>`
         let _g1 = lim
@@ -1146,8 +1146,7 @@ mod tests {
     #[test]
     fn hysteria2_tunnel_reconnect_not_locked_out_after_disconnect() {
         let lim = RuntimeLimiter::new();
-        let mut u = make_user("hy2_user", 0, 1);
-        u.ip_policy = IpPolicy::Reject;
+        let u = sample_user(0, 1, IpPolicy::Reject);
 
         // First Hysteria2 session connects
         let g1 = lim
